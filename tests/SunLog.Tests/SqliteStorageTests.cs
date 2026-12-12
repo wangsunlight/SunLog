@@ -73,7 +73,8 @@ public sealed class SqliteStorageTests : IDisposable
             "proj-default", "hash_timeout_001", "TimeoutException: gateway timeout",
             "System.TimeoutException", "Gateway.ChargeAsync", "payment-api", "production",
             LogEventLevel.Error, "1.0.0", now.AddMinutes(-2), "ev2", "u-100"));
-        Assert.True(up1.IsNew);
+        Assert.NotNull(up1);
+        Assert.True(up1!.IsNew);
         Assert.False(up1.IsRegressed);
 
         await _store.UpdateStackStatusAsync(up1.Stack.Id, IssueStatus.Fixed, "1.0.1");
@@ -81,8 +82,9 @@ public sealed class SqliteStorageTests : IDisposable
         var up2 = await _store.UpsertStackOccurrenceAsync(new StackOccurrenceUpdate(
             "proj-default", "hash_timeout_001", "TimeoutException: gateway timeout",
             "System.TimeoutException", "Gateway.ChargeAsync", "payment-api", "production",
-            LogEventLevel.Error, "1.0.2", now, "ev2", "u-101"));
-        Assert.False(up2.IsNew);
+            LogEventLevel.Error, "1.0.2", now, "ev3", "u-101"));
+        Assert.NotNull(up2);
+        Assert.False(up2!.IsNew);
         Assert.True(up2.IsRegressed);
         Assert.Equal(IssueStatus.Regressed, up2.Stack.Status);
         Assert.Equal(2, up2.Stack.TotalOccurrences);

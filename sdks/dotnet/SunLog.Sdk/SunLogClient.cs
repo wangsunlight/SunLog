@@ -26,7 +26,10 @@ public sealed class SunLogClient : IAsyncDisposable, IDisposable
     private readonly ConcurrentQueue<SunLogPayload> _queue = new();
     private readonly SemaphoreSlim _signal = new(0, 1);
     private readonly SemaphoreSlim _sendLock = new(1, 1);
-    private readonly CancellationTokenSource _cts = new();
+    // _loopCts wakes/stops the background wait loop immediately on Dispose;
+    // _shutdownCts stays uncancelled during the graceful shutdown window so in-flight HTTP batches finish cleanly!
+    private readonly CancellationTokenSource _loopCts = new();
+    private readonly CancellationTokenSource _shutdownCts = new();
     private readonly Task _workerTask;
     private readonly Uri _ingestUri;
 
@@ -52,7 +55,7 @@ public sealed class SunLogClient : IAsyncDisposable, IDisposable
             ? new HttpClient(_options.HttpMessageHandler, disposeHandler: false) { Timeout = TimeSpan.FromSeconds(10) }
             : new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
 
-        _workerTask = Task.Run(() => WorkerLoopAsync(_cts.Token));
+        _workerTask = Task.Run(() => WorkerLoopAsync(_loopCts.Token, _shutdownCts.Token));
     }
 
     public void BeginScopeBreadcrumbs()
@@ -243,32 +246,32 @@ public sealed class SunLogClient : IAsyncDisposable, IDisposable
         }
     }
 
-    private async Task WorkerLoopAsync(CancellationToken ct)
+    private async Task WorkerLoopAsync(CancellationToken loopCt, CancellationToken sendCt)
     {
         var interval = TimeSpan.FromMilliseconds(Math.Clamp(_options.FlushIntervalMs, 100, 10_000));
 
-        while (!ct.IsCancellationRequested)
+        while (!loopCt.IsCancellationRequested)
         {
             try
             {
-                await _signal.WaitAsync(interval, ct);
+                await _signal.WaitAsync(interval, loopCt);
 
                 // Coalesce bursty writes briefly unless batch size already reached
                 if (Volatile.Read(ref _currentQueued) > 0 && Volatile.Read(ref _currentQueued) < _options.BatchSize)
                 {
-                    await Task.Delay(Math.Min(150, _options.FlushIntervalMs), ct);
+                    await Task.Delay(Math.Min(150, _options.FlushIntervalMs), loopCt);
                 }
 
                 if (Volatile.Read(ref _currentQueued) > 0)
-                    await FlushAsync(ct);
+                    await FlushInternalAsync(sendCt, maxRetriesOverride: null);
             }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            catch (OperationCanceledException) when (loopCt.IsCancellationRequested || sendCt.IsCancellationRequested)
             {
                 break;
             }
             catch
             {
-                try { await Task.Delay(300, ct); } catch { break; }
+                try { await Task.Delay(300, loopCt); } catch { break; }
             }
         }
     }
@@ -468,15 +471,33 @@ public sealed class SunLogClient : IAsyncDisposable, IDisposable
         if (Interlocked.Exchange(ref _disposed, 1) != 0)
             return;
 
-        await _cts.CancelAsync();
-        try { await _workerTask; } catch { }
+        // 1. Signal background loop to stop waiting WITHOUT cancelling any already in-flight HTTP send
+        await _loopCts.CancelAsync();
         try
         {
-            using var shutdownCts = new CancellationTokenSource(TimeSpan.FromSeconds(4));
-            await FlushInternalAsync(shutdownCts.Token, maxRetriesOverride: 0);
+            await _workerTask.WaitAsync(TimeSpan.FromSeconds(4));
+        }
+        catch (TimeoutException)
+        {
+            // Only abort in-flight HTTP send if the remote server is genuinely unresponsive past the grace timeout
+            await _shutdownCts.CancelAsync();
+            try { await _workerTask; } catch { }
+        }
+        catch
+        {
+            // Worker exited cleanly or canceled
+        }
+
+        // 2. Drain any remaining events still buffered in _queue with a bounded shutdown timeout
+        try
+        {
+            using var drainCts = new CancellationTokenSource(TimeSpan.FromSeconds(4));
+            await FlushInternalAsync(drainCts.Token, maxRetriesOverride: 0);
         }
         catch { }
-        _cts.Dispose();
+
+        _loopCts.Dispose();
+        _shutdownCts.Dispose();
         _signal.Dispose();
         _sendLock.Dispose();
         _httpClient.Dispose();

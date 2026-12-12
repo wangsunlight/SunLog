@@ -68,9 +68,16 @@ public sealed class IngestionController(
         try
         {
             var body = await ProtocolDecoders.ReadRequestBodyTextAsync(Request, securityOptions.MaxIngestPayloadBytes, ct);
-            var events = ProtocolDecoders.DecodeOtlpLogsJson(body, project.Id);
+            var (events, rejected) = ProtocolDecoders.DecodeOtlpLogsJsonTolerant(body, project.Id);
             var accepted = pipeline.EnqueueBatch(events);
-            return Ok(new { partialSuccess = new { rejectedLogRecords = events.Count - accepted }, accepted });
+            var totalRejected = rejected + (events.Count - accepted);
+            return Ok(new
+            {
+                partialSuccess = new { rejectedLogRecords = totalRejected },
+                accepted,
+                received = events.Count + rejected,
+                rejected = totalRejected
+            });
         }
         catch (PayloadTooLargeException)
         {
@@ -94,9 +101,16 @@ public sealed class IngestionController(
         try
         {
             var body = await ProtocolDecoders.ReadRequestBodyTextAsync(Request, securityOptions.MaxIngestPayloadBytes, ct);
-            var events = ProtocolDecoders.DecodeClefLines(body, project.Id);
-            _ = pipeline.EnqueueBatch(events);
-            return StatusCode(StatusCodes.Status201Created);
+            var (events, rejected) = ProtocolDecoders.DecodeClefLinesTolerant(body, project.Id);
+            var accepted = pipeline.EnqueueBatch(events);
+            var totalRejected = rejected + (events.Count - accepted);
+            return StatusCode(StatusCodes.Status201Created, new
+            {
+                accepted,
+                received = events.Count + rejected,
+                rejected = totalRejected,
+                projectId = project.Id
+            });
         }
         catch (PayloadTooLargeException)
         {

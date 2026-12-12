@@ -25,12 +25,25 @@ public sealed class IssuesController(
         [FromQuery] int? pageSize,
         CancellationToken ct)
     {
+        if (page.HasValue && page.Value < 1)
+            return BadRequest(new { error = "页码 page 必须为大于等于 1 的整数" });
+        if (pageSize.HasValue && (pageSize.Value < 1 || pageSize.Value > 100))
+            return BadRequest(new { error = "每页数量 pageSize 必须在 1~100 之间" });
+
+        IssueStatus? parsedStatus = null;
+        if (!string.IsNullOrWhiteSpace(status))
+        {
+            var trimmedStatus = status.Trim();
+            if (int.TryParse(trimmedStatus, out _) || !Enum.TryParse<IssueStatus>(trimmedStatus, true, out var st) || !Enum.IsDefined(st))
+                return BadRequest(new { error = $"无效的异常状态筛选参数 status: '{status}'" });
+            parsedStatus = st;
+        }
+
         var (allowed, effectivePid, allowedSet) = ResolveProjectScope(projectId);
         if (!allowed) return ForbiddenJson();
         if (allowedSet is { Count: 0 })
-            return Ok(new PagedResult<IssueStack>([], 0, 1, pageSize ?? 30));
+            return Ok(new PagedResult<IssueStack>([], 0, page ?? 1, pageSize ?? 30));
 
-        IssueStatus? parsedStatus = Enum.TryParse<IssueStatus>(status, true, out var st) ? st : null;
         var res = await meta.QueryStacksAsync(new StackQuery
         {
             ProjectId = effectivePid,
@@ -41,8 +54,8 @@ public sealed class IssuesController(
             Environment = environment,
             Search = search,
             SortBy = string.IsNullOrWhiteSpace(sortBy) ? "last_seen" : sortBy,
-            Page = Math.Max(1, page ?? 1),
-            PageSize = Math.Clamp(pageSize ?? 30, 1, 100)
+            Page = page ?? 1,
+            PageSize = pageSize ?? 30
         }, ct);
 
         return Ok(res);

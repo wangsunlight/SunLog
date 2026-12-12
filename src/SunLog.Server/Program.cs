@@ -21,6 +21,7 @@ var app = builder.Build();
 
 await app.InitializeSunLogAsync();
 
+app.UseExceptionHandler();
 app.UseForwardedHeaders();
 app.UseDefaultFiles();
 app.UseStaticFiles();

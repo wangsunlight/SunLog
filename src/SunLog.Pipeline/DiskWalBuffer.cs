@@ -19,14 +19,18 @@ public sealed class DiskWalBuffer
         _directory = directory;
         _enabled = enabled;
         if (_enabled)
-            Directory.CreateDirectory(_directory);
+        {
+            try { Directory.CreateDirectory(_directory); }
+            catch { /* Handled gracefully during WriteSegmentAsync so boot never crashes on unwritable WAL path */ }
+        }
     }
 
-    public async Task<string?> WriteSegmentAsync(IReadOnlyList<LogEvent> batch, CancellationToken ct = default)
+    public async Task<string?> WriteSegmentAsync(IReadOnlyList<LogEvent> batch, string? scopeTag = null, CancellationToken ct = default)
     {
         if (!_enabled || batch.Count == 0) return null;
         Directory.CreateDirectory(_directory);
-        var path = Path.Combine(_directory, $"wal-{DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()}-{Guid.NewGuid():N}.jsonl");
+        var scopePrefix = string.IsNullOrWhiteSpace(scopeTag) ? string.Empty : $"s_{scopeTag}-";
+        var path = Path.Combine(_directory, $"wal-{scopePrefix}{DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()}-{Guid.NewGuid():N}.jsonl");
         await using var fs = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None, 32 * 1024, useAsync: true);
         await using var sw = new StreamWriter(fs, Encoding.UTF8);
 
@@ -68,7 +72,7 @@ public sealed class DiskWalBuffer
         }
     }
 
-    public async Task<List<(string Path, List<LogEvent> Events)>> ReadPendingSegmentsAsync(CancellationToken ct = default)
+    public async Task<List<(string Path, List<LogEvent> Events)>> ReadPendingSegmentsAsync(string? scopeTag = null, CancellationToken ct = default)
     {
         var results = new List<(string, List<LogEvent>)>();
         if (!_enabled || !Directory.Exists(_directory))
@@ -77,6 +81,18 @@ public sealed class DiskWalBuffer
         var files = Directory.GetFiles(_directory, "wal-*.jsonl").OrderBy(f => f, StringComparer.Ordinal).ToArray();
         foreach (var file in files)
         {
+            var fileName = Path.GetFileName(file);
+            if (fileName.StartsWith("wal-s_", StringComparison.Ordinal))
+            {
+                var rest = fileName["wal-s_".Length..];
+                var dashIdx = rest.IndexOf('-');
+                var fileScope = dashIdx > 0 ? rest[..dashIdx] : null;
+                // Strictly isolate WAL segments across distinct databases sharing the same WAL directory:
+                // NEVER import or delete segments belonging to another database scope!
+                if (string.IsNullOrWhiteSpace(scopeTag) || !string.Equals(fileScope, scopeTag, StringComparison.OrdinalIgnoreCase))
+                    continue;
+            }
+
             var events = new List<LogEvent>();
             var readFailed = false;
             try

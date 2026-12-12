@@ -180,7 +180,8 @@ public sealed record StackOccurrenceUpdate(
 public sealed record StackUpsertResult(
     IssueStack Stack,
     bool IsNew,
-    bool IsRegressed
+    bool IsRegressed,
+    DateTimeOffset? EventOccurredAt = null
 );
 
 public sealed record AlertRule
@@ -213,6 +214,9 @@ public sealed record EventQuery
     public string? Search { get; init; }
     public DateTimeOffset? FromUtc { get; init; }
     public DateTimeOffset? ToUtc { get; init; }
+    /// <summary>Optional keyset pagination cursor (ordered by timestamp_ms DESC, id DESC) to prevent concurrent drift duplicates.</summary>
+    public long? CursorTimestampMs { get; init; }
+    public string? CursorEventId { get; init; }
     public int Page { get; init; } = 1;
     public int PageSize { get; init; } = 50;
 }
@@ -266,8 +270,6 @@ public sealed record DashboardStats
     public long AffectedUsers24h { get; init; }
     public long TotalProjects { get; init; }
     public double ErrorRatePercent => TotalEvents24h <= 0 ? 0 : Math.Round((double)ErrorEvents24h / TotalEvents24h * 100.0, 2);
-    public string MetadataProvider { get; init; } = "sqlite";
-    public string EventProvider { get; init; } = "sqlite";
     public long QueuedInPipeline { get; init; }
     public long TotalIngestedSinceBoot { get; init; }
 }

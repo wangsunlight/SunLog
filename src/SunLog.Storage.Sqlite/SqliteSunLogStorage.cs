@@ -75,7 +75,6 @@ public sealed class SqliteSunLogStorage : DapperRelationalStore
             total_occurrences INTEGER NOT NULL DEFAULT 1,
             affected_users INTEGER NOT NULL DEFAULT 0,
             sample_event_id TEXT,
-            ai_diagnosis_json TEXT,
             UNIQUE(project_id, stack_hash)
         );
 
@@ -87,6 +86,12 @@ public sealed class SqliteSunLogStorage : DapperRelationalStore
             user_key TEXT NOT NULL,
             PRIMARY KEY (stack_id, user_key)
         );
+
+        CREATE TABLE IF NOT EXISTS sunlog_stack_events (
+            event_id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_stack_events_project ON sunlog_stack_events(project_id);
 
         CREATE TABLE IF NOT EXISTS sunlog_alert_rules (
             id TEXT PRIMARY KEY,

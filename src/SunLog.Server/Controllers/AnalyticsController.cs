@@ -13,10 +13,13 @@ public sealed class AnalyticsController(
     [HttpGet("/api/dashboard")]
     public async Task<IActionResult> GetDashboard([FromQuery] string? projectId, [FromQuery] int? hours, CancellationToken ct)
     {
+        if (hours.HasValue && (hours.Value < 1 || hours.Value > 720))
+            return BadRequest(new { error = "统计窗口 hours 必须在 1~720 之间" });
+
         var (allowed, effectivePid, allowedSet) = ResolveProjectScope(projectId);
         if (!allowed) return ForbiddenJson();
 
-        var windowHours = Math.Clamp(hours ?? 24, 1, 720);
+        var windowHours = hours ?? 24;
         var projects = await meta.GetProjectsAsync(ct);
 
         if (allowedSet is not null && effectivePid is null)
@@ -31,8 +34,6 @@ public sealed class AnalyticsController(
                 RegressedIssuesCount = regressed,
                 AffectedUsers24h = users,
                 TotalProjects = projects.Count(p => allowedSet.Contains(p.Id)),
-                MetadataProvider = meta.ProviderName,
-                EventProvider = events.ProviderName,
                 QueuedInPipeline = pipeline.QueuedCount,
                 TotalIngestedSinceBoot = pipeline.TotalIngested
             });
@@ -49,8 +50,6 @@ public sealed class AnalyticsController(
             RegressedIssuesCount = regressedIssues,
             AffectedUsers24h = u24,
             TotalProjects = allowedSet is null ? projects.Count : projects.Count(p => allowedSet.Contains(p.Id)),
-            MetadataProvider = meta.ProviderName,
-            EventProvider = events.ProviderName,
             QueuedInPipeline = pipeline.QueuedCount,
             TotalIngestedSinceBoot = pipeline.TotalIngested
         });
@@ -63,11 +62,16 @@ public sealed class AnalyticsController(
         [FromQuery] int? bucketMinutes,
         CancellationToken ct)
     {
+        if (hours.HasValue && (hours.Value < 1 || hours.Value > 720))
+            return BadRequest(new { error = "统计窗口 hours 必须在 1~720 之间" });
+        if (bucketMinutes.HasValue && (bucketMinutes.Value < 1 || bucketMinutes.Value > 1440))
+            return BadRequest(new { error = "时间桶粒度 bucketMinutes 必须在 1~1440 之间" });
+
         var (allowed, effectivePid, allowedSet) = ResolveProjectScope(projectId);
         if (!allowed) return ForbiddenJson();
 
-        var h = Math.Clamp(hours ?? 24, 1, 720);
-        var b = Math.Clamp(bucketMinutes ?? (h <= 6 ? 15 : 60), 1, 1440);
+        var h = hours ?? 24;
+        var b = bucketMinutes ?? (h <= 6 ? 15 : 60);
         var now = DateTimeOffset.UtcNow;
 
         if (allowedSet is { Count: 0 })

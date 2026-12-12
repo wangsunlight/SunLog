@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using SunLog.Core.Models;
@@ -47,13 +48,14 @@ public sealed class SourceMapSymbolicator
             ?? throw new FormatException("Invalid SourceMap v3 JSON (missing 'version: 3' or 'mappings').");
 
         var safeProj = SanitizeSegment(projectId);
-        var safeRel = SanitizeSegment(release);
+        var encodedRel = EncodeReleaseDirectory(release);
         var safeFile = SanitizeFileName(bundleFileName);
         if (!safeFile.EndsWith(".map", StringComparison.OrdinalIgnoreCase))
             safeFile += ".map";
 
-        var dir = ResolveSafePath(_rootDir, safeProj, safeRel);
+        var dir = ResolveSafePath(_rootDir, safeProj, encodedRel);
         Directory.CreateDirectory(dir);
+        await File.WriteAllTextAsync(ResolveSafePath(dir, ".release"), release, Encoding.UTF8, ct);
         var fullPath = ResolveSafePath(dir, safeFile);
 
         await File.WriteAllTextAsync(fullPath, mapJsonContent, Encoding.UTF8, ct);
@@ -100,7 +102,10 @@ public sealed class SourceMapSymbolicator
             var pid = Path.GetFileName(pDir);
             foreach (var rDir in Directory.GetDirectories(pDir))
             {
-                var rel = Path.GetFileName(rDir);
+                var relMetaPath = Path.Combine(rDir, ".release");
+                var rel = File.Exists(relMetaPath)
+                    ? File.ReadAllText(relMetaPath, Encoding.UTF8).Trim()
+                    : Path.GetFileName(rDir);
                 foreach (var file in Directory.GetFiles(rDir, "*.map"))
                 {
                     var fi = new FileInfo(file);
@@ -144,7 +149,7 @@ public sealed class SourceMapSymbolicator
         if (string.IsNullOrWhiteSpace(baseName)) return null;
 
         var safeFile = SanitizeFileName(baseName.EndsWith(".map", StringComparison.OrdinalIgnoreCase) ? baseName : baseName + ".map");
-        var path = ResolveSafePath(_rootDir, SanitizeSegment(projectId), SanitizeSegment(release), safeFile);
+        var path = ResolveSafePath(_rootDir, SanitizeSegment(projectId), EncodeReleaseDirectory(release), safeFile);
         if (!File.Exists(path)) return null;
 
         if (!_cache.TryGetValue(path, out var map))
@@ -259,6 +264,19 @@ public sealed class SourceMapSymbolicator
 
                 currentLine.Add(new MappingSegment(prevGenCol, prevSource, prevOrigLine, prevOrigCol, nameIdx));
             }
+            else
+            {
+                // SourceMap v3 1-field segment explicitly marks an unmapped generated region;
+                // recording SourceIndex = -1 prevents misattributing unmapped code to an earlier segment.
+                currentLine.Add(new MappingSegment(prevGenCol, -1, -1, -1, null));
+            }
+        }
+
+        // Ensure segments on every generated line are ordered by generated column for accurate lookup
+        foreach (var lineSegs in lines)
+        {
+            if (lineSegs.Count > 1)
+                lineSegs.Sort(static (a, b) => a.GeneratedColumn.CompareTo(b.GeneratedColumn));
         }
 
         return lines;
@@ -266,7 +284,7 @@ public sealed class SourceMapSymbolicator
 
     private static int DecodeVlq(string input, ref int index)
     {
-        var result = 0;
+        uint result = 0;
         var shift = 0;
         bool continuation;
 
@@ -279,18 +297,21 @@ public sealed class SourceMapSymbolicator
 
             continuation = (digit & 32) != 0;
             digit &= 31;
-            result += digit << shift;
+            if (shift < 32)
+                result |= (uint)digit << shift;
             shift += 5;
         } while (continuation);
 
         var negate = (result & 1) == 1;
-        var value = result >> 1;
+        var value = (int)(result >> 1);
         return negate ? -value : value;
     }
 
-    private static string ExtractCodeWindow(string sourceContent, int targetLineOneBased)
+    private static string? ExtractCodeWindow(string sourceContent, int targetLineOneBased)
     {
         var lines = sourceContent.Replace("\r\n", "\n").Split('\n');
+        if (targetLineOneBased < 1 || targetLineOneBased > lines.Length)
+            return null;
         var start = Math.Max(1, targetLineOneBased - 2);
         var end = Math.Min(lines.Length, targetLineOneBased + 2);
         var sb = new StringBuilder();
@@ -330,6 +351,15 @@ public sealed class SourceMapSymbolicator
         if (!combined.StartsWith(_rootFullPath, StringComparison.OrdinalIgnoreCase))
             throw new InvalidOperationException("Invalid SourceMap path outside configured root directory.");
         return combined;
+    }
+
+    private static string EncodeReleaseDirectory(string release)
+    {
+        var normalized = string.IsNullOrWhiteSpace(release) ? "default" : release.Trim();
+        var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(normalized))).ToLowerInvariant()[..12];
+        var safePrefix = SanitizeSegment(normalized);
+        if (safePrefix.Length > 40) safePrefix = safePrefix[..40];
+        return $"{safePrefix}--{hash}";
     }
 
     private static string SanitizeSegment(string s)
@@ -374,13 +404,13 @@ public sealed class SourceMapSymbolicator
             var segs = lines[generatedLineZeroBased];
             if (segs.Count == 0) return null;
 
-            MappingSegment? best = segs[0];
+            MappingSegment? best = null;
             foreach (var seg in segs)
             {
                 if (seg.GeneratedColumn <= generatedColZeroBased) best = seg;
                 else break;
             }
-            return best;
+            return best is not null && best.SourceIndex >= 0 ? best : null;
         }
     }
 }

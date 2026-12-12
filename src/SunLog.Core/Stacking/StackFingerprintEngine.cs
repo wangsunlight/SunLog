@@ -50,8 +50,13 @@ public sealed partial class StackFingerprintEngine
             ? NormalizeFunctionName(appFrames[0].Function)
             : (!string.IsNullOrWhiteSpace(ev.Http?.Url) ? $"{ev.Http.Method ?? "GET"} {NormalizeUrl(ev.Http.Url)}" : ev.ServiceName);
 
+        var serviceKey = string.IsNullOrWhiteSpace(ev.ServiceName) ? "default" : ev.ServiceName.Trim().ToLowerInvariant();
+        var envKey = string.IsNullOrWhiteSpace(ev.Environment) ? "production" : ev.Environment.Trim().ToLowerInvariant();
+
         var signatureBuilder = new StringBuilder(256);
         signatureBuilder.Append(ev.ProjectId).Append('|')
+            .Append(serviceKey).Append('|')
+            .Append(envKey).Append('|')
             .Append(exType).Append('|');
 
         if (appFrames.Count > 0)

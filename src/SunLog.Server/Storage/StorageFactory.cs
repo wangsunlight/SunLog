@@ -11,18 +11,7 @@ namespace SunLog.Server.Storage;
 public sealed record StorageTopologyInfo(
     string MetadataProvider,
     string EventProvider,
-    bool IsHybridMode,
-    IReadOnlyList<StorageDriverDescriptor> SupportedDrivers
-);
-
-public sealed record StorageDriverDescriptor(
-    string Id,
-    string Name,
-    string Category,
-    bool SupportsMetadata,
-    bool SupportsEvents,
-    string RecommendedScale,
-    string Highlights
+    bool IsHybridMode
 );
 
 /// <summary>
@@ -84,15 +73,7 @@ public static class StorageFactory
         return new StorageTopologyInfo(
             MetadataProvider: metadata.ProviderName,
             EventProvider: events.ProviderName,
-            IsHybridMode: !ReferenceEquals(metadata, events),
-            SupportedDrivers:
-            [
-                new("sqlite", "SQLite 3 (默认)", "嵌入式单机", true, true, "≤ 100 万条/天", "零配置、单文件 WAL 模式 + FTS5 全文检索，Docker 开箱即用"),
-                new("mysql", "MySQL 8+", "关系型生产库", true, true, "100 万 ~ 1000 万条/天", "InnoDB + FULLTEXT 索引 + 批量多行写入，兼容现有运维体系"),
-                new("postgres", "PostgreSQL 15+", "关系型生产库", true, true, "100 万 ~ 3000 万条/天", "Npgsql Binary COPY 极速写入 + JSONB + GIN 全文索引"),
-                new("clickhouse", "ClickHouse", "海量列式 OLAP", false, true, "1 亿+ 条/天", "MergeTree 按天分区 + TTL 自动淘汰 + BloomFilter 索引 + 10:1 压缩"),
-                new("doris", "Apache Doris", "MPP 实时分析数仓", false, true, "1 亿+ 条/天", "HTTP Stream Load 毫秒级高吞吐导入 + 倒排全文索引 + MySQL 协议查询")
-            ]
+            IsHybridMode: !ReferenceEquals(metadata, events)
         );
     }
 

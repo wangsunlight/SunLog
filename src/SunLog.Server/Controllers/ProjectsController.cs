@@ -116,11 +116,12 @@ public sealed class ProjectsController(
         var existing = await meta.GetProjectByIdAsync(id, ct);
         if (existing is null) return NotFound();
 
-        // Serialize project deletion with pipeline flushes so buffered/queued events never write zombie rows back
+        // Serialize project deletion with pipeline flushes; mark deleted ONLY after DB delete succeeds
+        // so a failed delete never permanently blocks ingestion for a still-existing project!
         await pipeline.ExecuteWithFlushLockAsync(async () =>
         {
-            pipeline.MarkProjectDeleted(id);
             await meta.DeleteProjectAsync(id, ct);
+            pipeline.MarkProjectDeleted(id);
             if (!ReferenceEquals(meta, events))
             {
                 try

@@ -52,7 +52,6 @@ public sealed class PostgresSunLogStorage : DapperRelationalStore
             total_occurrences BIGINT NOT NULL DEFAULT 1,
             affected_users BIGINT NOT NULL DEFAULT 0,
             sample_event_id TEXT NULL,
-            ai_diagnosis_json JSONB NULL,
             UNIQUE (project_id, stack_hash)
         );
         CREATE INDEX IF NOT EXISTS idx_pg_stacks_proj_status ON sunlog_issue_stacks(project_id, status, last_seen_at DESC);
@@ -62,6 +61,12 @@ public sealed class PostgresSunLogStorage : DapperRelationalStore
             user_key TEXT NOT NULL,
             PRIMARY KEY (stack_id, user_key)
         );
+
+        CREATE TABLE IF NOT EXISTS sunlog_stack_events (
+            event_id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_pg_stack_events_project ON sunlog_stack_events(project_id);
 
         CREATE TABLE IF NOT EXISTS sunlog_alert_rules (
             id TEXT PRIMARY KEY,

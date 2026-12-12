@@ -51,7 +51,6 @@ public sealed class MySqlSunLogStorage : DapperRelationalStore
             total_occurrences BIGINT NOT NULL DEFAULT 1,
             affected_users BIGINT NOT NULL DEFAULT 0,
             sample_event_id VARCHAR(128) NULL,
-            ai_diagnosis_json LONGTEXT NULL,
             UNIQUE KEY uk_project_hash (project_id, stack_hash),
             KEY idx_project_status_last (project_id, status, last_seen_at DESC)
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
@@ -60,6 +59,12 @@ public sealed class MySqlSunLogStorage : DapperRelationalStore
             stack_id VARCHAR(64) NOT NULL,
             user_key VARCHAR(128) NOT NULL,
             PRIMARY KEY (stack_id, user_key)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+        CREATE TABLE IF NOT EXISTS sunlog_stack_events (
+            event_id VARCHAR(128) PRIMARY KEY,
+            project_id VARCHAR(64) NOT NULL,
+            KEY idx_stack_events_project (project_id)
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
         CREATE TABLE IF NOT EXISTS sunlog_alert_rules (

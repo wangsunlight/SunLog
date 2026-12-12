@@ -17,7 +17,12 @@ public interface ISunLogMetadataStore
     Task<ProjectInfo> UpsertProjectAsync(ProjectInfo project, CancellationToken ct = default);
     Task DeleteProjectAsync(string projectId, CancellationToken ct = default);
 
-    Task<StackUpsertResult> UpsertStackOccurrenceAsync(StackOccurrenceUpdate update, CancellationToken ct = default);
+    /// <summary>
+    /// Atomically claims SampleEventId in durable storage before creating/updating the issue stack so restarts,
+    /// WAL replays, and mutated duplicate event IDs never double-count or create a second issue stack.
+    /// Returns null when the event ID was already aggregated.
+    /// </summary>
+    Task<StackUpsertResult?> UpsertStackOccurrenceAsync(StackOccurrenceUpdate update, CancellationToken ct = default);
     Task<PagedResult<IssueStack>> QueryStacksAsync(StackQuery query, CancellationToken ct = default);
     Task<IssueStack?> GetStackAsync(string stackId, CancellationToken ct = default);
     Task<IssueStack?> GetStackByHashAsync(string projectId, string stackHash, CancellationToken ct = default);

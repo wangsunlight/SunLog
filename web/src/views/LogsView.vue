@@ -296,16 +296,37 @@ function toggleLiveTail() {
   }
 }
 
+const levelRankMap: Record<string, number> = {
+  trace: 0,
+  debug: 1,
+  info: 2,
+  warning: 3,
+  error: 4,
+  fatal: 5
+};
+
 function matchesClientLiveFilter(ev: LogEvent): boolean {
   if (props.projectId && ev.projectId !== props.projectId) return false;
+  if (levelFilter.value) {
+    const minRank = levelRankMap[levelFilter.value] ?? 0;
+    const evRank = levelRankMap[ev.level] ?? 0;
+    if (evRank < minRank) return false;
+  }
   if (eventTypeFilter.value && ev.eventType !== eventTypeFilter.value) return false;
+  const fromIso = computeFromUtc();
+  if (fromIso) {
+    const evMs = Date.parse(ev.timestamp);
+    const fromMs = Date.parse(fromIso);
+    if (!Number.isNaN(evMs) && !Number.isNaN(fromMs) && evMs < fromMs) return false;
+  }
   const svc = serviceFilter.value.trim().toLowerCase();
   if (svc && ev.serviceName.toLowerCase() !== svc) return false;
   const tid = traceIdFilter.value.trim().toLowerCase();
   if (tid && (ev.traceId ?? '').toLowerCase() !== tid) return false;
   const kw = search.value.trim().toLowerCase();
   if (kw) {
-    const hay = `${ev.message} ${ev.serviceName} ${ev.exceptionType ?? ''} ${ev.traceId ?? ''}`.toLowerCase();
+    const tagsText = ev.tags ? Object.entries(ev.tags).map(([k, v]) => `${k}:${v}`).join(' ') : '';
+    const hay = `${ev.message} ${ev.serviceName} ${ev.exceptionType ?? ''} ${ev.traceId ?? ''} ${tagsText}`.toLowerCase();
     if (!hay.includes(kw)) return false;
   }
   return true;
@@ -313,8 +334,9 @@ function matchesClientLiveFilter(ev: LogEvent): boolean {
 
 function startLiveTail(notify = false) {
   stopLiveTail();
-  // Cancel any in-flight paged query so stale previous-project responses cannot overwrite the live stream
+  // Cancel any in-flight paged query and immediately clear loading state so switching to Live Tail never hangs on spinner
   loadSeq++;
+  loading.value = false;
   page.value = 1;
   events.value = [];
   totalCount.value = 0;
@@ -325,6 +347,8 @@ function startLiveTail(notify = false) {
   if (eventTypeFilter.value) params.set('eventType', eventTypeFilter.value);
   if (serviceFilter.value.trim()) params.set('serviceName', serviceFilter.value.trim());
   if (traceIdFilter.value.trim()) params.set('traceId', traceIdFilter.value.trim());
+  const fromIso = computeFromUtc();
+  if (fromIso) params.set('fromUtc', fromIso);
   const url = `/api/live-tail${params.toString() ? `?${params.toString()}` : ''}`;
 
   const currentEs = new EventSource(url);

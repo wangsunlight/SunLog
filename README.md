@@ -22,8 +22,8 @@ Exceptionless and Sentry are powerful, yet heavy to self-host (requiring Elastic
   - **SQLite 3** (Default, WAL + FTS5 full-text search)
   - **MySQL 8+** (InnoDB + FULLTEXT + batched multi-row inserts)
   - **PostgreSQL 15+** (Npgsql Binary `COPY` + JSONB + GIN FTS)
-  - **ClickHouse** (`MergeTree` daily partitions + TTL + BloomFilter + `ClickHouseBulkCopy`)
-  - **Apache Doris** (HTTP Stream Load with 307 redirect + Inverted Index + MySQL protocol queries)
+  - **ClickHouse** (`ReplacingMergeTree` daily partitions + `FINAL` dedup + BloomFilter + `ClickHouseBulkCopy`)
+  - **Apache Doris** (`UNIQUE KEY` Merge-on-Write + HTTP Stream Load with 307 redirect + Inverted Index + MySQL protocol queries)
 - **Exceptionless-Grade Smart Stacking**: Normalizes C# `async` state-machine frames (`<Method>d__14.MoveNext()`), GUIDs, IDs, and V8 JS stack frames into clean grouped Issues with automatic **Fixed → Regressed** detection.
 - **High-Throughput Non-Blocking Pipeline**: Bounded lock-free queue + Disk WAL + Micro-Batching + Gzip ingestion + Tail-Based Sampling + Pre-Storage PII/Secret Scrubbing (JWT, API Keys, Bearer tokens, DB passwords).
 - **First-Class Self-Developed SDKs + Open Standards**:
@@ -42,7 +42,7 @@ cd SunLog
 docker compose up -d
 ```
 
-Open **`http://localhost:5100`**, sign in with **`admin` / `admin123`** (please change on first login), and click **「模拟生产流量」** to explore live charts, smart issue grouping, the monospace **Raw Logs** stream, trace correlation, PII scrubbing, and RBAC user management immediately.
+Open **`http://localhost:5100`**, sign in with **`admin` / `admin123`** (please change on first login), copy your project API key under **Projects**, and ship events via `.NET SDK`, `@sunlog/browser`, OTLP (`/v1/logs`), or CLEF (`/api/events/raw`) to explore live charts, smart issue grouping, the monospace **Raw Logs** stream, trace correlation, PII scrubbing, and RBAC user management.
 
 > **Default Demo Project API Key**: `sl_demo_default_key_sunlog` · **Default Admin**: `admin` / `admin123` (override via `SUNLOG_ADMIN_PASSWORD`)
 
@@ -57,8 +57,8 @@ Switch databases purely via environment variables or the included Compose profil
 | **SQLite 3** *(Default)* | Single DB | ≤ 1M logs/day | WAL mode + FTS5 full-text search, zero external infra | `docker compose up -d` |
 | **MySQL 8+** | Single DB | 1M – 10M/day | InnoDB + `FULLTEXT KEY` + batched multi-row inserts | `docker compose -f docker-compose.databases.yml --profile mysql up -d` |
 | **PostgreSQL 15+** | Single DB | 1M – 30M/day | Npgsql Binary `COPY` + `JSONB` + `GIN` FTS index | `docker compose -f docker-compose.databases.yml --profile postgres up -d` |
-| **ClickHouse** | Hybrid OLAP | 100M+ logs/day | `MergeTree` daily partition + TTL + `tokenbf_v1` + BulkCopy | `docker compose -f docker-compose.databases.yml --profile clickhouse up -d` |
-| **Apache Doris** | Hybrid OLAP | 100M+ logs/day | HTTP Stream Load JSON + Inverted Index + MySQL FE query | `docker compose -f docker-compose.databases.yml --profile doris up -d` |
+| **ClickHouse** | Hybrid OLAP | 100M+ logs/day | `ReplacingMergeTree` daily partition + `FINAL` + `tokenbf_v1` + BulkCopy | `docker compose -f docker-compose.databases.yml --profile clickhouse up -d` |
+| **Apache Doris** | Hybrid OLAP | 100M+ logs/day | `UNIQUE KEY` Merge-on-Write + HTTP Stream Load + Inverted Index | `docker compose -f docker-compose.databases.yml --profile doris up -d` |
 
 ---
 

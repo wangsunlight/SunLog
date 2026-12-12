@@ -3,12 +3,13 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Threading.RateLimiting;
 using Microsoft.AspNetCore.HttpOverrides;
-using SunLog.AI;
 using SunLog.Core.Models;
 using SunLog.Core.Security;
 using SunLog.Core.Stacking;
 using SunLog.Core.Storage;
 using SunLog.Pipeline;
+using SunLog.Server.Mcp;
+using SunLog.Server.Middleware;
 using SunLog.Server.Security;
 using SunLog.Server.Services;
 using SunLog.Server.Storage;
@@ -32,6 +33,8 @@ public static class SunLogServerExtensions
 
         var (metadataStore, eventStore) = StorageFactory.Create(storageOpts);
 
+        services.AddProblemDetails();
+        services.AddExceptionHandler<GlobalExceptionHandler>();
         services.AddControllers()
             .ConfigureApiBehaviorOptions(opt =>
             {
@@ -158,9 +161,10 @@ public static class SunLogServerExtensions
             }
         }
 
-        // Seed default administrator account & load/create persistent CSPRNG signing secret
+        // Seed default administrator account & load/create persistent CSPRNG signing secret + WAL scope tag
         await metadataStore.EnsureDefaultAdminAsync(secOpts.InitialAdminPassword);
         await app.Services.GetRequiredService<UserAuthService>().InitializeSigningKeyAsync(metadataStore);
+        await app.Services.GetRequiredService<SunLogIngestionPipeline>().ResolveStorageScopeTagAsync();
 
         if (!secOpts.DisableAuth && secOpts.InitialAdminPassword == "admin123")
         {

@@ -86,31 +86,48 @@ public sealed class AlertEngine
                         break;
 
                     case AlertTriggerType.SpikeRate:
-                        // Keyed per rule + project + stack so independent window lengths never corrupt each other
+                    {
+                        var windowMinutes = Math.Max(1, rule.WindowMinutes);
+                        var windowSpan = TimeSpan.FromMinutes(windowMinutes);
+                        var eventTime = upsert.EventOccurredAt ?? stack.LastSeenAt;
+                        var cutoff = now - windowSpan;
+
+                        // Historical backfills older than the sliding window must NEVER trigger a real-time spike alert!
+                        if (eventTime < cutoff)
+                            break;
+
+                        // Keyed per rule + project + stack so independent window lengths & stacks never corrupt each other
                         var windowKey = $"{rule.Id}:{stack.ProjectId}:{stack.StackHash}";
                         var queue = _spikeWindows.GetOrAdd(windowKey, _ => new ConcurrentQueue<DateTimeOffset>());
-                        queue.Enqueue(now);
+                        queue.Enqueue(eventTime);
 
-                        var cutoff = now.AddMinutes(-Math.Max(1, rule.WindowMinutes));
+                        // Count timestamps falling inside the active sliding window while pruning expired entries
+                        var activeCount = 0;
+                        foreach (var ts in queue)
+                        {
+                            if (ts >= cutoff) activeCount++;
+                        }
                         while (queue.TryPeek(out var oldest) && oldest < cutoff)
                             queue.TryDequeue(out _);
 
-                        if (queue.Count >= Math.Max(1, rule.Threshold))
+                        if (activeCount >= Math.Max(1, rule.Threshold))
                         {
                             triggered = true;
-                            reason = $"{rule.WindowMinutes} 分钟内突发达到 {queue.Count} 次（阈值 {rule.Threshold}）";
+                            reason = $"{windowMinutes} 分钟内突发达到 {activeCount} 次（阈值 {rule.Threshold}）";
                         }
                         break;
+                    }
                 }
 
                 if (!triggered) continue;
 
-                // Atomic cooldown check-and-reserve BEFORE dispatching (eliminates intra-batch & concurrent storms
-                // and isolates per-project cooldowns even when sharing a global "*" SpikeRate rule)
+                // Atomic cooldown check-and-reserve BEFORE dispatching:
+                // Scoped strictly per (ruleId, projectId, stackHash) so distinct projects AND distinct issues
+                // within the same project never suppress each other's alerts!
                 DateTimeOffset? persistedCooldownAt = null;
                 if (rule.TriggerType == AlertTriggerType.SpikeRate)
                 {
-                    persistedCooldownAt = await GetPersistedSpikeCooldownAsync(rule, stack.ProjectId, ct);
+                    persistedCooldownAt = await GetPersistedSpikeCooldownAsync(rule.Id, stack.ProjectId, stack.StackHash, ct);
                 }
 
                 if (!TryReserveCooldownSlot(rule, stack, now, persistedCooldownAt))
@@ -118,15 +135,15 @@ public sealed class AlertEngine
 
                 await _metadataStore.MarkAlertTriggeredAsync(rule.Id, now, ct);
                 if (rule.TriggerType == AlertTriggerType.SpikeRate)
-                    await PersistSpikeCooldownAsync(rule.Id, stack.ProjectId, now, ct);
+                    await PersistSpikeCooldownAsync(rule.Id, stack.ProjectId, stack.StackHash, now, ct);
                 _ = DispatchSilentlyAsync(rule, stack, reason);
             }
         }
     }
 
-    private async Task<DateTimeOffset?> GetPersistedSpikeCooldownAsync(AlertRule rule, string projectId, CancellationToken ct)
+    private async Task<DateTimeOffset?> GetPersistedSpikeCooldownAsync(string ruleId, string projectId, string stackHash, CancellationToken ct)
     {
-        var scopeKey = $"{rule.Id}:{projectId}";
+        var scopeKey = $"{ruleId}:{projectId}:{stackHash}";
         if (_persistedScopeCooldowns.TryGetValue(scopeKey, out var cached))
             return cached;
 
@@ -142,18 +159,13 @@ public sealed class AlertEngine
             // Fall through safely
         }
 
-        // Only single-project rules may fall back to rule.LastTriggeredAt on cold start;
-        // global "*" rules must never let Project A's LastTriggeredAt suppress Project B!
-        if (loaded is null && !string.Equals(rule.ProjectId, "*", StringComparison.Ordinal))
-            loaded = rule.LastTriggeredAt;
-
         _persistedScopeCooldowns[scopeKey] = loaded;
         return loaded;
     }
 
-    private async Task PersistSpikeCooldownAsync(string ruleId, string projectId, DateTimeOffset triggeredAt, CancellationToken ct)
+    private async Task PersistSpikeCooldownAsync(string ruleId, string projectId, string stackHash, DateTimeOffset triggeredAt, CancellationToken ct)
     {
-        var scopeKey = $"{ruleId}:{projectId}";
+        var scopeKey = $"{ruleId}:{projectId}:{stackHash}";
         _persistedScopeCooldowns[scopeKey] = triggeredAt;
         try
         {
@@ -161,7 +173,7 @@ public sealed class AlertEngine
         }
         catch (Exception ex)
         {
-            _logger.LogDebug(ex, "Failed to persist per-project spike cooldown for {ScopeKey}", scopeKey);
+            _logger.LogDebug(ex, "Failed to persist per-issue spike cooldown for {ScopeKey}", scopeKey);
         }
     }
 

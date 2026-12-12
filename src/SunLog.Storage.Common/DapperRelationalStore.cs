@@ -131,6 +131,7 @@ public abstract partial class DapperRelationalStore(string providerName)
             foreach (var statement in new[]
             {
                 "DELETE FROM sunlog_user_projects WHERE project_id = @projectId",
+                "DELETE FROM sunlog_stack_events WHERE project_id = @projectId",
                 "DELETE FROM sunlog_stack_users WHERE stack_id IN (SELECT id FROM sunlog_issue_stacks WHERE project_id = @projectId)",
                 "DELETE FROM sunlog_issue_stacks WHERE project_id = @projectId",
                 "DELETE FROM sunlog_alert_rules WHERE project_id = @projectId",

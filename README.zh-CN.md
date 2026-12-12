@@ -22,8 +22,8 @@
   - **SQLite 3**（默认零配置）：WAL 并发模式 + FTS5 全文检索。
   - **MySQL 8+**：InnoDB + `FULLTEXT KEY` + 批量多行极速写入。
   - **PostgreSQL 15+**：Npgsql Binary `COPY` 极速导入 + `JSONB` + `GIN` 全文索引。
-  - **ClickHouse**：`MergeTree` 按天分区 + TTL 自动过期 + `tokenbf_v1` 索引 + `ClickHouseBulkCopy`。
-  - **Apache Doris**：原生 HTTP Stream Load（自动处理 307 FE→BE 重定向）+ 倒排全文索引 + MySQL 协议查询。
+  - **ClickHouse**：`ReplacingMergeTree` 按天分区 + `FINAL` 去重 + `tokenbf_v1` 索引 + `ClickHouseBulkCopy`。
+  - **Apache Doris**：`UNIQUE KEY` Merge-on-Write + 原生 HTTP Stream Load（自动处理 307 FE→BE 重定向）+ 倒排全文索引 + MySQL 协议查询。
 - **Exceptionless 级智能堆栈指纹聚合**：自动剥离 C# 异步状态机噪声（`<CreateAsync>d__14.MoveNext()`）、动态 GUID/订单号与前端 V8 框架帧，自动聚合重复报错并精准监测 **已修复 → 版本回归（Regressed）**。
 - **高吞吐、不丢数据、零侵入管线**：无锁有界内存队列 + 本地磁盘 WAL 持久化 + 微批写入 + Gzip 压缩传输 + 尾部智能采样 + 入库前 **PII 敏感凭据自动脱敏**（自动擦除 JWT、API Key、Bearer Token 与数据库连接密码）。
 - **自研双端零依赖 SDK + 全协议兼容**：
@@ -42,7 +42,7 @@ cd SunLog
 docker compose up -d
 ```
 
-浏览器访问 **`http://localhost:5100`**，使用默认管理员账号 **`admin` / `admin123`** 登录，点击右上角 **「模拟生产流量」** 即可立刻体验：
+浏览器访问 **`http://localhost:5100`**，使用默认管理员账号 **`admin` / `admin123`** 登录（首次登录请及时修改密码），在 **项目管理** 中获取 API Key 并接入 `.NET SDK`、`@sunlog/browser`、OTLP 或 CLEF 上报后即可查看：
 1. 24 小时 ECharts 异常尖峰趋势图与服务热点排行
 2. `.NET` 后端超时、空引用与 `Vue 3` 前端报错自动聚合与去重
 3. 直观的等宽 **原始日志 Tab**（高亮搜索、内联堆栈、实时流、右侧抽屉详情）与跨前后端 `TraceId` 链路联动
@@ -61,8 +61,8 @@ docker compose up -d
 | **SQLite 3**（默认） | 单库一体化 | ≤ 100 万条/天 | 零外部依赖、WAL + FTS5 全文检索 | `docker compose up -d` |
 | **MySQL 8+** | 单库一体化 | 100 万 ~ 1000 万/天 | InnoDB + `FULLTEXT KEY` + 批量多行入库 | `docker compose -f docker-compose.databases.yml --profile mysql up -d` |
 | **PostgreSQL 15+** | 单库一体化 | 100 万 ~ 3000 万/天 | Npgsql Binary `COPY` + JSONB + GIN 全文索引 | `docker compose -f docker-compose.databases.yml --profile postgres up -d` |
-| **ClickHouse** | 混合 OLAP | 1 亿+ 条/天 | `MergeTree` 按天分区 + TTL + BloomFilter + BulkCopy | `docker compose -f docker-compose.databases.yml --profile clickhouse up -d` |
-| **Apache Doris** | 混合 OLAP | 1 亿+ 条/天 | HTTP Stream Load 毫秒导入 + 倒排索引 + MySQL 协议查询 | `docker compose -f docker-compose.databases.yml --profile doris up -d` |
+| **ClickHouse** | 混合 OLAP | 1 亿+ 条/天 | `ReplacingMergeTree` 按天分区 + `FINAL` + BloomFilter + BulkCopy | `docker compose -f docker-compose.databases.yml --profile clickhouse up -d` |
+| **Apache Doris** | 混合 OLAP | 1 亿+ 条/天 | `UNIQUE KEY` Merge-on-Write + HTTP Stream Load + 倒排索引 | `docker compose -f docker-compose.databases.yml --profile doris up -d` |
 
 ---
 

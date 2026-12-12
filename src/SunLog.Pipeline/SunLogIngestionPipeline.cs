@@ -1,4 +1,6 @@
 using System.Collections.Concurrent;
+using System.Security.Cryptography;
+using System.Text;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using SunLog.Core.Models;
@@ -37,6 +39,8 @@ public sealed class SunLogIngestionPipeline : BackgroundService
     private readonly ConcurrentDictionary<string, byte> _pendingStackEventIds = new(StringComparer.Ordinal);
     // Tracks deleted projects so buffered/queued/WAL events are discarded instead of resurrecting zombie data
     private readonly ConcurrentDictionary<string, byte> _deletedProjects = new(StringComparer.OrdinalIgnoreCase);
+    private readonly SemaphoreSlim _scopeLock = new(1, 1);
+    private string? _storageScopeTag;
 
     private long _queuedCount;
     private long _totalIngested;
@@ -162,16 +166,51 @@ public sealed class SunLogIngestionPipeline : BackgroundService
     /// <summary>
     /// Replays all pending WAL segments on disk, rebuilding BOTH events AND issue stacks/alerts idempotently.
     /// </summary>
+    /// <summary>
+    /// Resolves and persists a stable per-database WAL scope tag so switching databases on a shared
+    /// WAL directory never cross-contaminates or deletes another database's pending WAL segments.
+    /// </summary>
+    public async Task<string?> ResolveStorageScopeTagAsync(CancellationToken ct = default)
+    {
+        if (_storageScopeTag is not null) return _storageScopeTag;
+        await _scopeLock.WaitAsync(ct);
+        try
+        {
+            if (_storageScopeTag is not null) return _storageScopeTag;
+            var metaScope = await _metadataStore.GetSettingAsync("wal_storage_scope_id", ct);
+            if (string.IsNullOrWhiteSpace(metaScope))
+            {
+                metaScope = Guid.NewGuid().ToString("N")[..16];
+                await _metadataStore.SetSettingAsync("wal_storage_scope_id", metaScope, ct);
+            }
+
+            var composite = $"{metaScope}:{_metadataStore.ProviderName}:{_eventStore.ProviderName}";
+            var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(composite))).ToLowerInvariant();
+            _storageScopeTag = hash[..12];
+            return _storageScopeTag;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Unable to resolve WAL storage scope tag yet");
+            return null;
+        }
+        finally
+        {
+            _scopeLock.Release();
+        }
+    }
+
     public async Task<int> ReplayPendingWalAsync(CancellationToken ct = default)
     {
         var totalReplayed = 0;
-        var pending = await _wal.ReadPendingSegmentsAsync(ct);
+        var scopeTag = await ResolveStorageScopeTagAsync(ct);
+        var pending = await _wal.ReadPendingSegmentsAsync(scopeTag, ct);
         foreach (var (path, events) in pending)
         {
             try
             {
                 var (prepared, stackUpdates) = PrepareEventsFaultTolerantly(events, alreadyScrubbed: false, skipMemoryDedup: true);
-                var (committed, hasFailures) = await CommitPreparedBatchIdempotentlyAsync(prepared, stackUpdates, ct);
+                var (committed, _, hasFailures) = await CommitPreparedBatchIdempotentlyAsync(prepared, stackUpdates, ct);
                 totalReplayed += committed;
                 if (committed > 0)
                     Interlocked.Add(ref _totalIngested, committed);
@@ -285,26 +324,54 @@ public sealed class SunLogIngestionPipeline : BackgroundService
         var (prepared, stackUpdates) = PrepareEventsFaultTolerantly(rawBatch, alreadyScrubbed: false, skipMemoryDedup: false);
         if (prepared.Count == 0) return;
 
-        var walPath = await _wal.WriteSegmentAsync(prepared, ct);
+        var scopeTag = await ResolveStorageScopeTagAsync(ct);
+        string? walPath = null;
         try
         {
-            var (newlyInserted, hasFailures) = await CommitPreparedBatchIdempotentlyAsync(prepared, stackUpdates, ct);
+            walPath = await _wal.WriteSegmentAsync(prepared, scopeTag, ct);
+        }
+        catch (Exception walEx)
+        {
+            // Never silently discard dequeued logs when WAL disk write fails: attempt direct DB write
+            // and accurately increment TotalDropped for any event that also fails storage persistence!
+            _logger.LogError(walEx, "Failed to write WAL segment for {Count} events; attempting direct storage commit", prepared.Count);
+        }
+
+        try
+        {
+            var (newlyInserted, failedEventCount, hasFailures) = await CommitPreparedBatchIdempotentlyAsync(prepared, stackUpdates, ct);
             if (newlyInserted > 0)
                 Interlocked.Add(ref _totalIngested, newlyInserted);
 
-            if (!hasFailures)
+            if (walPath is not null)
             {
-                _wal.CommitSegment(walPath);
+                if (!hasFailures)
+                {
+                    _wal.CommitSegment(walPath);
+                }
+                else
+                {
+                    _logger.LogWarning("Batch commit had recoverable partial/stack failures; retained WAL segment {Path} for recovery", walPath);
+                }
             }
-            else
+            else if (failedEventCount > 0)
             {
-                _logger.LogWarning("Batch commit had recoverable partial/stack failures; retained WAL segment {Path} for recovery", walPath);
+                Interlocked.Add(ref _totalDropped, failedEventCount);
+                _logger.LogError("Dropped {Count} events because both WAL write and storage persistence failed", failedEventCount);
             }
         }
         catch (Exception ex)
         {
-            // Keep WAL segment on disk if storage is temporarily unavailable; ReplayPendingWalAsync recovers it!
-            _logger.LogError(ex, "Batch commit failed; retained WAL segment {Path} for recovery", walPath);
+            if (walPath is not null)
+            {
+                // Keep WAL segment on disk if storage is temporarily unavailable; ReplayPendingWalAsync recovers it!
+                _logger.LogError(ex, "Batch commit failed; retained WAL segment {Path} for recovery", walPath);
+            }
+            else
+            {
+                Interlocked.Add(ref _totalDropped, prepared.Count);
+                _logger.LogError(ex, "Batch commit failed and WAL was unavailable; dropped {Count} events", prepared.Count);
+            }
         }
     }
 
@@ -350,32 +417,11 @@ public sealed class SunLogIngestionPipeline : BackgroundService
                 if (!alreadyScrubbed && _options.EnablePiiScrubbing)
                     ev = _piiScrubber.Scrub(ev);
 
-                var isIssueCandidate = ev.Level >= LogEventLevel.Error
-                    || ev.EventType is LogEventType.Error or LogEventType.Frontend
-                    || !string.IsNullOrWhiteSpace(ev.ExceptionType);
-
-                if (isIssueCandidate)
+                if (IsIssueCandidate(ev))
                 {
-                    var fp = _fingerprintEngine.Compute(ev);
-                    ev = ev with
-                    {
-                        StackHash = string.IsNullOrWhiteSpace(ev.StackHash) ? fp.StackHash : ev.StackHash,
-                        StackFrames = ev.StackFrames.Count > 0 ? ev.StackFrames : fp.ParsedFrames
-                    };
-
-                    stackUpdates[ev.Id] = new StackOccurrenceUpdate(
-                        ProjectId: ev.ProjectId,
-                        StackHash: ev.StackHash,
-                        Title: fp.Title,
-                        ExceptionType: ev.ExceptionType,
-                        Culprit: fp.Culprit,
-                        ServiceName: ev.ServiceName,
-                        Environment: ev.Environment,
-                        Level: ev.Level,
-                        Release: ev.Release,
-                        OccurredAt: ev.Timestamp,
-                        SampleEventId: ev.Id,
-                        UserId: ev.UserId);
+                    var (enriched, stackUpdate) = BuildStackUpdate(ev);
+                    ev = enriched;
+                    stackUpdates[ev.Id] = stackUpdate;
                 }
 
                 prepared.Add(ev);
@@ -391,12 +437,43 @@ public sealed class SunLogIngestionPipeline : BackgroundService
         return (prepared, stackUpdates);
     }
 
-    private async Task<(int NewlyInserted, bool HasRecoverableFailures)> CommitPreparedBatchIdempotentlyAsync(
+    private static bool IsIssueCandidate(LogEvent ev)
+        => ev.Level >= LogEventLevel.Error
+        || ev.EventType is LogEventType.Error or LogEventType.Frontend
+        || !string.IsNullOrWhiteSpace(ev.ExceptionType);
+
+    private (LogEvent Enriched, StackOccurrenceUpdate Update) BuildStackUpdate(LogEvent ev)
+    {
+        var fp = _fingerprintEngine.Compute(ev);
+        var enriched = ev with
+        {
+            StackHash = string.IsNullOrWhiteSpace(ev.StackHash) ? fp.StackHash : ev.StackHash,
+            StackFrames = ev.StackFrames.Count > 0 ? ev.StackFrames : fp.ParsedFrames
+        };
+
+        var upd = new StackOccurrenceUpdate(
+            ProjectId: enriched.ProjectId,
+            StackHash: enriched.StackHash,
+            Title: fp.Title,
+            ExceptionType: enriched.ExceptionType,
+            Culprit: fp.Culprit,
+            ServiceName: enriched.ServiceName,
+            Environment: enriched.Environment,
+            Level: enriched.Level,
+            Release: enriched.Release,
+            OccurredAt: enriched.Timestamp,
+            SampleEventId: enriched.Id,
+            UserId: enriched.UserId);
+
+        return (enriched, upd);
+    }
+
+    private async Task<(int NewlyInserted, int FailedEventCount, bool HasRecoverableFailures)> CommitPreparedBatchIdempotentlyAsync(
         IReadOnlyList<LogEvent> prepared,
         Dictionary<string, StackOccurrenceUpdate> stackUpdatesByEventId,
         CancellationToken ct)
     {
-        if (prepared.Count == 0) return (0, false);
+        if (prepared.Count == 0) return (0, 0, false);
 
         // Filter out events targeting deleted projects so buffered/WAL events never resurrect zombie data
         var existingProjectCache = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
@@ -417,7 +494,7 @@ public sealed class SunLogIngestionPipeline : BackgroundService
         }
 
         if (activePrepared.Count == 0)
-            return (0, false);
+            return (0, 0, false);
 
         HashSet<string> insertedIds;
         var failedEventIds = new HashSet<string>(StringComparer.Ordinal);
@@ -451,7 +528,7 @@ public sealed class SunLogIngestionPipeline : BackgroundService
 
             if (failedEventIds.Count == activePrepared.Count)
             {
-                // All writes failed -> storage outage! Retain WAL segment cleanly.
+                // All writes failed -> storage outage! Retain WAL segment cleanly (or count dropped if WAL unavailable).
                 throw new InvalidOperationException(
                     $"Storage unavailable during batch write ({activePrepared.Count} events retained in WAL).",
                     lastSingleEx ?? batchEx);
@@ -478,55 +555,57 @@ public sealed class SunLogIngestionPipeline : BackgroundService
 
             var wasNewlyInserted = insertedIds.Contains(ev.Id);
             var hasStackUpdate = stackUpdatesByEventId.TryGetValue(ev.Id, out var upd);
-            var needsStackRecovery = false;
-
-            if (!wasNewlyInserted && hasStackUpdate)
-            {
-                if (_pendingStackEventIds.ContainsKey(ev.Id))
-                {
-                    needsStackRecovery = true;
-                }
-                else
-                {
-                    try
-                    {
-                        var existingStack = await _metadataStore.GetStackByHashAsync(ev.ProjectId, upd!.StackHash, ct);
-                        needsStackRecovery = existingStack is null;
-                    }
-                    catch (Exception ex)
-                    {
-                        _pendingStackEventIds[ev.Id] = 0;
-                        hasRecoverableFailures = true;
-                        _logger.LogWarning(ex, "Failed to verify issue stack existence for event {EventId}; retaining WAL", ev.Id);
-                        continue;
-                    }
-                }
-            }
-
-            if (!wasNewlyInserted && !needsStackRecovery)
-                continue;
 
             if (wasNewlyInserted)
                 newlyInsertedEvents.Add(ev);
 
             if (hasStackUpdate)
             {
+                StackOccurrenceUpdate? effectiveUpdate = upd;
+
+                // When the event row already existed (WAL replay after restart or duplicate re-ingest),
+                // resolve against the canonical stored event so mutated duplicate IDs can NEVER spawn a second stack!
+                if (!wasNewlyInserted)
+                {
+                    try
+                    {
+                        var stored = await _eventStore.GetEventAsync(ev.Id, ct);
+                        if (stored is null || !IsIssueCandidate(stored))
+                        {
+                            RememberDedupKey($"{ev.ProjectId}:{ev.Id}");
+                            continue;
+                        }
+                        (_, effectiveUpdate) = BuildStackUpdate(stored);
+                    }
+                    catch (Exception ex)
+                    {
+                        _pendingStackEventIds[ev.Id] = 0;
+                        hasRecoverableFailures = true;
+                        _logger.LogWarning(ex, "Failed to read canonical event {EventId} for stack recovery; retaining WAL", ev.Id);
+                        continue;
+                    }
+                }
+
                 try
                 {
-                    var res = await _metadataStore.UpsertStackOccurrenceAsync(upd!, ct);
-                    upserts.Add(res);
+                    // Atomically claims event_id in sunlog_stack_events inside the stack transaction:
+                    // - Missing stack occurrence after crash/restart -> claimed & recovered accurately!
+                    // - Already-aggregated duplicate or mutated duplicate ID -> returns null (no double-count, no 2nd stack!)
+                    var res = await _metadataStore.UpsertStackOccurrenceAsync(effectiveUpdate!, ct);
+                    if (res is not null)
+                        upserts.Add(res);
                     _pendingStackEventIds.TryRemove(ev.Id, out _);
                     RememberDedupKey($"{ev.ProjectId}:{ev.Id}");
                 }
                 catch (Exception ex)
                 {
-                    // Do NOT remember dedup key and DO retain WAL so retry / re-ingest recovers the missing issue stack!
+                    // Do NOT remember dedup key and DO retain WAL so retry / restart WAL replay recovers the missing occurrence!
                     _pendingStackEventIds[ev.Id] = 0;
                     hasRecoverableFailures = true;
                     _logger.LogWarning(ex, "Failed to upsert issue stack for event {EventId}; marked pending recovery & retaining WAL", ev.Id);
                 }
             }
-            else
+            else if (wasNewlyInserted)
             {
                 RememberDedupKey($"{ev.ProjectId}:{ev.Id}");
             }
@@ -538,7 +617,7 @@ public sealed class SunLogIngestionPipeline : BackgroundService
         if (newlyInsertedEvents.Count > 0)
             _liveTailHub.Publish(newlyInsertedEvents);
 
-        return (newlyInsertedEvents.Count, hasRecoverableFailures);
+        return (newlyInsertedEvents.Count, failedEventIds.Count, hasRecoverableFailures);
     }
 
     private void RememberDedupKey(string dedupKey)

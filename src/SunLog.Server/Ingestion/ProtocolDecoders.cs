@@ -144,25 +144,25 @@ public static class ProtocolDecoders
         return (list, rejected);
     }
 
-    public static List<LogEvent> DecodeNativePayload(string body, string projectId)
-        => DecodeNativePayloadTolerant(body, projectId).Events;
-
-    public static List<LogEvent> DecodeOtlpLogsJson(string body, string projectId)
+    public static (List<LogEvent> Events, int Rejected) DecodeOtlpLogsJsonTolerant(string body, string projectId)
     {
         var list = new List<LogEvent>();
-        if (string.IsNullOrWhiteSpace(body)) return list;
+        var rejected = 0;
+        if (string.IsNullOrWhiteSpace(body)) return (list, 0);
 
         using var doc = JsonDocument.Parse(body);
-        if (doc.RootElement.ValueKind != JsonValueKind.Object
-            || !doc.RootElement.TryGetProperty("resourceLogs", out var resourceLogs)
+        if (doc.RootElement.ValueKind != JsonValueKind.Object)
+            throw new JsonException("OTLP payload must be a JSON object.");
+
+        if (!doc.RootElement.TryGetProperty("resourceLogs", out var resourceLogs)
             || resourceLogs.ValueKind != JsonValueKind.Array)
         {
-            return list;
+            throw new JsonException("OTLP payload must contain a 'resourceLogs' array.");
         }
 
         foreach (var rl in resourceLogs.EnumerateArray())
         {
-            if (rl.ValueKind != JsonValueKind.Object) continue;
+            if (rl.ValueKind != JsonValueKind.Object) { rejected++; continue; }
 
             var resAttrs = ParseOtlpAttributes(
                 rl.TryGetProperty("resource", out var res) && res.ValueKind == JsonValueKind.Object && res.TryGetProperty("attributes", out var ra)
@@ -173,90 +173,119 @@ public static class ProtocolDecoders
             var release = resAttrs.TryGetValue("service.version", out var ver) ? ver?.ToString() ?? "1.0.0" : "1.0.0";
 
             if (!rl.TryGetProperty("scopeLogs", out var scopeLogs) || scopeLogs.ValueKind != JsonValueKind.Array)
+            {
+                rejected++;
                 continue;
+            }
 
             foreach (var sl in scopeLogs.EnumerateArray())
             {
                 if (sl.ValueKind != JsonValueKind.Object
                     || !sl.TryGetProperty("logRecords", out var records)
                     || records.ValueKind != JsonValueKind.Array)
+                {
+                    rejected++;
                     continue;
+                }
 
                 foreach (var rec in records.EnumerateArray())
                 {
-                    if (rec.ValueKind != JsonValueKind.Object) continue;
+                    if (rec.ValueKind != JsonValueKind.Object) { rejected++; continue; }
 
-                    var attrs = ParseOtlpAttributes(rec.TryGetProperty("attributes", out var la) ? la : default);
-                    var ts = ParseOtlpTimestamp(rec);
-
-                    var sevNum = rec.TryGetProperty("severityNumber", out var sev) && sev.ValueKind == JsonValueKind.Number && sev.TryGetInt32(out var s) ? s : 0;
-                    LogEventLevel level;
-                    if (sevNum > 0)
+                    try
                     {
-                        level = sevNum switch
+                        if (!TryParseOtlpTimestamp(rec, out var ts))
                         {
-                            >= 21 => LogEventLevel.Fatal,
-                            >= 17 => LogEventLevel.Error,
-                            >= 13 => LogEventLevel.Warning,
-                            >= 9 => LogEventLevel.Info,
-                            >= 5 => LogEventLevel.Debug,
-                            _ => LogEventLevel.Trace
-                        };
+                            rejected++;
+                            continue;
+                        }
+
+                        var attrs = ParseOtlpAttributes(rec.TryGetProperty("attributes", out var la) ? la : default);
+
+                        var sevNum = 0;
+                        if (rec.TryGetProperty("severityNumber", out var sev) && sev.ValueKind != JsonValueKind.Null)
+                        {
+                            if (sev.ValueKind == JsonValueKind.Number && sev.TryGetInt32(out var s))
+                                sevNum = s;
+                            else
+                            {
+                                rejected++;
+                                continue;
+                            }
+                        }
+
+                        LogEventLevel level;
+                        if (sevNum > 0)
+                        {
+                            level = sevNum switch
+                            {
+                                >= 21 => LogEventLevel.Fatal,
+                                >= 17 => LogEventLevel.Error,
+                                >= 13 => LogEventLevel.Warning,
+                                >= 9 => LogEventLevel.Info,
+                                >= 5 => LogEventLevel.Debug,
+                                _ => LogEventLevel.Trace
+                            };
+                        }
+                        else
+                        {
+                            var sevText = TryReadString(rec, "severityText");
+                            level = ParseLevelText(sevText, LogEventLevel.Info);
+                        }
+
+                        var message = string.Empty;
+                        if (rec.TryGetProperty("body", out var b))
+                        {
+                            message = b.ValueKind == JsonValueKind.Object && b.TryGetProperty("stringValue", out var sv) && sv.ValueKind == JsonValueKind.String
+                                ? sv.GetString() ?? ""
+                                : b.ValueKind == JsonValueKind.String
+                                    ? b.GetString() ?? ""
+                                    : b.ToString();
+                        }
+
+                        var exType = attrs.TryGetValue("exception.type", out var et) ? et?.ToString() : null;
+                        var exStack = attrs.TryGetValue("exception.stacktrace", out var es) ? es?.ToString() : null;
+                        var exMsg = attrs.TryGetValue("exception.message", out var em) ? em?.ToString() : null;
+                        if (string.IsNullOrWhiteSpace(message) && !string.IsNullOrWhiteSpace(exMsg))
+                            message = exMsg;
+
+                        var traceId = TryReadString(rec, "traceId");
+                        var spanId = TryReadString(rec, "spanId");
+
+                        list.Add(new LogEvent
+                        {
+                            Id = $"{projectId}:{Guid.NewGuid():N}",
+                            Timestamp = ts.ToUniversalTime(),
+                            ProjectId = projectId,
+                            Level = level,
+                            EventType = !string.IsNullOrWhiteSpace(exType) || level >= LogEventLevel.Error ? LogEventType.Error : LogEventType.Log,
+                            ServiceName = string.IsNullOrWhiteSpace(serviceName) ? "otlp-service" : serviceName,
+                            Environment = string.IsNullOrWhiteSpace(environment) ? "production" : environment,
+                            Release = string.IsNullOrWhiteSpace(release) ? "1.0.0" : release,
+                            TraceId = string.IsNullOrWhiteSpace(traceId) ? null : traceId,
+                            SpanId = string.IsNullOrWhiteSpace(spanId) ? null : spanId,
+                            Message = message,
+                            ExceptionType = exType,
+                            StackTrace = exStack,
+                            Tags = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { ["protocol"] = "otlp" },
+                            Properties = attrs
+                        });
                     }
-                    else
+                    catch
                     {
-                        var sevText = TryReadString(rec, "severityText");
-                        level = ParseLevelText(sevText, LogEventLevel.Info);
+                        rejected++;
                     }
-
-                    var message = string.Empty;
-                    if (rec.TryGetProperty("body", out var b))
-                    {
-                        message = b.ValueKind == JsonValueKind.Object && b.TryGetProperty("stringValue", out var sv) && sv.ValueKind == JsonValueKind.String
-                            ? sv.GetString() ?? ""
-                            : b.ValueKind == JsonValueKind.String
-                                ? b.GetString() ?? ""
-                                : b.ToString();
-                    }
-
-                    var exType = attrs.TryGetValue("exception.type", out var et) ? et?.ToString() : null;
-                    var exStack = attrs.TryGetValue("exception.stacktrace", out var es) ? es?.ToString() : null;
-                    var exMsg = attrs.TryGetValue("exception.message", out var em) ? em?.ToString() : null;
-                    if (string.IsNullOrWhiteSpace(message) && !string.IsNullOrWhiteSpace(exMsg))
-                        message = exMsg;
-
-                    var traceId = TryReadString(rec, "traceId");
-                    var spanId = TryReadString(rec, "spanId");
-
-                    list.Add(new LogEvent
-                    {
-                        Id = $"{projectId}:{Guid.NewGuid():N}",
-                        Timestamp = ts.ToUniversalTime(),
-                        ProjectId = projectId,
-                        Level = level,
-                        EventType = !string.IsNullOrWhiteSpace(exType) || level >= LogEventLevel.Error ? LogEventType.Error : LogEventType.Log,
-                        ServiceName = string.IsNullOrWhiteSpace(serviceName) ? "otlp-service" : serviceName,
-                        Environment = string.IsNullOrWhiteSpace(environment) ? "production" : environment,
-                        Release = string.IsNullOrWhiteSpace(release) ? "1.0.0" : release,
-                        TraceId = string.IsNullOrWhiteSpace(traceId) ? null : traceId,
-                        SpanId = string.IsNullOrWhiteSpace(spanId) ? null : spanId,
-                        Message = message,
-                        ExceptionType = exType,
-                        StackTrace = exStack,
-                        Tags = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { ["protocol"] = "otlp" },
-                        Properties = attrs
-                    });
                 }
             }
         }
 
-        return list;
+        return (list, rejected);
     }
 
-    public static List<LogEvent> DecodeClefLines(string body, string projectId)
+    public static (List<LogEvent> Events, int Rejected) DecodeClefLinesTolerant(string body, string projectId)
     {
         var list = new List<LogEvent>();
-        if (string.IsNullOrWhiteSpace(body)) return list;
+        if (string.IsNullOrWhiteSpace(body)) return (list, 0);
 
         var lines = body.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
         var rejected = 0;
@@ -269,10 +298,21 @@ public static class ProtocolDecoders
                 var root = doc.RootElement;
                 if (root.ValueKind != JsonValueKind.Object) { rejected++; continue; }
 
-                var tsRaw = TryReadString(root, "@t");
-                var ts = DateTimeOffset.TryParse(tsRaw, out var parsedTs)
-                    ? parsedTs.ToUniversalTime()
-                    : DateTimeOffset.UtcNow;
+                DateTimeOffset ts;
+                if (root.TryGetProperty("@t", out var tEl) && tEl.ValueKind != JsonValueKind.Null)
+                {
+                    var tsRaw = tEl.ValueKind == JsonValueKind.String ? tEl.GetString() : null;
+                    if (string.IsNullOrWhiteSpace(tsRaw) || !DateTimeOffset.TryParse(tsRaw, out var parsedTs))
+                    {
+                        rejected++;
+                        continue;
+                    }
+                    ts = parsedTs.ToUniversalTime();
+                }
+                else
+                {
+                    ts = DateTimeOffset.UtcNow;
+                }
 
                 var levelStr = TryReadString(root, "@l");
                 var level = ParseLevelText(levelStr, LogEventLevel.Info);
@@ -335,7 +375,7 @@ public static class ProtocolDecoders
         if (list.Count == 0 && rejected > 0)
             throw new JsonException("No valid CLEF event lines found.");
 
-        return list;
+        return (list, rejected);
     }
 
     private static LogEvent NormalizeEvent(LogEvent ev, string projectId)
@@ -367,18 +407,24 @@ public static class ProtocolDecoders
         };
     }
 
-    private static DateTimeOffset ParseOtlpTimestamp(JsonElement rec)
+    private static bool TryParseOtlpTimestamp(JsonElement rec, out DateTimeOffset timestamp)
     {
+        timestamp = DateTimeOffset.UtcNow;
         foreach (var field in new[] { "timeUnixNano", "observedTimeUnixNano" })
         {
-            if (rec.TryGetProperty(field, out var tn))
+            if (rec.TryGetProperty(field, out var tn) && tn.ValueKind != JsonValueKind.Null)
             {
                 var nanoStr = tn.ValueKind == JsonValueKind.String ? tn.GetString() : tn.GetRawText();
-                if (long.TryParse(nanoStr, out var nanos) && nanos > 0)
-                    return DateTimeOffset.FromUnixTimeMilliseconds(nanos / 1_000_000L);
+                if (!long.TryParse(nanoStr, out var nanos) || nanos < 0)
+                    return false;
+                if (nanos > 0)
+                {
+                    timestamp = DateTimeOffset.FromUnixTimeMilliseconds(nanos / 1_000_000L);
+                    return true;
+                }
             }
         }
-        return DateTimeOffset.UtcNow;
+        return true;
     }
 
     private static LogEventLevel ParseLevelText(string? text, LogEventLevel fallback)

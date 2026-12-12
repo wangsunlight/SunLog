@@ -1,6 +1,6 @@
 using System.Text.Json;
 using Microsoft.AspNetCore.Mvc;
-using SunLog.AI;
+using SunLog.Server.Mcp;
 
 namespace SunLog.Server.Controllers;
 

@@ -104,6 +104,13 @@ public abstract class DapperEventStore : ISunLogEventStore
         f.Equal("trace_id", q.TraceId);
         if (q.FromUtc is { } from) f.Add($"timestamp_ms >= {f.Bind("startMs", from.ToUnixTimeMilliseconds())}");
         if (q.ToUtc is { } to) f.Add($"timestamp_ms <= {f.Bind("endMs", to.ToUnixTimeMilliseconds())}");
+        if (q.CursorTimestampMs is { } cMs && !string.IsNullOrWhiteSpace(q.CursorEventId))
+        {
+            var pMs = f.Bind("cursorMs", cMs);
+            var pId = f.Bind("cursorId", q.CursorEventId);
+            f.Add($"(timestamp_ms < {pMs} OR (timestamp_ms = {pMs} AND id < {pId}))");
+            page = 1;
+        }
         if (!string.IsNullOrWhiteSpace(q.Search)) AddSearch(f, q.Search.Trim());
 
         await using var db = await OpenAsync(ct);

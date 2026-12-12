@@ -5,7 +5,7 @@ using SunLog.Core.Serialization;
 using SunLog.Core.Stacking;
 using SunLog.Core.Storage;
 
-namespace SunLog.AI;
+namespace SunLog.Server.Mcp;
 
 /// <summary>
 /// Built-in Streamable HTTP Model Context Protocol (MCP) JSON-RPC 2.0 handler with strict RBAC
@@ -340,29 +340,46 @@ public sealed class SunLogMcpHandler
         const int pageSize = 200;
         const int maxTraceEvents = 1000;
         var collected = new List<LogEvent>();
+        var seenIds = new HashSet<string>(StringComparer.Ordinal);
         long totalCount = 0;
+        long? cursorMs = null;
+        string? cursorId = null;
 
-        for (var page = 1; collected.Count < maxTraceEvents; page++)
+        while (collected.Count < maxTraceEvents)
         {
             var res = await _eventStore.QueryEventsAsync(new EventQuery
             {
                 ProjectId = effectiveProj,
                 AllowedProjectIds = allowedIds,
                 TraceId = traceId,
-                Page = page,
+                CursorTimestampMs = cursorMs,
+                CursorEventId = cursorId,
+                Page = 1,
                 PageSize = pageSize
             }, ct);
 
-            totalCount = res.TotalCount;
+            if (cursorMs is null)
+                totalCount = res.TotalCount;
             if (res.Items.Count == 0)
                 break;
 
-            var remaining = maxTraceEvents - collected.Count;
-            collected.AddRange(res.Items.Take(remaining));
+            foreach (var item in res.Items)
+            {
+                if (collected.Count >= maxTraceEvents) break;
+                if (seenIds.Add(item.Id))
+                    collected.Add(item);
+            }
 
-            if (res.Items.Count < pageSize || collected.Count >= totalCount)
+            if (res.Items.Count < pageSize)
                 break;
+
+            var last = res.Items[^1];
+            cursorMs = last.Timestamp.ToUnixTimeMilliseconds();
+            cursorId = last.Id;
         }
+
+        if (collected.Count > totalCount)
+            totalCount = collected.Count;
 
         var items = collected.OrderBy(e => e.Timestamp).ThenBy(e => e.Id, StringComparer.Ordinal).ToList();
         return new

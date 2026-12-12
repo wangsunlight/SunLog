@@ -98,64 +98,84 @@ public abstract partial class DapperRelationalStore
         return await db.QuerySingleAsync<(long, long)>(Command(sql, ct, filter.Parameters));
     }
 
-    public Task<StackUpsertResult> UpsertStackOccurrenceAsync(StackOccurrenceUpdate update, CancellationToken ct = default)
-        => InTransactionAsync(async (db, tx) =>
+    public Task<StackUpsertResult?> UpsertStackOccurrenceAsync(StackOccurrenceUpdate update, CancellationToken ct = default)
+        => InTransactionAsync<StackUpsertResult?>(async (db, tx) =>
         {
-            var existing = await FindStackAsync(db, tx, update.ProjectId, update.StackHash, ct);
-            if (existing is null)
+            if (!string.IsNullOrWhiteSpace(update.SampleEventId))
             {
-                var created = new IssueStack
+                const string cols = "INTO sunlog_stack_events (event_id, project_id) VALUES (@eventId, @projectId)";
+                var claimSql = ProviderName == "mysql"
+                    ? "INSERT IGNORE " + cols
+                    : "INSERT " + cols + " ON CONFLICT DO NOTHING";
+                var claimed = await db.ExecuteAsync(Command(claimSql, ct, new
                 {
-                    ProjectId = update.ProjectId, StackHash = update.StackHash,
-                    Title = update.Title, ExceptionType = update.ExceptionType, Culprit = update.Culprit,
-                    ServiceName = update.ServiceName, Environment = update.Environment, Level = update.Level,
-                    FirstSeenAt = update.OccurredAt, LastSeenAt = update.OccurredAt,
-                    FirstRelease = update.Release, LastRelease = update.Release,
-                    SampleEventId = update.SampleEventId, AffectedUsers = string.IsNullOrWhiteSpace(update.UserId) ? 0 : 1
-                };
-                await InsertStackAsync(db, tx, created, ct);
-                if (!string.IsNullOrWhiteSpace(update.UserId))
-                    await RecordUserAsync(db, tx, created.Id, update.UserId, ct);
-                return new StackUpsertResult(created, true, false);
+                    eventId = Limit(update.SampleEventId, 128),
+                    projectId = Limit(update.ProjectId, 64)
+                }, tx));
+                if (claimed == 0)
+                    return null;
             }
 
-            var regressed = existing.Status == IssueStatus.Fixed
-                && ReleaseVersionComparer.ShouldTriggerRegression(
-                    existing.FixedInRelease, update.Release, existing.LastSeenAt, update.OccurredAt);
-            var addedUser = !string.IsNullOrWhiteSpace(update.UserId) &&
-                await RecordUserAsync(db, tx, existing.Id, update.UserId, ct);
-            var isNewerOrSameEvent = update.OccurredAt >= existing.LastSeenAt;
-            var isEarlierEvent = update.OccurredAt < existing.FirstSeenAt;
-            var next = existing with
-            {
-                Status = regressed ? IssueStatus.Regressed : existing.Status,
-                FirstSeenAt = isEarlierEvent ? update.OccurredAt : existing.FirstSeenAt,
-                FirstRelease = isEarlierEvent ? (Limit(update.Release, 64) ?? update.Release) : existing.FirstRelease,
-                LastSeenAt = isNewerOrSameEvent ? update.OccurredAt : existing.LastSeenAt,
-                LastRelease = isNewerOrSameEvent ? (Limit(update.Release, 64) ?? update.Release) : existing.LastRelease,
-                TotalOccurrences = existing.TotalOccurrences + 1,
-                AffectedUsers = existing.AffectedUsers + (addedUser ? 1 : 0),
-                SampleEventId = isNewerOrSameEvent ? update.SampleEventId : existing.SampleEventId
-            };
-            await db.ExecuteAsync(Command("""
-                UPDATE sunlog_issue_stacks
-                SET status = @Status,
-                    first_seen_at = @firstSeen,
-                    first_release = @FirstRelease,
-                    last_seen_at = @lastSeen,
-                    last_release = @LastRelease,
-                    total_occurrences = @TotalOccurrences,
-                    affected_users = @AffectedUsers,
-                    sample_event_id = @SampleEventId
-                WHERE id = @Id
-                """, ct, new
-                {
-                    next.Id, next.Status, firstSeen = Time(next.FirstSeenAt), next.FirstRelease,
-                    lastSeen = Time(next.LastSeenAt), next.LastRelease, next.TotalOccurrences,
-                    next.AffectedUsers, next.SampleEventId
-                }, tx));
-            return new StackUpsertResult(next, false, regressed);
+            return await UpsertStackCoreAsync(db, tx, update, ct);
         }, ct);
+
+    private async Task<StackUpsertResult> UpsertStackCoreAsync(DbConnection db, DbTransaction tx, StackOccurrenceUpdate update, CancellationToken ct)
+    {
+        var existing = await FindStackAsync(db, tx, update.ProjectId, update.StackHash, ct);
+        if (existing is null)
+        {
+            var created = new IssueStack
+            {
+                ProjectId = update.ProjectId, StackHash = update.StackHash,
+                Title = update.Title, ExceptionType = update.ExceptionType, Culprit = update.Culprit,
+                ServiceName = update.ServiceName, Environment = update.Environment, Level = update.Level,
+                FirstSeenAt = update.OccurredAt, LastSeenAt = update.OccurredAt,
+                FirstRelease = update.Release, LastRelease = update.Release,
+                SampleEventId = update.SampleEventId, AffectedUsers = string.IsNullOrWhiteSpace(update.UserId) ? 0 : 1
+            };
+            await InsertStackAsync(db, tx, created, ct);
+            if (!string.IsNullOrWhiteSpace(update.UserId))
+                await RecordUserAsync(db, tx, created.Id, update.UserId, ct);
+            return new StackUpsertResult(created, true, false, update.OccurredAt);
+        }
+
+        var regressed = existing.Status == IssueStatus.Fixed
+            && ReleaseVersionComparer.ShouldTriggerRegression(
+                existing.FixedInRelease, update.Release, existing.LastSeenAt, update.OccurredAt);
+        var addedUser = !string.IsNullOrWhiteSpace(update.UserId) &&
+            await RecordUserAsync(db, tx, existing.Id, update.UserId, ct);
+        var isNewerOrSameEvent = update.OccurredAt >= existing.LastSeenAt;
+        var isEarlierEvent = update.OccurredAt < existing.FirstSeenAt;
+        var next = existing with
+        {
+            Status = regressed ? IssueStatus.Regressed : existing.Status,
+            FirstSeenAt = isEarlierEvent ? update.OccurredAt : existing.FirstSeenAt,
+            FirstRelease = isEarlierEvent ? (Limit(update.Release, 64) ?? update.Release) : existing.FirstRelease,
+            LastSeenAt = isNewerOrSameEvent ? update.OccurredAt : existing.LastSeenAt,
+            LastRelease = isNewerOrSameEvent ? (Limit(update.Release, 64) ?? update.Release) : existing.LastRelease,
+            TotalOccurrences = existing.TotalOccurrences + 1,
+            AffectedUsers = existing.AffectedUsers + (addedUser ? 1 : 0),
+            SampleEventId = isNewerOrSameEvent ? update.SampleEventId : existing.SampleEventId
+        };
+        await db.ExecuteAsync(Command("""
+            UPDATE sunlog_issue_stacks
+            SET status = @Status,
+                first_seen_at = @firstSeen,
+                first_release = @FirstRelease,
+                last_seen_at = @lastSeen,
+                last_release = @LastRelease,
+                total_occurrences = @TotalOccurrences,
+                affected_users = @AffectedUsers,
+                sample_event_id = @SampleEventId
+            WHERE id = @Id
+            """, ct, new
+            {
+                next.Id, next.Status, firstSeen = Time(next.FirstSeenAt), next.FirstRelease,
+                lastSeen = Time(next.LastSeenAt), next.LastRelease, next.TotalOccurrences,
+                next.AffectedUsers, next.SampleEventId
+            }, tx));
+        return new StackUpsertResult(next, false, regressed, update.OccurredAt);
+    }
 
     private string? Limit(string? value, int max)
         => ProviderName == "mysql" && value?.Length > max ? value[..max] : value;

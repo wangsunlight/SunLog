@@ -28,20 +28,34 @@ public sealed class EventsController(
         [FromQuery] string? stackHash,
         [FromQuery] string? traceId,
         [FromQuery] string? search,
-        [FromQuery] DateTimeOffset? fromUtc,
-        [FromQuery] DateTimeOffset? toUtc,
+        [FromQuery] string? fromUtc,
+        [FromQuery] string? toUtc,
         [FromQuery] int? page,
         [FromQuery] int? pageSize,
         CancellationToken ct)
     {
+        if (page.HasValue && page.Value < 1)
+            return BadRequest(new { error = "页码 page 必须为大于等于 1 的整数" });
+        if (pageSize.HasValue && (pageSize.Value < 1 || pageSize.Value > 200))
+            return BadRequest(new { error = "每页数量 pageSize 必须在 1~200 之间" });
+        if (!TryParseOptionalUtc(fromUtc, out var parsedFrom))
+            return BadRequest(new { error = $"无效的开始时间参数 fromUtc: '{fromUtc}'" });
+        if (!TryParseOptionalUtc(toUtc, out var parsedTo))
+            return BadRequest(new { error = $"无效的结束时间参数 toUtc: '{toUtc}'" });
+        if (parsedFrom.HasValue && parsedTo.HasValue && parsedFrom.Value > parsedTo.Value)
+            return BadRequest(new { error = "开始时间 fromUtc 不能晚于结束时间 toUtc" });
+
+        if (!TryParseOptionalEnum<LogEventLevel>(minLevel, out var parsedMin))
+            return BadRequest(new { error = $"无效的日志级别参数 minLevel: '{minLevel}'" });
+        if (!TryParseOptionalEnum<LogEventLevel>(level, out var parsedExact))
+            return BadRequest(new { error = $"无效的日志级别参数 level: '{level}'" });
+        if (!TryParseOptionalEnum<LogEventType>(eventType, out var parsedType))
+            return BadRequest(new { error = $"无效的日志来源参数 eventType: '{eventType}'" });
+
         var (allowed, effectivePid, allowedSet) = ResolveProjectScope(projectId);
         if (!allowed) return ForbiddenJson();
         if (allowedSet is { Count: 0 })
-            return Ok(new PagedResult<LogEvent>([], 0, 1, pageSize ?? 50));
-
-        LogEventLevel? parsedMin = Enum.TryParse<LogEventLevel>(minLevel, true, out var ml) ? ml : null;
-        LogEventLevel? parsedExact = Enum.TryParse<LogEventLevel>(level, true, out var el) ? el : null;
-        LogEventType? parsedType = Enum.TryParse<LogEventType>(eventType, true, out var et) ? et : null;
+            return Ok(new PagedResult<LogEvent>([], 0, page ?? 1, pageSize ?? 50));
 
         var result = await events.QueryEventsAsync(new EventQuery
         {
@@ -55,10 +69,10 @@ public sealed class EventsController(
             StackHash = stackHash,
             TraceId = traceId,
             Search = search,
-            FromUtc = fromUtc,
-            ToUtc = toUtc,
-            Page = Math.Max(1, page ?? 1),
-            PageSize = Math.Clamp(pageSize ?? 50, 1, 200)
+            FromUtc = parsedFrom,
+            ToUtc = parsedTo,
+            Page = page ?? 1,
+            PageSize = pageSize ?? 50
         }, ct);
 
         return Ok(result);
@@ -73,24 +87,39 @@ public sealed class EventsController(
         [FromQuery] string? serviceName,
         [FromQuery] string? traceId,
         [FromQuery] string? search,
-        [FromQuery] DateTimeOffset? fromUtc,
-        [FromQuery] DateTimeOffset? toUtc,
+        [FromQuery] string? fromUtc,
+        [FromQuery] string? toUtc,
         CancellationToken ct)
     {
+        if (!TryParseOptionalUtc(fromUtc, out var parsedFrom))
+            return BadRequest(new { error = $"无效的开始时间参数 fromUtc: '{fromUtc}'" });
+        if (!TryParseOptionalUtc(toUtc, out var parsedTo))
+            return BadRequest(new { error = $"无效的结束时间参数 toUtc: '{toUtc}'" });
+        if (parsedFrom.HasValue && parsedTo.HasValue && parsedFrom.Value > parsedTo.Value)
+            return BadRequest(new { error = "开始时间 fromUtc 不能晚于结束时间 toUtc" });
+        if (!TryParseOptionalEnum<LogEventLevel>(minLevel, out var parsedMin))
+            return BadRequest(new { error = $"无效的日志级别参数 minLevel: '{minLevel}'" });
+        if (!TryParseOptionalEnum<LogEventType>(eventType, out var parsedType))
+            return BadRequest(new { error = $"无效的日志来源参数 eventType: '{eventType}'" });
+
         var (allowed, effectivePid, allowedSet) = ResolveProjectScope(projectId);
         if (!allowed) return ForbiddenJson();
 
         const int exportPageSize = 200;
         const int maxExportRows = 5000;
         var items = new List<LogEvent>();
+        var seenIds = new HashSet<string>(StringComparer.Ordinal);
         long totalMatched = 0;
 
         if (allowedSet is not { Count: 0 })
         {
-            LogEventLevel? parsedMin = Enum.TryParse<LogEventLevel>(minLevel, true, out var ml) ? ml : null;
-            LogEventType? parsedType = Enum.TryParse<LogEventType>(eventType, true, out var et) ? et : null;
+            // Use keyset cursor pagination (timestamp_ms DESC, id DESC) so concurrent writes
+            // arriving during export NEVER shift rows across pages or produce duplicates,
+            // while still preserving events with minor client clock skew when toUtc is omitted.
+            long? cursorMs = null;
+            string? cursorId = null;
 
-            for (var page = 1; items.Count < maxExportRows; page++)
+            while (items.Count < maxExportRows)
             {
                 var res = await events.QueryEventsAsync(new EventQuery
                 {
@@ -101,22 +130,36 @@ public sealed class EventsController(
                     ServiceName = serviceName,
                     TraceId = traceId,
                     Search = search,
-                    FromUtc = fromUtc,
-                    ToUtc = toUtc,
-                    Page = page,
+                    FromUtc = parsedFrom,
+                    ToUtc = parsedTo,
+                    CursorTimestampMs = cursorMs,
+                    CursorEventId = cursorId,
+                    Page = 1,
                     PageSize = exportPageSize
                 }, ct);
 
-                totalMatched = res.TotalCount;
+                if (cursorMs is null)
+                    totalMatched = res.TotalCount;
                 if (res.Items.Count == 0)
                     break;
 
-                var remaining = maxExportRows - items.Count;
-                items.AddRange(res.Items.Take(remaining));
+                foreach (var ev in res.Items)
+                {
+                    if (items.Count >= maxExportRows) break;
+                    if (seenIds.Add(ev.Id))
+                        items.Add(ev);
+                }
 
-                if (res.Items.Count < exportPageSize || items.Count >= totalMatched)
+                if (res.Items.Count < exportPageSize)
                     break;
+
+                var last = res.Items[^1];
+                cursorMs = last.Timestamp.ToUnixTimeMilliseconds();
+                cursorId = last.Id;
             }
+
+            if (items.Count > totalMatched)
+                totalMatched = items.Count;
         }
 
         Response.Headers["X-SunLog-Total-Count"] = totalMatched.ToString(CultureInfo.InvariantCulture);
@@ -169,8 +212,26 @@ public sealed class EventsController(
         [FromQuery] string? eventType,
         [FromQuery] string? serviceName,
         [FromQuery] string? traceId,
+        [FromQuery] string? fromUtc,
+        [FromQuery] string? toUtc,
         CancellationToken ct)
     {
+        if (!TryParseOptionalUtc(fromUtc, out var parsedFrom)
+            || !TryParseOptionalUtc(toUtc, out var parsedTo)
+            || (parsedFrom.HasValue && parsedTo.HasValue && parsedFrom.Value > parsedTo.Value))
+        {
+            Response.StatusCode = StatusCodes.Status400BadRequest;
+            await Response.WriteAsJsonAsync(new { error = "无效的时间范围参数 fromUtc / toUtc" }, ct);
+            return;
+        }
+        if (!TryParseOptionalEnum<LogEventLevel>(minLevel, out var minLv)
+            || !TryParseOptionalEnum<LogEventType>(eventType, out var parsedType))
+        {
+            Response.StatusCode = StatusCodes.Status400BadRequest;
+            await Response.WriteAsJsonAsync(new { error = "无效的过滤级别或事件类型参数" }, ct);
+            return;
+        }
+
         var user = CurrentUser;
         var (allowed, effectivePid, allowedSet) = ResolveProjectScope(projectId);
         if (!allowed)
@@ -191,8 +252,6 @@ public sealed class EventsController(
         Response.Headers.Connection = "keep-alive";
         Response.Headers["X-Accel-Buffering"] = "no";
 
-        LogEventLevel? minLv = Enum.TryParse<LogEventLevel>(minLevel, true, out var ml) ? ml : null;
-        LogEventType? parsedType = Enum.TryParse<LogEventType>(eventType, true, out var et) ? et : null;
         var reader = hub.Subscribe(out var subId);
         var lastAuthCheckUtc = DateTimeOffset.UtcNow;
 
@@ -256,6 +315,10 @@ public sealed class EventsController(
                             continue;
                         if (!string.IsNullOrWhiteSpace(traceId) && !string.Equals(ev.TraceId, traceId, StringComparison.OrdinalIgnoreCase))
                             continue;
+                        if (parsedFrom.HasValue && ev.Timestamp < parsedFrom.Value)
+                            continue;
+                        if (parsedTo.HasValue && ev.Timestamp > parsedTo.Value)
+                            continue;
 
                         var json = JsonSerializer.Serialize(ev, SunLogJson.Default);
                         await Response.WriteAsync($"data: {json}\n\n", ct);
@@ -277,6 +340,32 @@ public sealed class EventsController(
         {
             hub.Unsubscribe(subId);
         }
+    }
+
+    private static bool TryParseOptionalUtc(string? raw, out DateTimeOffset? parsed)
+    {
+        parsed = null;
+        if (string.IsNullOrWhiteSpace(raw)) return true;
+        if (DateTimeOffset.TryParse(raw.Trim(), CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var dt))
+        {
+            parsed = dt;
+            return true;
+        }
+        return false;
+    }
+
+    private static bool TryParseOptionalEnum<TEnum>(string? raw, out TEnum? parsed) where TEnum : struct, Enum
+    {
+        parsed = null;
+        if (string.IsNullOrWhiteSpace(raw)) return true;
+        var trimmed = raw.Trim();
+        if (int.TryParse(trimmed, out _)) return false;
+        if (Enum.TryParse<TEnum>(trimmed, true, out var val) && Enum.IsDefined(val))
+        {
+            parsed = val;
+            return true;
+        }
+        return false;
     }
 
     private static string EscapeCsv(string? value)
