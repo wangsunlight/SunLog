@@ -80,32 +80,47 @@ public sealed class EventsController(
         var (allowed, effectivePid, allowedSet) = ResolveProjectScope(projectId);
         if (!allowed) return ForbiddenJson();
 
-        IReadOnlyList<LogEvent> items;
-        if (allowedSet is { Count: 0 })
-        {
-            items = [];
-        }
-        else
+        const int exportPageSize = 200;
+        const int maxExportRows = 5000;
+        var items = new List<LogEvent>();
+        long totalMatched = 0;
+
+        if (allowedSet is not { Count: 0 })
         {
             LogEventLevel? parsedMin = Enum.TryParse<LogEventLevel>(minLevel, true, out var ml) ? ml : null;
             LogEventType? parsedType = Enum.TryParse<LogEventType>(eventType, true, out var et) ? et : null;
 
-            var res = await events.QueryEventsAsync(new EventQuery
+            for (var page = 1; items.Count < maxExportRows; page++)
             {
-                ProjectId = effectivePid,
-                AllowedProjectIds = effectivePid is null ? allowedSet : null,
-                MinLevel = parsedMin,
-                EventType = parsedType,
-                ServiceName = serviceName,
-                TraceId = traceId,
-                Search = search,
-                FromUtc = fromUtc,
-                ToUtc = toUtc,
-                Page = 1,
-                PageSize = 500
-            }, ct);
-            items = res.Items;
+                var res = await events.QueryEventsAsync(new EventQuery
+                {
+                    ProjectId = effectivePid,
+                    AllowedProjectIds = effectivePid is null ? allowedSet : null,
+                    MinLevel = parsedMin,
+                    EventType = parsedType,
+                    ServiceName = serviceName,
+                    TraceId = traceId,
+                    Search = search,
+                    FromUtc = fromUtc,
+                    ToUtc = toUtc,
+                    Page = page,
+                    PageSize = exportPageSize
+                }, ct);
+
+                totalMatched = res.TotalCount;
+                if (res.Items.Count == 0)
+                    break;
+
+                var remaining = maxExportRows - items.Count;
+                items.AddRange(res.Items.Take(remaining));
+
+                if (res.Items.Count < exportPageSize || items.Count >= totalMatched)
+                    break;
+            }
         }
+
+        Response.Headers["X-SunLog-Total-Count"] = totalMatched.ToString(CultureInfo.InvariantCulture);
+        Response.Headers["X-SunLog-Exported-Count"] = items.Count.ToString(CultureInfo.InvariantCulture);
 
         var tsTag = DateTimeOffset.UtcNow.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture);
         if (string.Equals(format, "csv", StringComparison.OrdinalIgnoreCase))

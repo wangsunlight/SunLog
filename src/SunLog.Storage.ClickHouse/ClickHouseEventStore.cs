@@ -71,9 +71,9 @@ public sealed partial class ClickHouseEventStore : DapperOlapStore
                 properties_json String,
                 INDEX idx_message_bf message TYPE tokenbf_v1(32768, 3, 0) GRANULARITY 4
             )
-            ENGINE = MergeTree
+            ENGINE = ReplacingMergeTree
             PARTITION BY toYYYYMMDD(timestamp_utc)
-            ORDER BY (project_id, event_type, timestamp_ms, stack_hash)
+            ORDER BY (project_id, timestamp_ms, id)
             """;
     }
 
@@ -81,6 +81,7 @@ public sealed partial class ClickHouseEventStore : DapperOlapStore
         ? new ClickHouseConnection(_connectionString)
         : new ClickHouseConnection(_connectionString, _httpClient);
     protected override string EventTable => $"{_database}.sunlog_events";
+    protected override string EventQuerySource => $"{_database}.sunlog_events FINAL";
 
     public override async Task InitializeAsync(CancellationToken ct = default)
     {

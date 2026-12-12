@@ -17,20 +17,38 @@ public sealed class SystemController(
 {
     [HttpGet("/health")]
     [HttpHead("/health")]
-    public IActionResult Health() => Ok(new
+    public async Task<IActionResult> Health(CancellationToken ct)
     {
-        status = "healthy",
-        service = "SunLog.Server",
-        version = "1.0.0",
-        metadataProvider = meta.ProviderName,
-        eventProvider = events.ProviderName,
-        queued = pipeline.QueuedCount,
-        ingested = pipeline.TotalIngested,
-        dropped = pipeline.TotalDropped,
-        duplicatesSkipped = pipeline.TotalDuplicatesSkipped,
-        poisonQuarantined = pipeline.TotalPoisonQuarantined,
-        utcTime = DateTimeOffset.UtcNow
-    });
+        using var probeCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        probeCts.CancelAfter(TimeSpan.FromSeconds(3));
+
+        var metaHealthy = await meta.PingAsync(probeCts.Token);
+        var eventHealthy = ReferenceEquals(meta, events)
+            ? metaHealthy
+            : await events.PingAsync(probeCts.Token);
+        var overallHealthy = metaHealthy && eventHealthy;
+
+        var payload = new
+        {
+            status = overallHealthy ? "healthy" : "unhealthy",
+            service = "SunLog.Server",
+            version = "1.0.0",
+            metadataProvider = meta.ProviderName,
+            eventProvider = events.ProviderName,
+            metadataHealthy = metaHealthy,
+            eventStoreHealthy = eventHealthy,
+            queued = pipeline.QueuedCount,
+            ingested = pipeline.TotalIngested,
+            dropped = pipeline.TotalDropped,
+            duplicatesSkipped = pipeline.TotalDuplicatesSkipped,
+            poisonQuarantined = pipeline.TotalPoisonQuarantined,
+            utcTime = DateTimeOffset.UtcNow
+        };
+
+        return overallHealthy
+            ? Ok(payload)
+            : StatusCode(StatusCodes.Status503ServiceUnavailable, payload);
+    }
 
     [HttpGet("/api/system/storage")]
     public IActionResult GetStorageInfo()

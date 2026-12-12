@@ -9,6 +9,7 @@ public interface ISunLogMetadataStore
 {
     string ProviderName { get; }
     Task InitializeAsync(CancellationToken ct = default);
+    Task<bool> PingAsync(CancellationToken ct = default) => Task.FromResult(true);
 
     Task<List<ProjectInfo>> GetProjectsAsync(CancellationToken ct = default);
     Task<ProjectInfo?> GetProjectByIdAsync(string projectId, CancellationToken ct = default);
@@ -71,6 +72,7 @@ public interface ISunLogEventStore
 {
     string ProviderName { get; }
     Task InitializeAsync(CancellationToken ct = default);
+    Task<bool> PingAsync(CancellationToken ct = default) => Task.FromResult(true);
 
     Task WriteBatchAsync(IReadOnlyList<LogEvent> events, CancellationToken ct = default);
 

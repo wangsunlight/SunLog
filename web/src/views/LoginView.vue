@@ -7,7 +7,7 @@ import UiButton from '@/components/ui/UiButton.vue';
 import UiInput from '@/components/ui/UiInput.vue';
 
 const emit = defineEmits<{
-  (e: 'logged-in', user: UserProfile): void;
+  (e: 'logged-in', payload: { user: UserProfile; usingDefaultPassword?: boolean }): void;
 }>();
 
 const { theme, toggleTheme } = useTheme();
@@ -30,7 +30,7 @@ async function handleSubmit() {
   loading.value = true;
   try {
     const res = await api.login(form.username.trim(), form.password);
-    emit('logged-in', res.user);
+    emit('logged-in', { user: res.user, usingDefaultPassword: Boolean(res.usingDefaultPassword) });
   } catch (err) {
     errorMsg.value = err instanceof Error ? err.message : '登录失败，请检查用户名或密码';
   } finally {

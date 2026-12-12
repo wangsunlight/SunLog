@@ -84,7 +84,7 @@ public static class StorageFactory
         return new StorageTopologyInfo(
             MetadataProvider: metadata.ProviderName,
             EventProvider: events.ProviderName,
-            IsHybridMode: !string.Equals(metadata.ProviderName, events.ProviderName, StringComparison.OrdinalIgnoreCase),
+            IsHybridMode: !ReferenceEquals(metadata, events),
             SupportedDrivers:
             [
                 new("sqlite", "SQLite 3 (默认)", "嵌入式单机", true, true, "≤ 100 万条/天", "零配置、单文件 WAL 模式 + FTS5 全文检索，Docker 开箱即用"),

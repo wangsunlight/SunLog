@@ -6,6 +6,7 @@ import {
   KeyRound,
   Loader2,
   Pencil,
+  Plug,
   RefreshCw,
   Search,
   Trash2,
@@ -65,9 +66,15 @@ const resetSubmitting = ref(false);
 const resetTarget = ref<UserProfile | null>(null);
 const resetForm = reactive({ newPassword: '', confirmPassword: '' });
 
-// Delete Confirm
-const deleteDialog = reactive<{ open: boolean; target: UserProfile | null; working: boolean }>({
+// Delete / Revoke MCP Confirm
+const deleteDialog = reactive<{
+  open: boolean;
+  mode: 'delete' | 'revoke-mcp';
+  target: UserProfile | null;
+  working: boolean;
+}>({
   open: false,
+  mode: 'delete',
   target: null,
   working: false
 });
@@ -245,6 +252,13 @@ async function handleResetPassword() {
 }
 
 function askDeleteUser(user: UserProfile) {
+  deleteDialog.mode = 'delete';
+  deleteDialog.target = user;
+  deleteDialog.open = true;
+}
+
+function askRevokeMcp(user: UserProfile) {
+  deleteDialog.mode = 'revoke-mcp';
   deleteDialog.target = user;
   deleteDialog.open = true;
 }
@@ -253,13 +267,18 @@ async function confirmDeleteUser() {
   if (!deleteDialog.target) return;
   deleteDialog.working = true;
   try {
-    await api.deleteUser(deleteDialog.target.id);
-    toast.success(`已删除用户「${deleteDialog.target.username}」`);
+    if (deleteDialog.mode === 'revoke-mcp') {
+      await api.revokeUserMcpToken(deleteDialog.target.id);
+      toast.success(`已吊销成员「${deleteDialog.target.username}」的 MCP 个人凭证`);
+    } else {
+      await api.deleteUser(deleteDialog.target.id);
+      toast.success(`已删除用户「${deleteDialog.target.username}」`);
+    }
     deleteDialog.open = false;
     await loadUsers();
   } catch (err) {
     if (!isUnauthorizedError(err)) {
-      toast.error(err instanceof Error ? err.message : '删除用户失败');
+      toast.error(err instanceof Error ? err.message : '操作失败');
     }
   } finally {
     deleteDialog.working = false;
@@ -351,9 +370,10 @@ onMounted(loadUsers);
                     {{ (user.displayName || user.username).slice(0, 1).toUpperCase() }}
                   </span>
                   <div class="min-w-0">
-                    <div class="flex items-center gap-1.5">
+                    <div class="flex flex-wrap items-center gap-1.5">
                       <span class="truncate font-medium text-foreground">{{ user.displayName || user.username }}</span>
                       <UiBadge v-if="user.id === currentUserId" variant="emerald" class="text-[10px]">当前账号</UiBadge>
+                      <UiBadge v-if="user.hasMcpToken" variant="violet" class="text-[10px]">已配置 MCP</UiBadge>
                     </div>
                     <div class="truncate text-[11px] text-muted-foreground">
                       @{{ user.username }}<span v-if="user.email"> · {{ user.email }}</span>
@@ -397,7 +417,23 @@ onMounted(loadUsers);
                   <UiButton variant="ghost" size="xs" @click="openEditModal(user)">
                     <Pencil class="h-3 w-3" /> 编辑
                   </UiButton>
-                  <UiButton variant="ghost" size="xs" @click="openResetPasswordModal(user)">
+                  <UiButton
+                    v-if="user.hasMcpToken"
+                    variant="ghost"
+                    size="xs"
+                    class="text-amber-600 hover:bg-amber-500/10 hover:text-amber-600 dark:text-amber-400"
+                    title="立即吊销该成员的个人 MCP 凭证"
+                    @click="askRevokeMcp(user)"
+                  >
+                    <Plug class="h-3 w-3" /> 吊销 MCP
+                  </UiButton>
+                  <UiButton
+                    variant="ghost"
+                    size="xs"
+                    :disabled="user.id === currentUserId"
+                    :title="user.id === currentUserId ? '请通过右上角个人菜单修改当前账号密码' : '重置登录密码'"
+                    @click="openResetPasswordModal(user)"
+                  >
                     <KeyRound class="h-3 w-3" /> 改密
                   </UiButton>
                   <UiButton
@@ -521,12 +557,20 @@ onMounted(loadUsers);
       </template>
     </UiDialog>
 
-    <!-- Delete Confirm Dialog -->
+    <!-- Delete / Revoke MCP Confirm Dialog -->
     <UiConfirmDialog
       v-model:open="deleteDialog.open"
-      :title="`确认永久删除用户「${deleteDialog.target?.username || ''}」？`"
-      description="删除后该账号无法再登录系统且相关项目授权将一并清除。"
-      confirm-text="确认删除"
+      :title="
+        deleteDialog.mode === 'revoke-mcp'
+          ? `确认吊销「${deleteDialog.target?.username || ''}」的 MCP 个人凭证？`
+          : `确认永久删除用户「${deleteDialog.target?.username || ''}」？`
+      "
+      :description="
+        deleteDialog.mode === 'revoke-mcp'
+          ? '吊销后该成员在 IDE 中配置的 MCP 凭证将立即失效，不影响其控制台登录。'
+          : '删除后该账号无法再登录系统且相关项目授权与 MCP 凭证将一并清除。'
+      "
+      :confirm-text="deleteDialog.mode === 'revoke-mcp' ? '确认吊销' : '确认删除'"
       destructive
       :loading="deleteDialog.working"
       @confirm="confirmDeleteUser"

@@ -14,6 +14,7 @@ export interface UserProfile {
   projectIds: string[];
   createdAt: string;
   lastLoginAt?: string;
+  hasMcpToken?: boolean;
 }
 
 export interface McpTokenSummary {
@@ -191,13 +192,16 @@ export function triggerUnauthorized() {
   unauthorizedHandler?.();
 }
 
+const PUBLIC_AUTH_PATHS = new Set(['/api/auth/login', '/api/auth/logout', '/api/auth/status']);
+
 async function req<T>(url: string, init?: RequestInit): Promise<T> {
   const resp = await fetch(url, {
     credentials: 'same-origin',
     headers: { 'Content-Type': 'application/json', ...(init?.headers ?? {}) },
     ...init
   });
-  if (resp.status === 401 && !url.startsWith('/api/auth/')) {
+  const pathOnly = url.split('?')[0];
+  if (resp.status === 401 && !PUBLIC_AUTH_PATHS.has(pathOnly)) {
     unauthorizedHandler?.();
     throw new UnauthorizedError();
   }
@@ -222,7 +226,7 @@ async function req<T>(url: string, init?: RequestInit): Promise<T> {
   return resp.json() as Promise<T>;
 }
 
-function qs(params: Record<string, string | number | undefined | null>): string {
+function qs(params: Record<string, string | number | boolean | undefined | null>): string {
   const sp = new URLSearchParams();
   for (const [k, v] of Object.entries(params)) {
     if (v !== undefined && v !== null && String(v).trim() !== '') {
@@ -236,9 +240,9 @@ function qs(params: Record<string, string | number | undefined | null>): string 
 export const api = {
   // Auth & Current User
   getAuthStatus: () =>
-    req<{ authRequired: boolean; authenticated: boolean; user?: UserProfile }>('/api/auth/status'),
+    req<{ authRequired: boolean; authenticated: boolean; usingDefaultPassword?: boolean; user?: UserProfile }>('/api/auth/status'),
   login: (username: string, password: string) =>
-    req<{ authenticated: boolean; token: string; user: UserProfile }>('/api/auth/login', {
+    req<{ authenticated: boolean; token: string; usingDefaultPassword?: boolean; user: UserProfile }>('/api/auth/login', {
       method: 'POST',
       body: JSON.stringify({ username, password })
     }),
@@ -291,6 +295,8 @@ export const api = {
       body: JSON.stringify({ newPassword })
     }),
   deleteUser: (id: string) => req<void>(`/api/users/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  revokeUserMcpToken: (id: string) =>
+    req<void>(`/api/users/${encodeURIComponent(id)}/mcp-token`, { method: 'DELETE' }),
 
   // Dashboard & Telemetry
   getDashboard: (projectId?: string, hours = 24) =>
@@ -302,6 +308,7 @@ export const api = {
   getIssues: (params: {
     projectId?: string;
     status?: string;
+    activeOnly?: boolean;
     serviceName?: string;
     search?: string;
     sortBy?: string;
@@ -331,6 +338,8 @@ export const api = {
     traceId?: string;
     stackHash?: string;
     search?: string;
+    fromUtc?: string;
+    toUtc?: string;
     page?: number;
     pageSize?: number;
   }) => req<PagedResult<LogEvent>>(`/api/events${qs(params)}`),
@@ -340,8 +349,11 @@ export const api = {
       projectId?: string;
       minLevel?: string;
       eventType?: string;
+      serviceName?: string;
       traceId?: string;
       search?: string;
+      fromUtc?: string;
+      toUtc?: string;
     }
   ) => `/api/events/export${qs({ format, ...params })}`,
 
@@ -365,10 +377,7 @@ export const api = {
   testAlert: (id: string) =>
     req<{ success: boolean; statusCode: number; message: string }>(`/api/alerts/${encodeURIComponent(id)}/test`, {
       method: 'POST'
-    }),
-
-  simulateDemoTraffic: (projectId?: string, count = 36) =>
-    req<{ simulated: number; projectId: string }>(`/api/demo/simulate${qs({ projectId, count })}`, { method: 'POST' })
+    })
 };
 
 export function formatRelativeTime(iso?: string): string {

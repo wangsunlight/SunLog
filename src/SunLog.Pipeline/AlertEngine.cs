@@ -24,6 +24,7 @@ public sealed class AlertEngine
     private readonly bool _allowPrivateWebhooks;
     private readonly ConcurrentDictionary<string, ConcurrentQueue<DateTimeOffset>> _spikeWindows = new();
     private readonly ConcurrentDictionary<string, DateTimeOffset> _cooldownMemory = new();
+    private readonly ConcurrentDictionary<string, DateTimeOffset?> _persistedScopeCooldowns = new();
     private readonly object _cooldownGate = new();
     private DateTimeOffset _lastPruneUtc = DateTimeOffset.UtcNow;
 
@@ -104,20 +105,70 @@ public sealed class AlertEngine
 
                 if (!triggered) continue;
 
-                // Atomic cooldown check-and-reserve BEFORE dispatching (eliminates intra-batch & concurrent storms)
-                if (!TryReserveCooldownSlot(rule, stack, now))
+                // Atomic cooldown check-and-reserve BEFORE dispatching (eliminates intra-batch & concurrent storms
+                // and isolates per-project cooldowns even when sharing a global "*" SpikeRate rule)
+                DateTimeOffset? persistedCooldownAt = null;
+                if (rule.TriggerType == AlertTriggerType.SpikeRate)
+                {
+                    persistedCooldownAt = await GetPersistedSpikeCooldownAsync(rule, stack.ProjectId, ct);
+                }
+
+                if (!TryReserveCooldownSlot(rule, stack, now, persistedCooldownAt))
                     continue;
 
                 await _metadataStore.MarkAlertTriggeredAsync(rule.Id, now, ct);
+                if (rule.TriggerType == AlertTriggerType.SpikeRate)
+                    await PersistSpikeCooldownAsync(rule.Id, stack.ProjectId, now, ct);
                 _ = DispatchSilentlyAsync(rule, stack, reason);
             }
         }
     }
 
-    private bool TryReserveCooldownSlot(AlertRule rule, IssueStack stack, DateTimeOffset now)
+    private async Task<DateTimeOffset?> GetPersistedSpikeCooldownAsync(AlertRule rule, string projectId, CancellationToken ct)
+    {
+        var scopeKey = $"{rule.Id}:{projectId}";
+        if (_persistedScopeCooldowns.TryGetValue(scopeKey, out var cached))
+            return cached;
+
+        DateTimeOffset? loaded = null;
+        try
+        {
+            var raw = await _metadataStore.GetSettingAsync($"alert_cd:{scopeKey}", ct);
+            if (!string.IsNullOrWhiteSpace(raw) && DateTimeOffset.TryParse(raw, out var parsed))
+                loaded = parsed.ToUniversalTime();
+        }
+        catch
+        {
+            // Fall through safely
+        }
+
+        // Only single-project rules may fall back to rule.LastTriggeredAt on cold start;
+        // global "*" rules must never let Project A's LastTriggeredAt suppress Project B!
+        if (loaded is null && !string.Equals(rule.ProjectId, "*", StringComparison.Ordinal))
+            loaded = rule.LastTriggeredAt;
+
+        _persistedScopeCooldowns[scopeKey] = loaded;
+        return loaded;
+    }
+
+    private async Task PersistSpikeCooldownAsync(string ruleId, string projectId, DateTimeOffset triggeredAt, CancellationToken ct)
+    {
+        var scopeKey = $"{ruleId}:{projectId}";
+        _persistedScopeCooldowns[scopeKey] = triggeredAt;
+        try
+        {
+            await _metadataStore.SetSettingAsync($"alert_cd:{scopeKey}", triggeredAt.ToUniversalTime().ToString("O"), ct);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Failed to persist per-project spike cooldown for {ScopeKey}", scopeKey);
+        }
+    }
+
+    private bool TryReserveCooldownSlot(AlertRule rule, IssueStack stack, DateTimeOffset now, DateTimeOffset? persistedProjectCooldownAt)
     {
         var cooldown = TimeSpan.FromMinutes(Math.Max(1, rule.CooldownMinutes));
-        // Scope cooldown per (ruleId, projectId, stackHash) so one FirstSeen/Regression never silences distinct errors
+        // Scope cooldown per (ruleId, projectId, stackHash) so one FirstSeen/Regression or project spike never silences another project or stack
         var key = $"{rule.Id}:{stack.ProjectId}:{stack.StackHash}";
 
         lock (_cooldownGate)
@@ -125,10 +176,10 @@ public sealed class AlertEngine
             if (_cooldownMemory.TryGetValue(key, out var lastMem) && (now - lastMem) < cooldown)
                 return false;
 
-            // For SpikeRate rules, also honor persisted rule.LastTriggeredAt on cold restart
+            // For SpikeRate rules, honor per-project persisted cooldown on cold restart (never cross-project!)
             if (rule.TriggerType == AlertTriggerType.SpikeRate
-                && rule.LastTriggeredAt.HasValue
-                && (now - rule.LastTriggeredAt.Value) < cooldown)
+                && persistedProjectCooldownAt.HasValue
+                && (now - persistedProjectCooldownAt.Value) < cooldown)
             {
                 return false;
             }

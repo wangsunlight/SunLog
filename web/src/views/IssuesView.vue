@@ -15,13 +15,16 @@ import {
 } from 'lucide-vue-next';
 import {
   api,
+  formatDateTime,
   formatRelativeTime,
   formatTimestamp,
   isUnauthorizedError,
   type IssueDetailResponse,
   type IssueStack,
-  type IssueStatus
+  type IssueStatus,
+  type LogEvent
 } from '@/api';
+import { copyTextToClipboard } from '@/lib/utils';
 import UiCard from '@/components/ui/UiCard.vue';
 import UiButton from '@/components/ui/UiButton.vue';
 import UiBadge from '@/components/ui/UiBadge.vue';
@@ -29,6 +32,7 @@ import UiInput from '@/components/ui/UiInput.vue';
 import UiSelect from '@/components/ui/UiSelect.vue';
 import UiSegmented from '@/components/ui/UiSegmented.vue';
 import UiCheckbox from '@/components/ui/UiCheckbox.vue';
+import LogEventDetailSheet from '@/components/LogEventDetailSheet.vue';
 
 const props = defineProps<{
   projectId: string;
@@ -50,8 +54,11 @@ const pageSize = 25;
 const totalIssues = ref(0);
 const loadingList = ref(false);
 const loadingDetail = ref(false);
+const statusUpdating = ref(false);
 const bulkWorking = ref(false);
 const detailTab = ref<'stack' | 'trace' | 'samples'>('stack');
+const sampleDrawerOpen = ref(false);
+const activeSampleEvent = shallowRef<LogEvent | null>(null);
 
 const issues = shallowRef<IssueStack[]>([]);
 const checkedIds = ref<string[]>([]);
@@ -167,18 +174,43 @@ async function selectIssue(id: string, silentIfMissing = false): Promise<boolean
   }
 }
 
+const sampleTagEntries = computed(() => Object.entries(detail.value?.sampleEvent?.tags ?? {}));
+const samplePropJson = computed(() => {
+  const propsObj = detail.value?.sampleEvent?.properties;
+  if (!propsObj || Object.keys(propsObj).length === 0) return '';
+  return JSON.stringify(propsObj, null, 2);
+});
+
+function httpStatusVariant(code?: number): 'rose' | 'amber' | 'emerald' {
+  if (!code || code >= 500) return 'rose';
+  if (code >= 400) return 'amber';
+  return 'emerald';
+}
+
+function openSampleSheet(ev: LogEvent) {
+  activeSampleEvent.value = ev;
+  sampleDrawerOpen.value = true;
+}
+
 async function changeStatus(status: IssueStatus) {
-  if (!detail.value) return;
+  if (!detail.value || statusUpdating.value) return;
+  statusUpdating.value = true;
   try {
     const fixedVer = status === 'fixed' ? detail.value.issue.lastRelease : undefined;
     const updated = await api.updateIssueStatus(detail.value.issue.id, status, fixedVer, props.projectId || undefined);
     detail.value = { ...detail.value, issue: updated };
-    issues.value = issues.value.map((i) => (i.id === updated.id ? updated : i));
-    toast.success(status === 'fixed' ? '已标为已修复（若后续回归将自动标为已回归）' : '状态已更新');
+    toast.success(status === 'fixed' ? '已标为已修复（若新版本复现将自动标为已回归）' : '状态已更新');
+    if (statusFilter.value && updated.status !== statusFilter.value) {
+      await loadIssues(false);
+    } else {
+      issues.value = issues.value.map((i) => (i.id === updated.id ? updated : i));
+    }
   } catch (err) {
     if (!isUnauthorizedError(err)) {
       toast.error(err instanceof Error ? err.message : '更新状态失败');
     }
+  } finally {
+    statusUpdating.value = false;
   }
 }
 
@@ -208,12 +240,9 @@ async function applyBulkStatus(status: IssueStatus) {
 }
 
 async function copyShareLink() {
-  try {
-    await navigator.clipboard.writeText(window.location.href);
-    toast.success('当前异常深链已复制');
-  } catch {
-    toast.error('复制失败');
-  }
+  const ok = await copyTextToClipboard(window.location.href);
+  if (ok) toast.success('当前异常深链已复制');
+  else toast.error('当前浏览器环境不支持自动复制');
 }
 
 function statusMeta(s: string): { text: string; variant: 'violet' | 'emerald' | 'muted' | 'rose' } {
@@ -281,6 +310,15 @@ onMounted(() => loadIssues(false));
             </UiButton>
             <UiButton variant="outline" size="xs" :loading="bulkWorking" @click="applyBulkStatus('ignored')">
               忽略
+            </UiButton>
+            <UiButton
+              v-if="statusFilter === 'fixed' || statusFilter === 'ignored' || statusFilter === ''"
+              variant="outline"
+              size="xs"
+              :loading="bulkWorking"
+              @click="applyBulkStatus('open')"
+            >
+              重开
             </UiButton>
           </div>
         </div>
@@ -365,10 +403,22 @@ onMounted(() => loadIssues(false));
               <p class="mt-1 font-mono text-xs text-muted-foreground">定位：{{ detail.issue.culprit }}</p>
             </div>
 
-            <div class="grid grid-cols-3 gap-2.5 rounded-lg border border-border bg-muted/30 p-3 text-xs">
+            <div class="grid grid-cols-2 gap-2.5 rounded-lg border border-border bg-muted/30 p-3 text-xs sm:grid-cols-4">
+              <div>
+                <div class="text-[11px] text-muted-foreground">首次发现</div>
+                <div class="mt-0.5 font-medium text-foreground" :title="formatDateTime(detail.issue.firstSeenAt)">
+                  {{ formatRelativeTime(detail.issue.firstSeenAt) }}
+                </div>
+                <div class="font-mono text-[10px] text-muted-foreground">v{{ detail.issue.firstRelease }}</div>
+              </div>
               <div>
                 <div class="text-[11px] text-muted-foreground">最近出现</div>
-                <div class="mt-0.5 font-medium text-foreground">{{ formatRelativeTime(detail.issue.lastSeenAt) }}</div>
+                <div class="mt-0.5 font-medium text-foreground" :title="formatDateTime(detail.issue.lastSeenAt)">
+                  {{ formatRelativeTime(detail.issue.lastSeenAt) }}
+                </div>
+                <div v-if="detail.issue.fixedInRelease" class="font-mono text-[10px] text-emerald-600 dark:text-emerald-400">
+                  已修于 v{{ detail.issue.fixedInRelease }}
+                </div>
               </div>
               <div>
                 <div class="text-[11px] text-muted-foreground">累计触发</div>
@@ -382,16 +432,17 @@ onMounted(() => loadIssues(false));
 
             <div class="flex flex-wrap items-center justify-between gap-2">
               <div v-if="canWrite" class="flex flex-wrap items-center gap-2">
-                <UiButton v-if="detail.issue.status !== 'fixed'" size="sm" @click="changeStatus('fixed')">
-                  <CheckCircle2 class="h-3.5 w-3.5" /> 标记已修复
+                <UiButton v-if="detail.issue.status !== 'fixed'" size="sm" :loading="statusUpdating" @click="changeStatus('fixed')">
+                  <CheckCircle2 v-if="!statusUpdating" class="h-3.5 w-3.5" /> 标记已修复
                 </UiButton>
-                <UiButton v-if="detail.issue.status !== 'ignored'" variant="outline" size="sm" @click="changeStatus('ignored')">
+                <UiButton v-if="detail.issue.status !== 'ignored'" variant="outline" size="sm" :disabled="statusUpdating" @click="changeStatus('ignored')">
                   <EyeOff class="h-3.5 w-3.5" /> 忽略
                 </UiButton>
                 <UiButton
                   v-if="detail.issue.status === 'fixed' || detail.issue.status === 'ignored'"
                   variant="outline"
                   size="sm"
+                  :disabled="statusUpdating"
                   @click="changeStatus('open')"
                 >
                   <RotateCcw class="h-3.5 w-3.5" /> 重新打开
@@ -476,9 +527,17 @@ onMounted(() => loadIssues(false));
                     <div class="flex flex-wrap items-center gap-2 bg-muted/30 px-3.5 py-2.5">
                       <UiBadge variant="blue" class="font-mono">{{ detail.sampleEvent.http.method || 'GET' }}</UiBadge>
                       <span class="break-all font-mono text-foreground">{{ detail.sampleEvent.http.url }}</span>
-                      <UiBadge v-if="detail.sampleEvent.http.statusCode" variant="rose" class="font-mono">
+                      <UiBadge v-if="detail.sampleEvent.http.statusCode" :variant="httpStatusVariant(detail.sampleEvent.http.statusCode)" class="font-mono">
                         HTTP {{ detail.sampleEvent.http.statusCode }}
                       </UiBadge>
+                    </div>
+                    <div v-if="detail.sampleEvent.http.clientIp" class="grid grid-cols-12 gap-2 px-3.5 py-2">
+                      <span class="col-span-4 font-mono text-muted-foreground sm:col-span-3">Client IP</span>
+                      <span class="col-span-8 break-all font-mono text-foreground sm:col-span-9">{{ detail.sampleEvent.http.clientIp }}</span>
+                    </div>
+                    <div v-if="detail.sampleEvent.http.userAgent" class="grid grid-cols-12 gap-2 px-3.5 py-2">
+                      <span class="col-span-4 font-mono text-muted-foreground sm:col-span-3">User-Agent</span>
+                      <span class="col-span-8 break-all font-mono text-foreground sm:col-span-9">{{ detail.sampleEvent.http.userAgent }}</span>
                     </div>
                     <div
                       v-for="(val, key) in (detail.sampleEvent.http.headers || {})"
@@ -488,6 +547,32 @@ onMounted(() => loadIssues(false));
                       <span class="col-span-4 font-mono text-muted-foreground sm:col-span-3">{{ key }}</span>
                       <span class="col-span-8 break-all font-mono text-foreground sm:col-span-9">{{ val }}</span>
                     </div>
+                    <div v-if="detail.sampleEvent.http.requestBody" class="px-3.5 py-2.5">
+                      <div class="mb-1 font-mono text-[11px] text-muted-foreground">Request Body（已脱敏）</div>
+                      <pre class="max-h-40 overflow-auto rounded bg-muted/40 p-2 font-mono text-[11px] text-foreground">{{ detail.sampleEvent.http.requestBody }}</pre>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- Tags, User & Extended Properties -->
+                <div v-if="sampleTagEntries.length > 0 || detail.sampleEvent.userId || detail.sampleEvent.userEmail || samplePropJson" class="space-y-3">
+                  <div v-if="detail.sampleEvent.userId || detail.sampleEvent.userEmail || sampleTagEntries.length > 0">
+                    <div class="mb-2 text-xs font-semibold text-foreground">用户与标签上下文</div>
+                    <div class="flex flex-wrap gap-1.5">
+                      <UiBadge v-if="detail.sampleEvent.userId" variant="cyan" class="font-mono">
+                        user={{ detail.sampleEvent.userId }}
+                      </UiBadge>
+                      <UiBadge v-if="detail.sampleEvent.userEmail" variant="muted" class="font-mono">
+                        email={{ detail.sampleEvent.userEmail }}
+                      </UiBadge>
+                      <UiBadge v-for="[k, v] in sampleTagEntries" :key="k" variant="muted" class="font-mono">
+                        {{ k }}={{ v }}
+                      </UiBadge>
+                    </div>
+                  </div>
+                  <div v-if="samplePropJson">
+                    <div class="mb-1.5 text-xs font-semibold text-foreground">扩展属性（Properties · 已脱敏）</div>
+                    <pre class="max-h-56 overflow-auto rounded-lg border border-border bg-muted/35 p-3 font-mono text-[11px] text-foreground">{{ samplePropJson }}</pre>
                   </div>
                 </div>
               </div>
@@ -509,6 +594,15 @@ onMounted(() => loadIssues(false));
                       <span class="font-mono text-[11px] text-muted-foreground">{{ formatTimestamp(crumb.timestamp) }}</span>
                       <UiBadge variant="muted" class="font-mono">{{ crumb.category }}</UiBadge>
                       <span class="text-foreground">{{ crumb.message }}</span>
+                    </div>
+                    <div v-if="crumb.data && Object.keys(crumb.data).length > 0" class="mt-1 flex flex-wrap gap-1">
+                      <span
+                        v-for="(dv, dk) in crumb.data"
+                        :key="dk"
+                        class="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground"
+                      >
+                        {{ dk }}={{ dv }}
+                      </span>
                     </div>
                   </div>
                 </div>
@@ -568,7 +662,8 @@ onMounted(() => loadIssues(false));
                 <div
                   v-for="item in detail.recentEvents"
                   :key="item.id"
-                  class="flex items-center justify-between gap-3 px-3.5 py-2.5"
+                  class="flex cursor-pointer items-center justify-between gap-3 px-3.5 py-2.5 transition-colors hover:bg-muted/40"
+                  @click="openSampleSheet(item)"
                 >
                   <div class="min-w-0 flex-1">
                     <div class="flex flex-wrap items-center gap-2 font-mono text-[11px] text-muted-foreground">
@@ -582,7 +677,7 @@ onMounted(() => loadIssues(false));
                     v-if="item.traceId"
                     type="button"
                     class="shrink-0 rounded border border-violet-500/25 bg-violet-500/10 px-2 py-0.5 font-mono text-[11px] text-violet-600 hover:bg-violet-500/20 dark:text-violet-400"
-                    @click="emit('jump-trace', item.traceId)"
+                    @click.stop="emit('jump-trace', item.traceId)"
                   >
                     {{ item.traceId.slice(0, 12) }}
                   </button>
@@ -593,5 +688,11 @@ onMounted(() => loadIssues(false));
         </div>
       </UiCard>
     </div>
+
+    <LogEventDetailSheet
+      v-model:open="sampleDrawerOpen"
+      :event="activeSampleEvent"
+      @filter-trace="emit('jump-trace', $event)"
+    />
   </div>
 </template>

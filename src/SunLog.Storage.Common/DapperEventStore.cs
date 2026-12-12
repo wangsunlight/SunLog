@@ -16,8 +16,23 @@ public abstract class DapperEventStore : ISunLogEventStore
 
     public string ProviderName { get; }
     protected virtual string EventTable => "sunlog_events";
+    protected virtual string EventQuerySource => EventTable;
     protected abstract DbConnection CreateConnection();
     public abstract Task InitializeAsync(CancellationToken ct = default);
+
+    public virtual async Task<bool> PingAsync(CancellationToken ct = default)
+    {
+        try
+        {
+            await using var db = await OpenAsync(ct);
+            var ok = await db.ExecuteScalarAsync<int>(Command("SELECT 1", ct));
+            return ok == 1;
+        }
+        catch
+        {
+            return false;
+        }
+    }
     public virtual Task WriteBatchAsync(IReadOnlyList<LogEvent> events, CancellationToken ct = default)
         => WriteBatchIdempotentAsync(events, ct);
     public abstract Task<HashSet<string>> WriteBatchIdempotentAsync(IReadOnlyList<LogEvent> events, CancellationToken ct = default);
@@ -69,7 +84,7 @@ public abstract class DapperEventStore : ISunLogEventStore
         f.Add($"id = {f.Bind("id", eventId)}");
         await using var db = await OpenAsync(ct);
         return await db.QueryFirstOrDefaultAsync<LogEvent>(Command(
-            $"SELECT {EventColumns} FROM {EventTable}{f.Where} LIMIT 1", ct, f.Parameters));
+            $"SELECT {EventColumns} FROM {EventQuerySource}{f.Where} LIMIT 1", ct, f.Parameters));
     }
 
     public async Task<PagedResult<LogEvent>> QueryEventsAsync(EventQuery q, CancellationToken ct = default)
@@ -92,16 +107,33 @@ public abstract class DapperEventStore : ISunLogEventStore
         if (!string.IsNullOrWhiteSpace(q.Search)) AddSearch(f, q.Search.Trim());
 
         await using var db = await OpenAsync(ct);
-        return await ReadPageAsync<LogEvent>(db, EventColumns, EventTable, f, "timestamp_ms DESC, id DESC", page, size, ct);
+        return await ReadPageAsync<LogEvent>(db, EventColumns, EventQuerySource, f, "timestamp_ms DESC, id DESC", page, size, ct);
     }
 
-    private void AddSearch(SqlFilter f, string term)
+    /// <summary>
+    /// Builds the provider-specific full-text / substring search predicate and binds parameters cleanly.
+    /// </summary>
+    public static string BuildEventSearchClause(string providerName, string term)
     {
-        switch (ProviderName)
+        var f = new SqlFilter(providerName == "clickhouse");
+        AppendSearchFilter(providerName, f, term.Trim());
+        return f.Where;
+    }
+
+    private void AddSearch(SqlFilter f, string term) => AppendSearchFilter(ProviderName, f, term);
+
+    private static void AppendSearchFilter(string providerName, SqlFilter f, string term)
+    {
+        switch (providerName)
         {
             case "sqlite":
+            {
+                // SQLite FTS5 trigram counts Unicode code points (Runes), NOT UTF-16 char.Length,
+                // so short CJK terms (e.g. "支付") and Emoji surrogate pairs (e.g. "🔥a", "🔥🔥") must use LIKE.
                 var tokens = term.Split([' ', '\t', '\r', '\n'], StringSplitOptions.RemoveEmptyEntries);
-                if (tokens.Length > 0 && tokens.All(t => t.Length >= 3))
+                var canUseTrigramFts = tokens.Length > 0 && tokens.All(t =>
+                    !t.Any(char.IsSurrogate) && t.EnumerateRunes().Count() >= 3);
+                if (canUseTrigramFts)
                 {
                     var expression = string.Join(" AND ", tokens.Select(t => "\"" + t.Replace("\"", "\"\"") + "\""));
                     f.Add("id IN (SELECT event_id FROM sunlog_events_fts WHERE sunlog_events_fts MATCH @fts)");
@@ -109,25 +141,67 @@ public abstract class DapperEventStore : ISunLogEventStore
                 }
                 else
                 {
-                    f.Add("(message LIKE @q OR exception_type LIKE @q OR service_name LIKE @q OR trace_id LIKE @q OR tags_json LIKE @q)");
-                    f.Parameters.Add("q", $"%{term}%");
+                    f.Add("(message LIKE @q ESCAPE '\\' OR exception_type LIKE @q ESCAPE '\\' OR service_name LIKE @q ESCAPE '\\' OR trace_id LIKE @q ESCAPE '\\' OR tags_json LIKE @q ESCAPE '\\')");
+                    f.Parameters.Add("q", $"%{EscapeLike(term)}%");
                 }
                 break;
+            }
+            case "mysql":
+            {
+                var ft = BuildMySqlBooleanQuery(term);
+                if (!string.IsNullOrEmpty(ft))
+                {
+                    f.Add("(MATCH(message, exception_type) AGAINST(@ft IN BOOLEAN MODE) OR service_name LIKE @q ESCAPE '\\\\' OR trace_id LIKE @q ESCAPE '\\\\')");
+                    f.Parameters.Add("ft", ft);
+                    f.Parameters.Add("q", $"%{EscapeLike(term)}%");
+                }
+                else
+                {
+                    f.Add("(message LIKE @q ESCAPE '\\\\' OR exception_type LIKE @q ESCAPE '\\\\' OR service_name LIKE @q ESCAPE '\\\\' OR trace_id LIKE @q ESCAPE '\\\\')");
+                    f.Parameters.Add("q", $"%{EscapeLike(term)}%");
+                }
+                break;
+            }
+            case "postgres":
+            {
+                // Matches idx_pg_events_fts GIN index expression character-for-character so Postgres uses an index scan
+                f.Add("(to_tsvector('simple', coalesce(message,'') || ' ' || coalesce(exception_type,'')) @@ plainto_tsquery('simple', @ft) OR service_name ILIKE @q ESCAPE '\\' OR trace_id ILIKE @q ESCAPE '\\')");
+                f.Parameters.Add("ft", term);
+                f.Parameters.Add("q", $"%{EscapeLike(term)}%");
+                break;
+            }
             case "clickhouse":
+            {
                 var p = f.Bind("q", term);
                 f.Add($"(positionCaseInsensitive(message, {p}) > 0 OR positionCaseInsensitive(exception_type, {p}) > 0 OR positionCaseInsensitive(service_name, {p}) > 0 OR positionCaseInsensitive(trace_id, {p}) > 0)");
                 break;
+            }
             case "doris":
+            {
                 f.Add("(message MATCH_ANY @term OR exception_type LIKE @q OR service_name LIKE @q OR trace_id LIKE @q)");
                 f.Parameters.Add("term", term);
-                f.Parameters.Add("q", $"%{term}%");
+                f.Parameters.Add("q", $"%{EscapeLike(term)}%");
                 break;
+            }
             default:
-                var op = ProviderName == "postgres" ? "ILIKE" : "LIKE";
-                f.Add($"(message {op} @q OR exception_type {op} @q OR service_name {op} @q OR trace_id {op} @q)");
-                f.Parameters.Add("q", $"%{term}%");
+            {
+                f.Add("(message LIKE @q ESCAPE '\\' OR exception_type LIKE @q ESCAPE '\\' OR service_name LIKE @q ESCAPE '\\' OR trace_id LIKE @q ESCAPE '\\')");
+                f.Parameters.Add("q", $"%{EscapeLike(term)}%");
                 break;
+            }
         }
+    }
+
+    private static string EscapeLike(string value)
+        => value.Replace("\\", "\\\\").Replace("%", "\\%").Replace("_", "\\_");
+
+    private static string BuildMySqlBooleanQuery(string term)
+    {
+        // Strip MySQL FULLTEXT boolean mode control characters to prevent syntax errors on user input
+        var cleaned = new string(term.Select(ch => ch is '+' or '-' or '>' or '<' or '(' or ')' or '~' or '*' or '"' or '@' ? ' ' : ch).ToArray());
+        var tokens = cleaned.Split([' ', '\t', '\r', '\n'], StringSplitOptions.RemoveEmptyEntries);
+        if (tokens.Length == 0) return string.Empty;
+        return string.Join(' ', tokens.Select(t => $"+{t}*"));
     }
 
     private protected static async Task<PagedResult<T>> ReadPageAsync<T>(DbConnection db, string columns, string table,
@@ -163,7 +237,7 @@ public abstract class DapperEventStore : ISunLogEventStore
         var counts = ProviderName == "clickhouse"
             ? "count(), countIf(level >= 4), countIf(level = 3)"
             : "COUNT(*), SUM(CASE WHEN level >= 4 THEN 1 ELSE 0 END), SUM(CASE WHEN level = 3 THEN 1 ELSE 0 END)";
-        var sql = $"SELECT ({division}) * {bucket} AS bucket_start, {counts} FROM {EventTable}{f.Where} GROUP BY bucket_start";
+        var sql = $"SELECT ({division}) * {bucket} AS bucket_start, {counts} FROM {EventQuerySource}{f.Where} GROUP BY bucket_start";
         await using var db = await OpenAsync(ct);
         var rows = await db.QueryAsync<(long Start, long Total, long Errors, long Warnings)>(Command(sql, ct, f.Parameters));
         var lookup = rows.ToDictionary(r => r.Start);
@@ -196,7 +270,7 @@ public abstract class DapperEventStore : ISunLogEventStore
             ? "count(), countIf(level >= 4), uniqExactIf(user_id, user_id != '')"
             : "COUNT(*), COALESCE(SUM(CASE WHEN level >= 4 THEN 1 ELSE 0 END), 0), COUNT(DISTINCT NULLIF(user_id, ''))";
         await using var db = await OpenAsync(ct);
-        return await db.QuerySingleAsync<(long, long, long)>(Command($"SELECT {counts} FROM {EventTable}{f.Where}", ct, f.Parameters));
+        return await db.QuerySingleAsync<(long, long, long)>(Command($"SELECT {counts} FROM {EventQuerySource}{f.Where}", ct, f.Parameters));
     }
 
     public abstract Task<long> PurgeOlderThanAsync(DateTimeOffset cutoffUtc, string? projectId = null, CancellationToken ct = default);

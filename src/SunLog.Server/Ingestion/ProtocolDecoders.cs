@@ -1,4 +1,5 @@
 using System.IO.Compression;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using SunLog.Core.Models;
@@ -344,7 +345,10 @@ public static class ProtocolDecoders
         if (rawId.StartsWith(prefix, StringComparison.Ordinal))
             rawId = rawId[prefix.Length..];
         if (rawId.Length > MaxClientEventIdLength)
-            rawId = rawId[..MaxClientEventIdLength];
+        {
+            var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(rawId))).ToLowerInvariant();
+            rawId = $"h_{hash[..46]}";
+        }
         var scopedId = $"{prefix}{rawId}";
 
         return ev with

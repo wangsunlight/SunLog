@@ -16,6 +16,7 @@ import {
   X
 } from 'lucide-vue-next';
 import { api, formatTimestamp, isUnauthorizedError, triggerUnauthorized, type LogEvent } from '@/api';
+import { copyTextToClipboard } from '@/lib/utils';
 import UiCard from '@/components/ui/UiCard.vue';
 import UiButton from '@/components/ui/UiButton.vue';
 import UiBadge from '@/components/ui/UiBadge.vue';
@@ -28,6 +29,7 @@ const props = defineProps<{
   projectId: string;
   initialTraceId?: string;
   initialMinLevel?: string;
+  initialServiceName?: string;
   refreshTrigger: number;
 }>();
 
@@ -41,11 +43,14 @@ const totalCount = ref(0);
 const page = ref(1);
 const pageSize = ref(50);
 const loading = ref(false);
+const exporting = ref<'csv' | 'json' | null>(null);
 let loadSeq = 0;
 
 const search = ref('');
 const levelFilter = ref<string>(props.initialMinLevel ?? '');
 const eventTypeFilter = ref<string>('');
+const serviceFilter = ref<string>(props.initialServiceName ?? '');
+const timeRange = ref<string>('');
 const traceIdFilter = ref(props.initialTraceId ?? '');
 
 // Raw log viewer UX options
@@ -78,6 +83,15 @@ const typeOptions = [
   { label: '链路追踪', value: 'trace' }
 ];
 
+const timeRangeOptions = [
+  { label: '全部时间', value: '' },
+  { label: '近 15 分钟', value: '15m' },
+  { label: '近 1 小时', value: '1h' },
+  { label: '近 6 小时', value: '6h' },
+  { label: '近 24 小时', value: '24h' },
+  { label: '近 7 天', value: '7d' }
+];
+
 const pageSizeOptions = [
   { label: '30 条/页', value: 30 },
   { label: '50 条/页', value: 50 },
@@ -86,12 +100,25 @@ const pageSizeOptions = [
 ];
 
 const quickPresets = [
-  { label: '仅看错误', minLevel: 'error', search: '', eventType: '' },
-  { label: '前端报错', minLevel: 'error', search: '', eventType: 'frontend' },
-  { label: '支付超时', minLevel: 'error', search: '超时', eventType: '' },
-  { label: 'skuPrice', minLevel: '', search: 'skuPrice', eventType: '' },
-  { label: 'deadlock', minLevel: '', search: 'deadlock', eventType: '' }
+  { label: '仅看错误', minLevel: 'error', eventType: '' },
+  { label: '警告及以上', minLevel: 'warning', eventType: '' },
+  { label: '前端报错', minLevel: 'error', eventType: 'frontend' },
+  { label: '仅 Fatal', minLevel: 'fatal', eventType: '' },
+  { label: '链路追踪', minLevel: '', eventType: 'trace' }
 ];
+
+function computeFromUtc(): string | undefined {
+  const now = Date.now();
+  const minutesByRange: Record<string, number> = {
+    '15m': 15,
+    '1h': 60,
+    '6h': 360,
+    '24h': 1440,
+    '7d': 10080
+  };
+  const mins = minutesByRange[timeRange.value];
+  return mins ? new Date(now - mins * 60_000).toISOString() : undefined;
+}
 
 const totalPages = computed(() => Math.max(1, Math.ceil(totalCount.value / pageSize.value)));
 
@@ -116,8 +143,10 @@ async function loadEvents(resetPage = false) {
       projectId: props.projectId || undefined,
       minLevel: levelFilter.value || undefined,
       eventType: eventTypeFilter.value || undefined,
+      serviceName: serviceFilter.value.trim() || undefined,
       traceId: traceIdFilter.value.trim() || undefined,
       search: search.value.trim() || undefined,
+      fromUtc: computeFromUtc(),
       page: page.value,
       pageSize: pageSize.value
     });
@@ -132,27 +161,42 @@ async function loadEvents(resetPage = false) {
   }
 }
 
-function applyPreset(p: { minLevel: string; search: string; eventType: string }) {
-  const watchedChanged = levelFilter.value !== p.minLevel || eventTypeFilter.value !== p.eventType;
-  levelFilter.value = p.minLevel;
-  search.value = p.search;
-  eventTypeFilter.value = p.eventType;
-  traceIdFilter.value = '';
-  if (!watchedChanged && !liveTailActive.value) {
+function applyFilters() {
+  if (liveTailActive.value) {
+    startLiveTail(false);
+  } else {
+    events.value = [];
+    totalCount.value = 0;
     loadEvents(true);
   }
 }
 
+function applyPreset(p: { minLevel: string; eventType: string }) {
+  const watchedChanged = levelFilter.value !== p.minLevel || eventTypeFilter.value !== p.eventType;
+  levelFilter.value = p.minLevel;
+  eventTypeFilter.value = p.eventType;
+  if (!watchedChanged) {
+    applyFilters();
+  }
+}
+
 function resetFilters() {
-  const watchedChanged = levelFilter.value !== '' || eventTypeFilter.value !== '';
+  const watchedChanged = levelFilter.value !== '' || eventTypeFilter.value !== '' || timeRange.value !== '';
   search.value = '';
   levelFilter.value = '';
   eventTypeFilter.value = '';
+  serviceFilter.value = '';
+  timeRange.value = '';
   traceIdFilter.value = '';
   emit('clear-url-filters');
-  if (!watchedChanged && !liveTailActive.value) {
-    loadEvents(true);
+  if (!watchedChanged) {
+    applyFilters();
   }
+}
+
+function filterByTrace(traceId: string) {
+  traceIdFilter.value = traceId;
+  applyFilters();
 }
 
 function openDrawer(ev: LogEvent) {
@@ -192,21 +236,22 @@ function splitHighlight(text: string): { text: string; hit: boolean }[] {
 async function copyAllRawLogs() {
   if (events.value.length === 0) return;
   const text = events.value.map((ev) => formatRawLineText(ev) + (ev.stackTrace ? `\n${ev.stackTrace}` : '')).join('\n');
-  try {
-    await navigator.clipboard.writeText(text);
-    toast.success(`已复制当前 ${events.value.length} 条原始日志`);
-  } catch {
-    toast.error('复制失败');
-  }
+  const ok = await copyTextToClipboard(text);
+  if (ok) toast.success(`已复制当前 ${events.value.length} 条原始日志`);
+  else toast.error('当前浏览器环境不支持自动复制');
 }
 
 async function exportFiltered(format: 'csv' | 'json') {
+  if (exporting.value) return;
+  exporting.value = format;
   const url = api.getExportEventsUrl(format, {
     projectId: props.projectId || undefined,
     minLevel: levelFilter.value || undefined,
     eventType: eventTypeFilter.value || undefined,
+    serviceName: serviceFilter.value.trim() || undefined,
     traceId: traceIdFilter.value.trim() || undefined,
-    search: search.value.trim() || undefined
+    search: search.value.trim() || undefined,
+    fromUtc: computeFromUtc()
   });
   try {
     const resp = await fetch(url, { credentials: 'same-origin' });
@@ -226,19 +271,36 @@ async function exportFiltered(format: 'csv' | 'json') {
     a.click();
     a.remove();
     URL.revokeObjectURL(objUrl);
-    toast.success(`已导出 ${format.toUpperCase()} 日志文件`);
+    const totalHeader = Number(resp.headers.get('X-SunLog-Total-Count') || '0');
+    const exportedHeader = Number(resp.headers.get('X-SunLog-Exported-Count') || '0');
+    if (totalHeader > 0 && exportedHeader > 0 && totalHeader > exportedHeader) {
+      toast.success(`已导出最新 ${exportedHeader} 条 ${format.toUpperCase()} 日志（共命中 ${totalHeader} 条，单次最多导出 5000 条）`);
+    } else if (exportedHeader > 0) {
+      toast.success(`已导出 ${exportedHeader} 条 ${format.toUpperCase()} 日志文件`);
+    } else {
+      toast.success(`已导出 ${format.toUpperCase()} 日志文件`);
+    }
   } catch (err) {
     toast.error(`导出失败: ${err instanceof Error ? err.message : String(err)}`);
+  } finally {
+    exporting.value = null;
   }
 }
 
 function toggleLiveTail() {
-  if (liveTailActive.value) stopLiveTail();
-  else startLiveTail(true);
+  if (liveTailActive.value) {
+    stopLiveTail();
+    loadEvents(true);
+  } else {
+    startLiveTail(true);
+  }
 }
 
 function matchesClientLiveFilter(ev: LogEvent): boolean {
+  if (props.projectId && ev.projectId !== props.projectId) return false;
   if (eventTypeFilter.value && ev.eventType !== eventTypeFilter.value) return false;
+  const svc = serviceFilter.value.trim().toLowerCase();
+  if (svc && ev.serviceName.toLowerCase() !== svc) return false;
   const tid = traceIdFilter.value.trim().toLowerCase();
   if (tid && (ev.traceId ?? '').toLowerCase() !== tid) return false;
   const kw = search.value.trim().toLowerCase();
@@ -251,20 +313,27 @@ function matchesClientLiveFilter(ev: LogEvent): boolean {
 
 function startLiveTail(notify = false) {
   stopLiveTail();
+  // Cancel any in-flight paged query so stale previous-project responses cannot overwrite the live stream
+  loadSeq++;
   page.value = 1;
+  events.value = [];
+  totalCount.value = 0;
   liveReceived.value = 0;
   const params = new URLSearchParams();
   if (props.projectId) params.set('projectId', props.projectId);
   if (levelFilter.value) params.set('minLevel', levelFilter.value);
   if (eventTypeFilter.value) params.set('eventType', eventTypeFilter.value);
+  if (serviceFilter.value.trim()) params.set('serviceName', serviceFilter.value.trim());
   if (traceIdFilter.value.trim()) params.set('traceId', traceIdFilter.value.trim());
   const url = `/api/live-tail${params.toString() ? `?${params.toString()}` : ''}`;
 
-  eventSource = new EventSource(url);
+  const currentEs = new EventSource(url);
+  eventSource = currentEs;
   liveTailActive.value = true;
   if (notify) toast.info('已建立 SSE Live Tail 实时日志流');
 
-  eventSource.onmessage = (msg) => {
+  currentEs.onmessage = (msg) => {
+    if (eventSource !== currentEs) return;
     try {
       const ev = JSON.parse(msg.data) as LogEvent;
       if (!matchesClientLiveFilter(ev)) return;
@@ -275,8 +344,8 @@ function startLiveTail(notify = false) {
       // ignore
     }
   };
-  eventSource.onerror = async () => {
-    if (!liveTailActive.value) return;
+  currentEs.onerror = async () => {
+    if (eventSource !== currentEs || !liveTailActive.value) return;
     stopLiveTail();
     try {
       const st = await api.getAuthStatus();
@@ -344,9 +413,21 @@ function goPage(next: number) {
 watch(
   () => props.initialTraceId,
   (tid) => {
-    if (tid !== undefined) {
-      traceIdFilter.value = tid;
-      if (tid) loadEvents(true);
+    const next = tid ?? '';
+    if (next !== traceIdFilter.value) {
+      traceIdFilter.value = next;
+      applyFilters();
+    }
+  }
+);
+
+watch(
+  () => props.initialServiceName,
+  (svc) => {
+    const next = svc ?? '';
+    if (next !== serviceFilter.value) {
+      serviceFilter.value = next;
+      applyFilters();
     }
   }
 );
@@ -354,18 +435,24 @@ watch(
 watch(
   () => props.initialMinLevel,
   (lv) => {
-    if (lv !== undefined && lv !== levelFilter.value) {
-      levelFilter.value = lv;
+    const next = lv ?? '';
+    if (next !== levelFilter.value) {
+      levelFilter.value = next;
     }
   }
 );
 
+// Project / filter dropdown changes reload or cleanly reset+reconnect Live Tail
 watch(
-  () => [props.projectId, props.refreshTrigger, levelFilter.value, eventTypeFilter.value, pageSize.value],
+  () => [props.projectId, levelFilter.value, eventTypeFilter.value, timeRange.value],
+  () => applyFilters()
+);
+
+// Manual refresh trigger & pageSize only affect paged queries (never tear down an active Live Tail SSE stream!)
+watch(
+  () => [props.refreshTrigger, pageSize.value],
   () => {
-    if (liveTailActive.value) {
-      startLiveTail(false);
-    } else {
+    if (!liveTailActive.value) {
       loadEvents(true);
     }
   }
@@ -384,33 +471,47 @@ onBeforeUnmount(stopLiveTail);
           <div class="flex min-w-0 flex-1 items-center gap-1.5 sm:min-w-[260px]">
             <UiInput
               v-model="search"
-              placeholder="FTS5 全文检索：输入异常消息、方法名、服务名或中英文关键词回车检索…"
+              placeholder="全文检索：异常消息、方法名、服务名、TraceId 或关键词回车…"
               clearable
               class="flex-1"
-              @enter="loadEvents(true)"
-              @clear="loadEvents(true)"
+              @enter="applyFilters"
+              @clear="applyFilters"
             >
               <template #prefix><Search class="h-3.5 w-3.5" /></template>
             </UiInput>
-            <UiButton size="sm" @click="loadEvents(true)">检索</UiButton>
+            <UiButton size="sm" @click="applyFilters">检索</UiButton>
           </div>
 
-          <div class="w-[126px]">
+          <div class="w-[116px]">
+            <UiSelect v-model="timeRange" :options="timeRangeOptions" aria-label="时间范围过滤" />
+          </div>
+
+          <div class="w-[118px]">
             <UiSelect v-model="levelFilter" :options="levelOptions" aria-label="日志级别过滤" />
           </div>
 
-          <div class="w-[126px]">
+          <div class="w-[118px]">
             <UiSelect v-model="eventTypeFilter" :options="typeOptions" aria-label="日志来源过滤" />
           </div>
 
           <UiInput
-            v-model="traceIdFilter"
-            placeholder="按 TraceId 过滤"
+            v-model="serviceFilter"
+            placeholder="按服务名"
             clearable
-            class="w-[170px]"
+            class="w-[132px]"
             input-class="font-mono text-xs"
-            @enter="loadEvents(true)"
-            @clear="loadEvents(true)"
+            @enter="applyFilters"
+            @clear="applyFilters"
+          />
+
+          <UiInput
+            v-model="traceIdFilter"
+            placeholder="按 TraceId"
+            clearable
+            class="w-[152px]"
+            input-class="font-mono text-xs"
+            @enter="applyFilters"
+            @clear="applyFilters"
           />
 
           <UiButton
@@ -437,7 +538,7 @@ onBeforeUnmount(stopLiveTail);
               {{ p.label }}
             </button>
             <button
-              v-if="search || levelFilter || eventTypeFilter || traceIdFilter"
+              v-if="search || levelFilter || eventTypeFilter || serviceFilter || timeRange || traceIdFilter"
               type="button"
               class="inline-flex items-center gap-1 px-1.5 text-[11px] font-medium text-primary hover:underline"
               @click="resetFilters"
@@ -448,13 +549,13 @@ onBeforeUnmount(stopLiveTail);
 
           <div class="flex items-center gap-2">
             <span class="font-mono text-xs text-muted-foreground tabular-nums">
-              常规 {{ levelBreakdown.info }} · 警告 {{ levelBreakdown.warn }} · 错误 {{ levelBreakdown.err }}（共 {{ totalCount.toLocaleString() }} 条）
+              本页 常规 {{ levelBreakdown.info }} · 警告 {{ levelBreakdown.warn }} · 错误 {{ levelBreakdown.err }}（共 {{ totalCount.toLocaleString() }} 条）
             </span>
-            <UiButton variant="outline" size="xs" @click="exportFiltered('csv')">
-              <Download class="h-3 w-3" /> CSV
+            <UiButton variant="outline" size="xs" :loading="exporting === 'csv'" :disabled="Boolean(exporting)" @click="exportFiltered('csv')">
+              <Download v-if="exporting !== 'csv'" class="h-3 w-3" /> CSV
             </UiButton>
-            <UiButton variant="outline" size="xs" @click="exportFiltered('json')">
-              <Download class="h-3 w-3" /> JSON
+            <UiButton variant="outline" size="xs" :loading="exporting === 'json'" :disabled="Boolean(exporting)" @click="exportFiltered('json')">
+              <Download v-if="exporting !== 'json'" class="h-3 w-3" /> JSON
             </UiButton>
           </div>
         </div>
@@ -578,7 +679,7 @@ onBeforeUnmount(stopLiveTail);
                       <span
                         v-if="row.ev.traceId"
                         class="rounded bg-indigo-500/20 px-1.5 py-0.5 text-indigo-300 transition-colors hover:bg-indigo-500/35"
-                        @click.stop="traceIdFilter = row.ev.traceId!; loadEvents(true)"
+                        @click.stop="filterByTrace(row.ev.traceId!)"
                       >
                         trace={{ row.ev.traceId }}
                       </span>
@@ -643,7 +744,7 @@ onBeforeUnmount(stopLiveTail);
                       v-if="row.ev.traceId"
                       type="button"
                       class="rounded border border-violet-500/25 bg-violet-500/10 px-1.5 py-0.5 font-mono text-[11px] text-violet-600 transition-colors hover:bg-violet-500/20 dark:text-violet-400"
-                      @click.stop="traceIdFilter = row.ev.traceId!; loadEvents(true)"
+                      @click.stop="filterByTrace(row.ev.traceId!)"
                     >
                       {{ row.ev.traceId.slice(0, 12) }}
                     </button>
@@ -658,6 +759,6 @@ onBeforeUnmount(stopLiveTail);
     </UiCard>
 
     <!-- Isolated Right-side Detail Sheet -->
-    <LogEventDetailSheet v-model:open="drawerOpen" :event="activeEvent" />
+    <LogEventDetailSheet v-model:open="drawerOpen" :event="activeEvent" @filter-trace="filterByTrace" />
   </div>
 </template>

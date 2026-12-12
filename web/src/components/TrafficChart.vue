@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import * as echarts from 'echarts/core';
 import { BarChart, LineChart } from 'echarts/charts';
 import { GridComponent, TooltipComponent, LegendComponent } from 'echarts/components';
@@ -26,6 +26,8 @@ const { theme } = useTheme();
 const container = ref<HTMLDivElement | null>(null);
 let chart: echarts.ECharts | null = null;
 let ro: ResizeObserver | null = null;
+
+const isEmpty = computed(() => props.buckets.length === 0 || props.buckets.every((b) => b.totalCount === 0));
 
 function renderChart() {
   if (!container.value) return;
@@ -207,8 +209,14 @@ onBeforeUnmount(() => {
   <div class="relative">
     <div ref="container" class="h-[268px] w-full" role="img" aria-label="日志与异常时序分布图表" />
     <div
+      v-if="!loading && isEmpty"
+      class="pointer-events-none absolute inset-0 flex items-center justify-center text-xs text-muted-foreground"
+    >
+      所选时间窗口内暂无遥测事件
+    </div>
+    <div
       v-if="loading"
-      class="absolute inset-0 flex items-center justify-center rounded-lg bg-card/60 backdrop-blur-[1px]"
+      class="absolute inset-0 flex items-center justify-center rounded-lg bg-card/65"
     >
       <Loader2 class="h-5 w-5 animate-spin text-primary" />
     </div>

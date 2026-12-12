@@ -15,6 +15,7 @@ import UiConfirmDialog from '@/components/ui/UiConfirmDialog.vue';
 import UiButton from '@/components/ui/UiButton.vue';
 import UiBadge from '@/components/ui/UiBadge.vue';
 import UiInput from '@/components/ui/UiInput.vue';
+import { copyTextToClipboard } from '@/lib/utils';
 
 const props = defineProps<{
   open: boolean;
@@ -26,6 +27,7 @@ const emit = defineEmits<{
 }>();
 
 const loading = ref(false);
+const loadError = ref('');
 const creating = ref(false);
 const summary = ref<McpTokenSummary | null>(null);
 const tokenName = ref('');
@@ -79,6 +81,7 @@ const mcpConfigJson = computed(() => {
 
 async function loadStatus() {
   loading.value = true;
+  loadError.value = '';
   try {
     summary.value = await api.getMcpToken();
     if (summary.value.hasToken && summary.value.name) {
@@ -88,7 +91,9 @@ async function loadStatus() {
     }
   } catch (err) {
     if (!isUnauthorizedError(err)) {
-      toast.error(err instanceof Error ? err.message : '加载 MCP 凭证状态失败');
+      const msg = err instanceof Error ? err.message : '加载 MCP 凭证状态失败';
+      loadError.value = msg;
+      toast.error(msg);
     }
   } finally {
     loading.value = false;
@@ -146,17 +151,27 @@ async function executeConfirm() {
 }
 
 async function copyText(text: string, field: 'token' | 'config', label: string) {
-  try {
-    await navigator.clipboard.writeText(text);
+  const ok = await copyTextToClipboard(text);
+  if (ok) {
     copiedField.value = field;
     toast.success(`已复制${label}`);
     window.setTimeout(() => {
       if (copiedField.value === field) copiedField.value = null;
     }, 1800);
-  } catch {
-    toast.warning('当前浏览器环境不支持剪贴板写入');
+  } else {
+    toast.warning('当前浏览器环境不支持自动复制，请手动全选复制');
   }
 }
+
+watch(
+  () => props.user?.id,
+  () => {
+    summary.value = null;
+    tokenName.value = '';
+    revealedToken.value = '';
+    loadError.value = '';
+  }
+);
 
 watch(
   () => props.open,
@@ -196,10 +211,18 @@ watch(
         </div>
       </div>
 
-      <!-- Loading -->
+      <!-- Loading / Error -->
       <div v-if="loading" class="flex items-center justify-center py-8 text-xs text-muted-foreground">
         <Loader2 class="mr-2 h-4 w-4 animate-spin text-primary" />
         正在加载凭证状态…
+      </div>
+
+      <div
+        v-else-if="loadError"
+        class="flex items-center justify-between gap-3 rounded-lg border border-destructive/30 bg-destructive/5 px-3.5 py-3 text-xs text-destructive"
+      >
+        <span>加载失败：{{ loadError }}</span>
+        <UiButton variant="outline" size="xs" @click="loadStatus">重试</UiButton>
       </div>
 
       <template v-else>

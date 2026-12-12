@@ -110,9 +110,11 @@ const projectMap = computed(() => {
   return m;
 });
 
+const hasGlobalRules = computed(() => props.isAdmin || rules.value.some((r) => r.projectId === '*'));
+
 const filterProjectOptions = computed(() => [
   { label: '全部项目规则', value: '' },
-  ...(props.isAdmin ? [{ label: '全局生效 (*)', value: '*' }] : []),
+  ...(hasGlobalRules.value ? [{ label: '仅全局生效 (*)', value: '*' }] : []),
   ...props.projects.map((p) => ({ label: p.name, value: p.id }))
 ]);
 
@@ -123,12 +125,14 @@ const formProjectOptions = computed(() => [
 
 const filteredRules = computed(() => {
   if (!projectFilter.value) return rules.value;
-  return rules.value.filter((r) => r.projectId === projectFilter.value);
+  if (projectFilter.value === '*') return rules.value.filter((r) => r.projectId === '*');
+  // Include global '*' rules when filtering by a specific project since they also apply to that project
+  return rules.value.filter((r) => r.projectId === projectFilter.value || r.projectId === '*');
 });
 
-const enabledCount = computed(() => rules.value.filter((r) => r.enabled).length);
+const enabledCount = computed(() => filteredRules.value.filter((r) => r.enabled).length);
 const latestTriggered = computed(() => {
-  const triggered = rules.value
+  const triggered = filteredRules.value
     .map((r) => r.lastTriggeredAt)
     .filter((t): t is string => Boolean(t))
     .sort((a, b) => new Date(b).getTime() - new Date(a).getTime());
@@ -339,7 +343,7 @@ onMounted(loadRules);
           <span>告警规则总数</span>
           <Bell class="h-4 w-4 text-primary" />
         </div>
-        <div class="mt-2 font-mono text-2xl font-bold tabular-nums text-foreground">{{ rules.length }}</div>
+        <div class="mt-2 font-mono text-2xl font-bold tabular-nums text-foreground">{{ filteredRules.length }}</div>
       </UiCard>
 
       <UiCard class="p-4">

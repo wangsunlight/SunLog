@@ -137,7 +137,10 @@ public sealed class SunLogClient : IAsyncDisposable, IDisposable
     /// <summary>
     /// Atomically drains and ships all queued events to SunLog Server.
     /// </summary>
-    public async Task FlushAsync(CancellationToken ct = default)
+    public Task FlushAsync(CancellationToken ct = default)
+        => FlushInternalAsync(ct, maxRetriesOverride: null);
+
+    private async Task FlushInternalAsync(CancellationToken ct, int? maxRetriesOverride)
     {
         await _sendLock.WaitAsync(ct);
         try
@@ -157,7 +160,7 @@ public sealed class SunLogClient : IAsyncDisposable, IDisposable
                 if (batch.Count == 0)
                     break;
 
-                await SendBatchCoreAsync(batch, ct);
+                await SendBatchCoreAsync(batch, ct, maxRetriesOverride);
             }
         }
         finally
@@ -272,7 +275,12 @@ public sealed class SunLogClient : IAsyncDisposable, IDisposable
 
     private async Task SendBatchCoreAsync(List<SunLogPayload> batch, CancellationToken ct, int? maxRetriesOverride = null)
     {
-        var jsonBytes = SerializeBatchSafe(batch);
+        var (jsonBytes, validCount, serializeDropped) = SerializeBatchSafe(batch);
+        if (serializeDropped > 0)
+            Interlocked.Add(ref _droppedCount, serializeDropped);
+        if (jsonBytes is null || validCount == 0)
+            return;
+
         byte[] bodyBytes = jsonBytes;
         var isGzip = false;
 
@@ -305,7 +313,7 @@ public sealed class SunLogClient : IAsyncDisposable, IDisposable
                 using var resp = await _httpClient.SendAsync(req, ct);
                 if (resp.IsSuccessStatusCode)
                 {
-                    Interlocked.Add(ref _sentCount, batch.Count);
+                    Interlocked.Add(ref _sentCount, validCount);
                     return;
                 }
 
@@ -313,7 +321,7 @@ public sealed class SunLogClient : IAsyncDisposable, IDisposable
                 var code = (int)resp.StatusCode;
                 if (code >= 400 && code < 500 && code != 408 && code != 429)
                 {
-                    Interlocked.Add(ref _droppedCount, batch.Count);
+                    Interlocked.Add(ref _droppedCount, validCount);
                     return;
                 }
             }
@@ -326,26 +334,34 @@ public sealed class SunLogClient : IAsyncDisposable, IDisposable
                 await Task.Delay(TimeSpan.FromMilliseconds(150 * (attempt + 1) * (attempt + 1)), ct);
         }
 
-        Interlocked.Add(ref _droppedCount, batch.Count);
+        Interlocked.Add(ref _droppedCount, validCount);
     }
 
-    private static byte[] SerializeBatchSafe(List<SunLogPayload> batch)
+    private static (byte[]? JsonBytes, int ValidCount, int DroppedCount) SerializeBatchSafe(List<SunLogPayload> batch)
     {
         try
         {
-            return JsonSerializer.SerializeToUtf8Bytes(batch, JsonOptions);
+            return (JsonSerializer.SerializeToUtf8Bytes(batch, JsonOptions), batch.Count, 0);
         }
         catch
         {
             var sanitized = new List<SunLogPayload>(batch.Count);
+            var dropped = 0;
+
             foreach (var item in batch)
             {
                 try
                 {
                     _ = JsonSerializer.SerializeToUtf8Bytes(item, JsonOptions);
                     sanitized.Add(item);
+                    continue;
                 }
                 catch
+                {
+                    // Fall through to isolate/sanitize unserializable properties on this single item
+                }
+
+                try
                 {
                     var safeProps = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase);
                     if (item.Properties is not null)
@@ -359,12 +375,12 @@ public sealed class SunLogClient : IAsyncDisposable, IDisposable
                             }
                             catch
                             {
-                                safeProps[kv.Key] = kv.Value?.ToString();
+                                safeProps[kv.Key] = SafeStringify(kv.Value);
                             }
                         }
                     }
 
-                    sanitized.Add(new SunLogPayload
+                    var cleaned = new SunLogPayload
                     {
                         Id = item.Id,
                         Timestamp = item.Timestamp,
@@ -375,7 +391,7 @@ public sealed class SunLogClient : IAsyncDisposable, IDisposable
                         Release = item.Release,
                         TraceId = item.TraceId,
                         SpanId = item.SpanId,
-                        DurationMs = item.DurationMs,
+                        DurationMs = double.IsFinite(item.DurationMs) ? item.DurationMs : 0,
                         UserId = item.UserId,
                         UserEmail = item.UserEmail,
                         Message = item.Message,
@@ -385,11 +401,41 @@ public sealed class SunLogClient : IAsyncDisposable, IDisposable
                         Http = item.Http,
                         Tags = item.Tags,
                         Properties = safeProps
-                    });
+                    };
+
+                    _ = JsonSerializer.SerializeToUtf8Bytes(cleaned, JsonOptions);
+                    sanitized.Add(cleaned);
+                }
+                catch
+                {
+                    dropped++;
                 }
             }
 
-            return JsonSerializer.SerializeToUtf8Bytes(sanitized, JsonOptions);
+            if (sanitized.Count == 0)
+                return (null, 0, dropped);
+
+            try
+            {
+                return (JsonSerializer.SerializeToUtf8Bytes(sanitized, JsonOptions), sanitized.Count, dropped);
+            }
+            catch
+            {
+                return (null, 0, batch.Count);
+            }
+        }
+    }
+
+    private static string SafeStringify(object? value)
+    {
+        if (value is null) return string.Empty;
+        try
+        {
+            return value.ToString() ?? "[Unserializable]";
+        }
+        catch
+        {
+            return $"[Unserializable:{value.GetType().Name}]";
         }
     }
 

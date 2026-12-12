@@ -65,13 +65,18 @@ function randomId(): string {
 }
 
 function safeStringify(value: unknown): string {
-  const seen = new WeakSet<object>();
+  const ancestors: object[] = [];
   try {
-    return JSON.stringify(value, (_key, val: unknown) => {
+    return JSON.stringify(value, function (this: unknown, _key: string, val: unknown) {
       if (typeof val === 'bigint') return val.toString();
       if (typeof val === 'object' && val !== null) {
-        if (seen.has(val)) return '[Circular]';
-        seen.add(val);
+        while (ancestors.length > 0 && ancestors[ancestors.length - 1] !== this) {
+          ancestors.pop();
+        }
+        if (ancestors.includes(val)) {
+          return '[Circular]';
+        }
+        ancestors.push(val);
       }
       return val;
     });
@@ -266,7 +271,10 @@ export class SunLogBrowser {
       message,
       exceptionType: extra?.exceptionType,
       stackTrace: extra?.stackTrace,
-      breadcrumbs: [...this.breadcrumbs],
+      breadcrumbs: this.breadcrumbs.map((b) => ({
+        ...b,
+        data: b.data ? { ...b.data } : undefined
+      })),
       http: {
         method: extra?.method ?? 'GET',
         url: currentUrl,

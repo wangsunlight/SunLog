@@ -3,6 +3,7 @@ using System.Text;
 using SunLog.Core.Models;
 using SunLog.Server.Storage;
 using SunLog.Storage.ClickHouse;
+using SunLog.Storage.Common;
 using SunLog.Storage.Doris;
 using SunLog.Storage.MySql;
 using SunLog.Storage.PostgreSql;
@@ -17,19 +18,21 @@ public sealed class MultiStorageContractTests
     {
         var mysqlDdl = MySqlSunLogStorage.BuildSchemaDdl();
         Assert.Contains("ENGINE=InnoDB", mysqlDdl);
-        Assert.Contains("FULLTEXT KEY", mysqlDdl);
+        Assert.Contains("FULLTEXT KEY ft_message (message, exception_type) WITH PARSER ngram", mysqlDdl);
 
         var pgDdl = PostgresSunLogStorage.BuildSchemaDdl();
         Assert.Contains("JSONB", pgDdl);
         Assert.Contains("USING GIN", pgDdl);
 
         var chDdl = ClickHouseEventStore.BuildCreateTableDdl("sunlog");
-        Assert.Contains("ENGINE = MergeTree", chDdl);
+        Assert.Contains("ENGINE = ReplacingMergeTree", chDdl);
         Assert.Contains("PARTITION BY toYYYYMMDD(timestamp_utc)", chDdl);
+        Assert.Contains("ORDER BY (project_id, timestamp_ms, id)", chDdl);
         Assert.Contains("tokenbf_v1", chDdl);
 
         var dorisDdl = DorisEventStore.BuildCreateTableDdl("sunlog");
-        Assert.Contains("DUPLICATE KEY(`project_id`, `timestamp_utc`, `event_type`, `level`)", dorisDdl);
+        Assert.Contains("UNIQUE KEY(`project_id`, `timestamp_utc`, `id`)", dorisDdl);
+        Assert.Contains("\"enable_unique_key_merge_on_write\" = \"true\"", dorisDdl);
         Assert.Contains("USING INVERTED", dorisDdl);
     }
 
@@ -63,7 +66,67 @@ public sealed class MultiStorageContractTests
         Assert.Equal("http://doris-be:8040/api/sunlog/sunlog_events/_stream_load", handler.Requests[1].Uri);
         Assert.Equal("Basic", handler.Requests[1].AuthScheme);
         Assert.Equal("json", handler.Requests[1].FormatHeader);
+        Assert.Equal("0", handler.Requests[1].MaxFilterRatioHeader);
         Assert.Contains("Doris stream load contract verification", handler.Requests[1].Body);
+    }
+
+    [Fact]
+    public async Task DorisStreamLoad_RejectsPartialRowLoad_AndAcceptsIdempotentExistingFinishedLabel()
+    {
+        var partialHandler = new CustomResponseHandler(
+            "{\"Status\":\"Success\",\"NumberTotalRows\":2,\"NumberLoadedRows\":1,\"NumberFilteredRows\":1}");
+        using var partialClient = new HttpClient(partialHandler);
+        var dorisPartial = new DorisEventStore(
+            "Server=127.0.0.1;Port=9030;Database=sunlog;Uid=root;",
+            "http://doris-fe:8030", "sunlog", "root", "", partialClient);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => dorisPartial.WriteBatchAsync(
+        [
+            new LogEvent { Id = "doris-p-1", ProjectId = "proj-default", Message = "ok" },
+            new LogEvent { Id = "doris-p-2", ProjectId = "proj-default", Message = "filtered" }
+        ]));
+
+        var labelExistsHandler = new CustomResponseHandler(
+            "{\"Status\":\"Label Already Exists\",\"ExistingJobStatus\":\"FINISHED\"}");
+        using var idempClient = new HttpClient(labelExistsHandler);
+        var dorisIdemp = new DorisEventStore(
+            "Server=127.0.0.1;Port=9030;Database=sunlog;Uid=root;",
+            "http://doris-fe:8030", "sunlog", "root", "", idempClient);
+
+        await dorisIdemp.WriteBatchAsync([new LogEvent { Id = "doris-idemp-1", ProjectId = "proj-default", Message = "retry" }]);
+    }
+
+    [Fact]
+    public void StorageFactory_SameProviderDistinctConnections_IsReportedAsHybrid_AndFullTextDialectsAreUsed()
+    {
+        var (meta, evs) = StorageFactory.Create(new SunLogStorageOptions
+        {
+            Provider = "postgres",
+            EventProvider = "postgres",
+            ConnectionString = "Host=meta-db;Database=sunlog_meta;Username=u;Password=p",
+            EventConnectionString = "Host=event-db;Database=sunlog_events;Username=u;Password=p"
+        });
+
+        Assert.False(ReferenceEquals(meta, evs));
+        var topo = StorageFactory.DescribeTopology(meta, evs);
+        Assert.True(topo.IsHybridMode);
+
+        var (singleMeta, singleEvs) = StorageFactory.Create(new SunLogStorageOptions
+        {
+            Provider = "postgres",
+            EventProvider = "postgres",
+            ConnectionString = "Host=shared-db;Database=sunlog;Username=u;Password=p",
+            EventConnectionString = "Host=shared-db;Database=sunlog;Username=u;Password=p"
+        });
+        Assert.True(ReferenceEquals(singleMeta, singleEvs));
+        Assert.False(StorageFactory.DescribeTopology(singleMeta, singleEvs).IsHybridMode);
+
+        // Verify MySQL & PostgreSQL generate native FULLTEXT / GIN tsvector SQL
+        var mysqlWhere = DapperEventStore.BuildEventSearchClause("mysql", "TimeoutException payment");
+        Assert.Contains("MATCH(message, exception_type) AGAINST(@ft IN BOOLEAN MODE)", mysqlWhere);
+
+        var pgWhere = DapperEventStore.BuildEventSearchClause("postgres", "TimeoutException payment");
+        Assert.Contains("to_tsvector('simple', coalesce(message,'') || ' ' || coalesce(exception_type,'')) @@ plainto_tsquery('simple', @ft)", pgWhere);
     }
 
     [Theory]
@@ -97,13 +160,14 @@ public sealed class MultiStorageContractTests
 
     private sealed class FakeDorisRedirectHandler : HttpMessageHandler
     {
-        public List<(string Uri, string? AuthScheme, string? FormatHeader, string Body)> Requests { get; } = [];
+        public List<(string Uri, string? AuthScheme, string? FormatHeader, string? MaxFilterRatioHeader, string Body)> Requests { get; } = [];
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
             var body = request.Content is null ? "" : await request.Content.ReadAsStringAsync(cancellationToken);
             var format = request.Headers.TryGetValues("format", out var fv) ? fv.FirstOrDefault() : null;
-            Requests.Add((request.RequestUri!.ToString(), request.Headers.Authorization?.Scheme, format, body));
+            var maxFilter = request.Headers.TryGetValues("max_filter_ratio", out var mf) ? mf.FirstOrDefault() : null;
+            Requests.Add((request.RequestUri!.ToString(), request.Headers.Authorization?.Scheme, format, maxFilter, body));
 
             if (request.RequestUri.Host == "doris-fe")
             {
@@ -114,8 +178,17 @@ public sealed class MultiStorageContractTests
 
             return new HttpResponseMessage(HttpStatusCode.OK)
             {
-                Content = new StringContent("{\"Status\":\"Success\",\"NumberLoadedRows\":1}", Encoding.UTF8, "application/json")
+                Content = new StringContent("{\"Status\":\"Success\",\"NumberTotalRows\":1,\"NumberLoadedRows\":1,\"NumberFilteredRows\":0}", Encoding.UTF8, "application/json")
             };
         }
+    }
+
+    private sealed class CustomResponseHandler(string jsonResponse) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+            => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(jsonResponse, Encoding.UTF8, "application/json")
+            });
     }
 }

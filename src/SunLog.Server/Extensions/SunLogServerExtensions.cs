@@ -223,7 +223,7 @@ public static class SunLogServerExtensions
 
         foreach (var entry in entries)
         {
-            if (IPNetwork.TryParse(entry, out var network))
+            if (System.Net.IPNetwork.TryParse(entry, out var network))
             {
                 opts.KnownIPNetworks.Add(network);
             }

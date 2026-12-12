@@ -33,6 +33,10 @@ public sealed class SunLogIngestionPipeline : BackgroundService
     // Fast in-memory bounded deduplication ring (complements DB-level INSERT OR IGNORE idempotency)
     private readonly ConcurrentDictionary<string, byte> _recentEventIds = new(StringComparer.Ordinal);
     private readonly ConcurrentQueue<string> _recentEventOrder = new();
+    // Tracks error events whose event row succeeded but stack upsert failed so retries/WAL replays recover them
+    private readonly ConcurrentDictionary<string, byte> _pendingStackEventIds = new(StringComparer.Ordinal);
+    // Tracks deleted projects so buffered/queued/WAL events are discarded instead of resurrecting zombie data
+    private readonly ConcurrentDictionary<string, byte> _deletedProjects = new(StringComparer.OrdinalIgnoreCase);
 
     private long _queuedCount;
     private long _totalIngested;
@@ -67,6 +71,29 @@ public sealed class SunLogIngestionPipeline : BackgroundService
         _wal = new DiskWalBuffer(options.WalDirectory, options.EnableDiskWal);
     }
 
+    public void MarkProjectDeleted(string projectId)
+    {
+        if (!string.IsNullOrWhiteSpace(projectId))
+            _deletedProjects[projectId.Trim()] = 0;
+    }
+
+    /// <summary>
+    /// Runs a critical project-lifecycle mutation serialized against pipeline flushes so
+    /// in-flight queued batches can never write events back after a project is deleted.
+    /// </summary>
+    public async Task ExecuteWithFlushLockAsync(Func<Task> action, CancellationToken ct = default)
+    {
+        await _flushLock.WaitAsync(ct);
+        try
+        {
+            await action();
+        }
+        finally
+        {
+            _flushLock.Release();
+        }
+    }
+
     public int EnqueueBatch(IEnumerable<LogEvent> events)
     {
         var capacity = Math.Max(1000, _options.ChannelCapacity);
@@ -75,6 +102,8 @@ public sealed class SunLogIngestionPipeline : BackgroundService
         foreach (var raw in events)
         {
             if (raw is null) continue;
+            if (!string.IsNullOrWhiteSpace(raw.ProjectId) && _deletedProjects.ContainsKey(raw.ProjectId))
+                continue;
             if (!ShouldAcceptBySampling(raw))
                 continue;
 
@@ -141,11 +170,21 @@ public sealed class SunLogIngestionPipeline : BackgroundService
         {
             try
             {
-                var (prepared, stackUpdates) = PrepareEventsFaultTolerantly(events, alreadyScrubbed: false);
-                var committed = await CommitPreparedBatchIdempotentlyAsync(prepared, stackUpdates, ct);
-                _wal.CommitSegment(path);
+                var (prepared, stackUpdates) = PrepareEventsFaultTolerantly(events, alreadyScrubbed: false, skipMemoryDedup: true);
+                var (committed, hasFailures) = await CommitPreparedBatchIdempotentlyAsync(prepared, stackUpdates, ct);
                 totalReplayed += committed;
-                _logger.LogInformation("Replayed {Count}/{Total} events (with issue stacks) from WAL segment {Path}", committed, events.Count, Path.GetFileName(path));
+                if (committed > 0)
+                    Interlocked.Add(ref _totalIngested, committed);
+
+                if (!hasFailures)
+                {
+                    _wal.CommitSegment(path);
+                    _logger.LogInformation("Replayed {Count}/{Total} events (with issue stacks) from WAL segment {Path}", committed, events.Count, Path.GetFileName(path));
+                }
+                else
+                {
+                    _logger.LogWarning("Partial replay ({Count}/{Total}) for WAL segment {Path}; retaining segment for retry", committed, events.Count, Path.GetFileName(path));
+                }
             }
             catch (Exception ex)
             {
@@ -243,16 +282,24 @@ public sealed class SunLogIngestionPipeline : BackgroundService
     {
         if (rawBatch.Count == 0) return;
 
-        var (prepared, stackUpdates) = PrepareEventsFaultTolerantly(rawBatch, alreadyScrubbed: false);
+        var (prepared, stackUpdates) = PrepareEventsFaultTolerantly(rawBatch, alreadyScrubbed: false, skipMemoryDedup: false);
         if (prepared.Count == 0) return;
 
         var walPath = await _wal.WriteSegmentAsync(prepared, ct);
         try
         {
-            var newlyInserted = await CommitPreparedBatchIdempotentlyAsync(prepared, stackUpdates, ct);
-            _wal.CommitSegment(walPath);
+            var (newlyInserted, hasFailures) = await CommitPreparedBatchIdempotentlyAsync(prepared, stackUpdates, ct);
             if (newlyInserted > 0)
                 Interlocked.Add(ref _totalIngested, newlyInserted);
+
+            if (!hasFailures)
+            {
+                _wal.CommitSegment(walPath);
+            }
+            else
+            {
+                _logger.LogWarning("Batch commit had recoverable partial/stack failures; retained WAL segment {Path} for recovery", walPath);
+            }
         }
         catch (Exception ex)
         {
@@ -263,7 +310,8 @@ public sealed class SunLogIngestionPipeline : BackgroundService
 
     private (List<LogEvent> Prepared, Dictionary<string, StackOccurrenceUpdate> StackUpdatesByEventId) PrepareEventsFaultTolerantly(
         IReadOnlyList<LogEvent> rawBatch,
-        bool alreadyScrubbed)
+        bool alreadyScrubbed,
+        bool skipMemoryDedup)
     {
         var prepared = new List<LogEvent>(rawBatch.Count);
         var stackUpdates = new Dictionary<string, StackOccurrenceUpdate>(StringComparer.Ordinal);
@@ -279,6 +327,9 @@ public sealed class SunLogIngestionPipeline : BackgroundService
                     continue;
                 }
 
+                if (_deletedProjects.ContainsKey(raw.ProjectId))
+                    continue;
+
                 // Scope ID cleanly to prevent duplicate IDs within the same batch
                 var id = string.IsNullOrWhiteSpace(raw.Id) ? Guid.NewGuid().ToString("N") : raw.Id.Trim();
                 if (!seenInBatch.Add(id))
@@ -287,9 +338,9 @@ public sealed class SunLogIngestionPipeline : BackgroundService
                     continue;
                 }
 
-                // Fast memory-ring duplicate check (prevents redundant DB work on rapid retries)
+                // Fast memory-ring duplicate check (only events whose event + stack writes BOTH succeeded are remembered)
                 var dedupKey = $"{raw.ProjectId}:{id}";
-                if (_recentEventIds.ContainsKey(dedupKey))
+                if (!skipMemoryDedup && _recentEventIds.ContainsKey(dedupKey) && !_pendingStackEventIds.ContainsKey(id))
                 {
                     Interlocked.Increment(ref _totalDuplicatesSkipped);
                     continue;
@@ -340,28 +391,51 @@ public sealed class SunLogIngestionPipeline : BackgroundService
         return (prepared, stackUpdates);
     }
 
-    private async Task<int> CommitPreparedBatchIdempotentlyAsync(
+    private async Task<(int NewlyInserted, bool HasRecoverableFailures)> CommitPreparedBatchIdempotentlyAsync(
         IReadOnlyList<LogEvent> prepared,
         Dictionary<string, StackOccurrenceUpdate> stackUpdatesByEventId,
         CancellationToken ct)
     {
-        if (prepared.Count == 0) return 0;
+        if (prepared.Count == 0) return (0, false);
+
+        // Filter out events targeting deleted projects so buffered/WAL events never resurrect zombie data
+        var existingProjectCache = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+        var activePrepared = new List<LogEvent>(prepared.Count);
+        foreach (var ev in prepared)
+        {
+            if (_deletedProjects.ContainsKey(ev.ProjectId))
+                continue;
+
+            if (!existingProjectCache.TryGetValue(ev.ProjectId, out var exists))
+            {
+                exists = await _metadataStore.GetProjectByIdAsync(ev.ProjectId, ct) is not null;
+                existingProjectCache[ev.ProjectId] = exists;
+            }
+
+            if (exists)
+                activePrepared.Add(ev);
+        }
+
+        if (activePrepared.Count == 0)
+            return (0, false);
 
         HashSet<string> insertedIds;
+        var failedEventIds = new HashSet<string>(StringComparer.Ordinal);
+        var hasRecoverableFailures = false;
+
         try
         {
-            insertedIds = await _eventStore.WriteBatchIdempotentAsync(prepared, ct);
+            insertedIds = await _eventStore.WriteBatchIdempotentAsync(activePrepared, ct);
         }
         catch (Exception batchEx)
         {
-            // Fault-isolation fallback: write events individually so 1 poison DB record never loses healthy events,
-            // BUT if EVERY event fails (downstream DB outage), rethrow so the WAL segment is preserved for retry!
-            _logger.LogWarning(batchEx, "Batch write failed for {Count} events; falling back to per-event isolated writes", prepared.Count);
+            // Fault-isolation fallback: persist healthy events individually, AND retain WAL if ANY event failed
+            // so partial transient DB failures never lose data.
+            _logger.LogWarning(batchEx, "Batch write failed for {Count} events; falling back to per-event isolated writes", activePrepared.Count);
             insertedIds = new HashSet<string>(StringComparer.Ordinal);
-            var failedEvents = new List<LogEvent>();
             Exception? lastSingleEx = null;
 
-            foreach (var single in prepared)
+            foreach (var single in activePrepared)
             {
                 try
                 {
@@ -371,50 +445,90 @@ public sealed class SunLogIngestionPipeline : BackgroundService
                 catch (Exception singleEx)
                 {
                     lastSingleEx = singleEx;
-                    failedEvents.Add(single);
+                    failedEventIds.Add(single.Id);
                 }
             }
 
-            if (failedEvents.Count == prepared.Count)
+            if (failedEventIds.Count == activePrepared.Count)
             {
-                // All writes failed -> storage outage, NOT poison data! Retain WAL segment cleanly.
+                // All writes failed -> storage outage! Retain WAL segment cleanly.
                 throw new InvalidOperationException(
-                    $"Storage unavailable during batch write ({prepared.Count} events retained in WAL).",
+                    $"Storage unavailable during batch write ({activePrepared.Count} events retained in WAL).",
                     lastSingleEx ?? batchEx);
             }
 
-            foreach (var bad in failedEvents)
+            if (failedEventIds.Count > 0)
             {
-                Interlocked.Increment(ref _totalPoisonQuarantined);
-                _logger.LogWarning(lastSingleEx, "Quarantined single poison event {EventId} during fallback write", bad.Id);
+                hasRecoverableFailures = true;
+                _logger.LogWarning(lastSingleEx, "Partial batch write failure ({Failed}/{Total}); retaining WAL segment for recovery", failedEventIds.Count, activePrepared.Count);
             }
         }
 
-        if (insertedIds.Count < prepared.Count)
-            Interlocked.Add(ref _totalDuplicatesSkipped, prepared.Count - insertedIds.Count);
+        var attemptedNonFailed = activePrepared.Count - failedEventIds.Count;
+        if (insertedIds.Count < attemptedNonFailed)
+            Interlocked.Add(ref _totalDuplicatesSkipped, attemptedNonFailed - insertedIds.Count);
 
         var newlyInsertedEvents = new List<LogEvent>(insertedIds.Count);
         var upserts = new List<StackUpsertResult>();
 
-        foreach (var ev in prepared)
+        foreach (var ev in activePrepared)
         {
-            if (!insertedIds.Contains(ev.Id))
+            if (failedEventIds.Contains(ev.Id))
                 continue;
 
-            RememberDedupKey($"{ev.ProjectId}:{ev.Id}");
-            newlyInsertedEvents.Add(ev);
+            var wasNewlyInserted = insertedIds.Contains(ev.Id);
+            var hasStackUpdate = stackUpdatesByEventId.TryGetValue(ev.Id, out var upd);
+            var needsStackRecovery = false;
 
-            if (stackUpdatesByEventId.TryGetValue(ev.Id, out var upd))
+            if (!wasNewlyInserted && hasStackUpdate)
+            {
+                if (_pendingStackEventIds.ContainsKey(ev.Id))
+                {
+                    needsStackRecovery = true;
+                }
+                else
+                {
+                    try
+                    {
+                        var existingStack = await _metadataStore.GetStackByHashAsync(ev.ProjectId, upd!.StackHash, ct);
+                        needsStackRecovery = existingStack is null;
+                    }
+                    catch (Exception ex)
+                    {
+                        _pendingStackEventIds[ev.Id] = 0;
+                        hasRecoverableFailures = true;
+                        _logger.LogWarning(ex, "Failed to verify issue stack existence for event {EventId}; retaining WAL", ev.Id);
+                        continue;
+                    }
+                }
+            }
+
+            if (!wasNewlyInserted && !needsStackRecovery)
+                continue;
+
+            if (wasNewlyInserted)
+                newlyInsertedEvents.Add(ev);
+
+            if (hasStackUpdate)
             {
                 try
                 {
-                    var res = await _metadataStore.UpsertStackOccurrenceAsync(upd, ct);
+                    var res = await _metadataStore.UpsertStackOccurrenceAsync(upd!, ct);
                     upserts.Add(res);
+                    _pendingStackEventIds.TryRemove(ev.Id, out _);
+                    RememberDedupKey($"{ev.ProjectId}:{ev.Id}");
                 }
                 catch (Exception ex)
                 {
-                    _logger.LogWarning(ex, "Failed to upsert issue stack for event {EventId}", ev.Id);
+                    // Do NOT remember dedup key and DO retain WAL so retry / re-ingest recovers the missing issue stack!
+                    _pendingStackEventIds[ev.Id] = 0;
+                    hasRecoverableFailures = true;
+                    _logger.LogWarning(ex, "Failed to upsert issue stack for event {EventId}; marked pending recovery & retaining WAL", ev.Id);
                 }
+            }
+            else
+            {
+                RememberDedupKey($"{ev.ProjectId}:{ev.Id}");
             }
         }
 
@@ -424,7 +538,7 @@ public sealed class SunLogIngestionPipeline : BackgroundService
         if (newlyInsertedEvents.Count > 0)
             _liveTailHub.Publish(newlyInsertedEvents);
 
-        return newlyInsertedEvents.Count;
+        return (newlyInsertedEvents.Count, hasRecoverableFailures);
     }
 
     private void RememberDedupKey(string dedupKey)

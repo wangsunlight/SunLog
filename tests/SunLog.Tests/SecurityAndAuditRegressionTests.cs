@@ -371,7 +371,7 @@ public sealed class SecurityAndAuditRegressionTests
             Assert.Equal(2, issuePage.Items.Count);
             Assert.All(issuePage.Items, s => Assert.NotEqual(pC.Id, s.ProjectId));
 
-            // Zero-project developer gets 0 results AND 403 Forbidden on /api/demo/simulate
+            // Zero-project developer gets 0 results AND removed /api/demo/simulate returns 404 NotFound
             using var devZeroHttp = factory.CreateClient();
             var (devZeroToken, _) = await LoginAsync(devZeroHttp, "dev_zero", "DevPassword#1");
             devZeroHttp.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", devZeroToken);
@@ -380,7 +380,13 @@ public sealed class SecurityAndAuditRegressionTests
             Assert.Equal(0, zeroEvents!.TotalCount);
             Assert.Empty(zeroEvents.Items);
 
-            Assert.Equal(HttpStatusCode.Forbidden, (await devZeroHttp.PostAsync("/api/demo/simulate", null)).StatusCode);
+            Assert.Equal(HttpStatusCode.NotFound, (await devZeroHttp.PostAsync("/api/demo/simulate", null)).StatusCode);
+            Assert.Equal(HttpStatusCode.Forbidden, (await devZeroHttp.PostAsJsonAsync("/api/alerts", new
+            {
+                name = "Unauthorized Rule",
+                projectId = pA!.Id,
+                webhookUrl = "https://example.invalid/hook"
+            })).StatusCode);
         }
         finally
         {
@@ -656,6 +662,177 @@ public sealed class SecurityAndAuditRegressionTests
 
             Assert.Equal(HttpStatusCode.NoContent, (await devHttp.DeleteAsync("/api/auth/mcp-token")).StatusCode);
             Assert.Equal(HttpStatusCode.Unauthorized, (await devMcpClient.PostAsJsonAsync("/mcp", new { jsonrpc = "2.0", id = 9, method = "ping" })).StatusCode);
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, true); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task ProductionReadiness_McpStreamableSpec_IssueLifecycle_Validation_And_Otlp415_AllWork()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), $"sunlog-audit-prodready-{Guid.NewGuid():N}");
+        await using var factory = CreateFactory(tempDir);
+
+        try
+        {
+            using var http = factory.CreateClient();
+
+            // 1. HEAD /health returns 200 OK (not index.html fallback)
+            using (var headReq = new HttpRequestMessage(HttpMethod.Head, "/health"))
+            {
+                var headResp = await http.SendAsync(headReq);
+                Assert.Equal(HttpStatusCode.OK, headResp.StatusCode);
+            }
+
+            // 2. OTLP protobuf returns clear 415 Unsupported Media Type
+            using (var pbReq = new HttpRequestMessage(HttpMethod.Post, "/v1/logs"))
+            {
+                pbReq.Headers.Add("X-SunLog-Key", "sl_demo_default_key_sunlog");
+                pbReq.Content = new ByteArrayContent([0x0a, 0x00]);
+                pbReq.Content.Headers.ContentType = new MediaTypeHeaderValue("application/x-protobuf");
+                Assert.Equal(HttpStatusCode.UnsupportedMediaType, (await http.SendAsync(pbReq)).StatusCode);
+            }
+
+            // 3. Login reports usingDefaultPassword=true for default admin123
+            var loginResp = await http.PostAsJsonAsync("/api/auth/login", new { username = "admin", password = "admin123" });
+            Assert.Equal(HttpStatusCode.OK, loginResp.StatusCode);
+            using var loginDoc = JsonDocument.Parse(await loginResp.Content.ReadAsStringAsync());
+            Assert.True(loginDoc.RootElement.GetProperty("usingDefaultPassword").GetBoolean());
+            var token = loginDoc.RootElement.GetProperty("token").GetString()!;
+            http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
+
+            // 4. Authenticated GET /mcp returns 405 Method Not Allowed (NOT 200 HTML!), DELETE returns 204
+            var mcpGet = await http.GetAsync("/mcp");
+            Assert.Equal(HttpStatusCode.MethodNotAllowed, mcpGet.StatusCode);
+            Assert.Equal(HttpStatusCode.NoContent, (await http.DeleteAsync("/mcp")).StatusCode);
+
+            // 5. MCP protocol 2025-03-26 negotiation, list_projects, -32601 unknown method, and isError=true domain error
+            var initBody = await (await http.PostAsJsonAsync("/mcp", new
+            {
+                jsonrpc = "2.0",
+                id = 1,
+                method = "initialize",
+                @params = new { protocolVersion = "2025-03-26" }
+            })).Content.ReadAsStringAsync();
+            Assert.Contains("\"protocolVersion\":\"2025-03-26\"", initBody);
+
+            var unknownMethodBody = await (await http.PostAsJsonAsync("/mcp", new
+            {
+                jsonrpc = "2.0",
+                id = 2,
+                method = "resources/list"
+            })).Content.ReadAsStringAsync();
+            Assert.Contains("-32601", unknownMethodBody);
+
+            var missingIssueBody = await (await http.PostAsJsonAsync("/mcp", new
+            {
+                jsonrpc = "2.0",
+                id = 3,
+                method = "tools/call",
+                @params = new { name = "get_issue_detail", arguments = new { issueId = "nonexistent-id" } }
+            })).Content.ReadAsStringAsync();
+            Assert.Contains("\"isError\":true", missingIssueBody);
+
+            var listProjBody = await (await http.PostAsJsonAsync("/mcp", new
+            {
+                jsonrpc = "2.0",
+                id = 4,
+                method = "tools/call",
+                @params = new { name = "list_projects", arguments = new { } }
+            })).Content.ReadAsStringAsync();
+            Assert.Contains("proj-default", listProjBody);
+            Assert.DoesNotContain("sl_demo_default_key_sunlog", listProjBody);
+
+            // 6. Chinese project name generates pure ASCII slug, and DELETE unknown returns 404
+            var cnProj = await (await http.PostAsJsonAsync("/api/projects", new { name = "订单支付中心" }))
+                .Content.ReadFromJsonAsync<ProjectInfo>(SunLogJson.Default);
+            Assert.NotNull(cnProj);
+            Assert.Matches("^[a-z0-9-]+$", cnProj!.Slug);
+            Assert.Equal(HttpStatusCode.NotFound, (await http.DeleteAsync("/api/projects/proj-does-not-exist")).StatusCode);
+
+            // 7. Alert bounds validation rejects invalid thresholds/windows and returns 400
+            var badAlert = await http.PostAsJsonAsync("/api/alerts", new
+            {
+                name = "Invalid Bounds",
+                projectId = "*",
+                triggerType = "spikeRate",
+                windowMinutes = 0,
+                threshold = -5,
+                cooldownMinutes = 10,
+                channelType = "webhook",
+                webhookUrl = "https://example.invalid/hook"
+            });
+            Assert.Equal(HttpStatusCode.BadRequest, badAlert.StatusCode);
+
+            // 8. Fixed -> same release does NOT falsely regress; newer release DOES regress; reopen clears fixedInRelease
+            async Task IngestReleaseErrAsync(string rel, string evId)
+            {
+                using var req = new HttpRequestMessage(HttpMethod.Post, "/api/v1/ingest");
+                req.Headers.Add("X-SunLog-Key", cnProj.ApiKey);
+                req.Content = new StringContent(JsonSerializer.Serialize(new[]
+                {
+                    new { id = evId, level = "error", eventType = "error", serviceName = "pay-svc", release = rel, exceptionType = "System.InvalidOperationException", message = "Fixed regression lifecycle check" }
+                }), Encoding.UTF8, "application/json");
+                Assert.Equal(HttpStatusCode.Accepted, (await http.SendAsync(req)).StatusCode);
+                await factory.Services.GetRequiredService<SunLogIngestionPipeline>().FlushNowAsync();
+            }
+
+            await IngestReleaseErrAsync("1.0.0", "reg-ev-1");
+            var stack = Assert.Single((await http.GetFromJsonAsync<PagedResult<IssueStack>>($"/api/issues?projectId={cnProj.Id}", SunLogJson.Default))!.Items);
+
+            // Mark Fixed without passing fixedInRelease -> defaults to LastRelease ("1.0.0")
+            var fixedStack = await (await http.PatchAsJsonAsync($"/api/issues/{stack.Id}/status", new { status = "fixed" }))
+                .Content.ReadFromJsonAsync<IssueStack>(SunLogJson.Default);
+            Assert.Equal("1.0.0", fixedStack!.FixedInRelease);
+
+            // Same release 1.0.0 must NOT trigger false Regressed!
+            await IngestReleaseErrAsync("1.0.0", "reg-ev-2");
+            var afterSameRel = Assert.Single((await http.GetFromJsonAsync<PagedResult<IssueStack>>($"/api/issues?projectId={cnProj.Id}", SunLogJson.Default))!.Items);
+            Assert.Equal(IssueStatus.Fixed, afterSameRel.Status);
+
+            // Newer release 1.1.0 MUST trigger Regressed!
+            await IngestReleaseErrAsync("1.1.0", "reg-ev-3");
+            var afterNewRel = Assert.Single((await http.GetFromJsonAsync<PagedResult<IssueStack>>($"/api/issues?projectId={cnProj.Id}", SunLogJson.Default))!.Items);
+            Assert.Equal(IssueStatus.Regressed, afterNewRel.Status);
+
+            // Reopening clears FixedInRelease to null
+            var reopened = await (await http.PatchAsJsonAsync($"/api/issues/{stack.Id}/status", new { status = "open" }))
+                .Content.ReadFromJsonAsync<IssueStack>(SunLogJson.Default);
+            Assert.Null(reopened!.FixedInRelease);
+
+            // 9. UsersController rejects unknown projectIds and reports hasMcpToken
+            var badUser = await http.PostAsJsonAsync("/api/users", new
+            {
+                username = "bad_proj_user",
+                password = "Password#1",
+                role = "developer",
+                projectIds = new[] { "proj-nonexistent" }
+            });
+            Assert.Equal(HttpStatusCode.BadRequest, badUser.StatusCode);
+
+            Assert.Equal(HttpStatusCode.OK, (await http.PostAsJsonAsync("/api/auth/mcp-token", new { name = "Admin IDE" })).StatusCode);
+            var usersList = await http.GetFromJsonAsync<List<UserProfile>>("/api/users", SunLogJson.Default);
+            Assert.True(usersList!.Single(u => u.Username == "admin").HasMcpToken);
+
+            // 10. Static SPA assets serve real JS MIME type; missing files & unknown /api paths return 404 (not index.html)
+            var indexResp = await http.GetAsync("/");
+            Assert.Equal(HttpStatusCode.OK, indexResp.StatusCode);
+            var indexHtml = await indexResp.Content.ReadAsStringAsync();
+            var scriptMatch = System.Text.RegularExpressions.Regex.Match(indexHtml, @"src=""(/assets/[^""]+\.js)""");
+            Assert.True(scriptMatch.Success, "Expected bundled JS asset script tag in index.html");
+
+            var assetResp = await http.GetAsync(scriptMatch.Groups[1].Value);
+            Assert.Equal(HttpStatusCode.OK, assetResp.StatusCode);
+            Assert.Contains("javascript", assetResp.Content.Headers.ContentType?.MediaType ?? string.Empty, StringComparison.OrdinalIgnoreCase);
+
+            Assert.Equal(HttpStatusCode.NotFound, (await http.GetAsync("/assets/does-not-exist-123.js")).StatusCode);
+            Assert.Equal(HttpStatusCode.NotFound, (await http.GetAsync("/api/does-not-exist-123")).StatusCode);
+
+            var spaRouteResp = await http.GetAsync("/logs");
+            Assert.Equal(HttpStatusCode.OK, spaRouteResp.StatusCode);
+            Assert.Contains("text/html", spaRouteResp.Content.Headers.ContentType?.MediaType ?? string.Empty, StringComparison.OrdinalIgnoreCase);
         }
         finally
         {

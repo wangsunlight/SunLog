@@ -1,6 +1,8 @@
 using System.Data.Common;
+using System.Globalization;
 using System.Net.Http.Headers;
 using System.Net;
+using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Text;
@@ -59,9 +61,9 @@ public sealed partial class DorisEventStore : DapperOlapStore
             CREATE TABLE IF NOT EXISTS `{db}`.`sunlog_events` (
                 `project_id` VARCHAR(64) NOT NULL,
                 `timestamp_utc` DATETIME(3) NOT NULL,
+                `id` VARCHAR(128) NOT NULL,
                 `event_type` INT NOT NULL,
                 `level` INT NOT NULL,
-                `id` VARCHAR(128) NOT NULL,
                 `timestamp_ms` BIGINT NOT NULL,
                 `service_name` VARCHAR(128) NOT NULL,
                 `environment` VARCHAR(64) NOT NULL,
@@ -82,10 +84,11 @@ public sealed partial class DorisEventStore : DapperOlapStore
                 `properties_json` STRING NOT NULL,
                 INDEX idx_msg_inv (`message`) USING INVERTED PROPERTIES("parser" = "unicode")
             )
-            DUPLICATE KEY(`project_id`, `timestamp_utc`, `event_type`, `level`)
-            DISTRIBUTED BY HASH(`project_id`, `stack_hash`) BUCKETS AUTO
+            UNIQUE KEY(`project_id`, `timestamp_utc`, `id`)
+            DISTRIBUTED BY HASH(`project_id`, `id`) BUCKETS AUTO
             PROPERTIES (
-                "replication_allocation" = "tag.location.default: 1"
+                "replication_allocation" = "tag.location.default: 1",
+                "enable_unique_key_merge_on_write" = "true"
             )
             """;
     }
@@ -129,6 +132,8 @@ public sealed partial class DorisEventStore : DapperOlapStore
         req.Headers.TryAddWithoutValidation("Expect", "100-continue");
         req.Headers.TryAddWithoutValidation("format", "json");
         req.Headers.TryAddWithoutValidation("strip_outer_array", "true");
+        req.Headers.TryAddWithoutValidation("max_filter_ratio", "0");
+        req.Headers.TryAddWithoutValidation("strict_mode", "true");
         req.Headers.TryAddWithoutValidation("label", label);
         req.Content = new StringContent(jsonPayload, Encoding.UTF8, "application/json");
         return req;
@@ -150,8 +155,9 @@ public sealed partial class DorisEventStore : DapperOlapStore
     {
         if (events.Count == 0) return;
 
-        var payload = BuildStreamLoadJsonPayload(events);
-        var label = $"sunlog_{DateTimeOffset.UtcNow:yyyyMMddHHmmss}_{Guid.NewGuid():N}"[..36];
+        var deduped = events.DistinctBy(e => e.Id, StringComparer.Ordinal).ToList();
+        var payload = BuildStreamLoadJsonPayload(deduped);
+        var label = BuildDeterministicLabel(deduped);
         var feUrl = $"{_streamLoadBaseUrl}/api/{_database}/sunlog_events/_stream_load";
 
         using var feReq = CreateStreamLoadRequest(feUrl, payload, label);
@@ -171,7 +177,7 @@ public sealed partial class DorisEventStore : DapperOlapStore
             }
 
             var body = await finalResp.Content.ReadAsStringAsync(ct);
-            if (!finalResp.IsSuccessStatusCode || !IsStreamLoadSucceeded(body))
+            if (!finalResp.IsSuccessStatusCode || !IsStreamLoadSucceeded(body, deduped.Count))
             {
                 throw new InvalidOperationException($"Apache Doris Stream Load failed ({finalResp.StatusCode}): {body}");
             }
@@ -182,23 +188,68 @@ public sealed partial class DorisEventStore : DapperOlapStore
         }
     }
 
-    private static bool IsStreamLoadSucceeded(string body)
+    private static string BuildDeterministicLabel(IReadOnlyList<LogEvent> events)
+    {
+        // Deterministic label per batch ID set makes Doris Stream Load atomically idempotent on retry
+        var canonical = string.Join('\n', events.Select(e => e.Id).OrderBy(id => id, StringComparer.Ordinal));
+        var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(canonical))).ToLowerInvariant();
+        return $"sunlog_{hash[..32]}";
+    }
+
+    private static bool IsStreamLoadSucceeded(string body, int expectedRowCount)
     {
         if (string.IsNullOrWhiteSpace(body)) return false;
         try
         {
             using var doc = JsonDocument.Parse(body);
-            if (doc.RootElement.ValueKind != JsonValueKind.Object) return false;
-            if (!doc.RootElement.TryGetProperty("Status", out var statusEl) || statusEl.ValueKind != JsonValueKind.String)
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object) return false;
+            if (!root.TryGetProperty("Status", out var statusEl) || statusEl.ValueKind != JsonValueKind.String)
                 return false;
+
             var status = statusEl.GetString();
-            return string.Equals(status, "Success", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(status, "Publish Timeout", StringComparison.OrdinalIgnoreCase);
+
+            // Idempotent retry of an already-committed deterministic label
+            if (string.Equals(status, "Label Already Exists", StringComparison.OrdinalIgnoreCase))
+            {
+                if (root.TryGetProperty("ExistingJobStatus", out var jobEl) && jobEl.ValueKind == JsonValueKind.String)
+                {
+                    var jobStatus = jobEl.GetString();
+                    return string.Equals(jobStatus, "FINISHED", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(jobStatus, "VISIBLE", StringComparison.OrdinalIgnoreCase);
+                }
+                return false;
+            }
+
+            if (!string.Equals(status, "Success", StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(status, "Publish Timeout", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            // Reject partial loads: any filtered/unselected rows or fewer loaded rows than expected MUST fail so WAL is retained
+            if (TryReadLong(root, "NumberFilteredRows", out var filtered) && filtered > 0)
+                return false;
+            if (TryReadLong(root, "NumberUnselectedRows", out var unselected) && unselected > 0)
+                return false;
+            if (TryReadLong(root, "NumberLoadedRows", out var loaded) && loaded < expectedRowCount)
+                return false;
+            if (TryReadLong(root, "NumberTotalRows", out var total) && total < expectedRowCount)
+                return false;
+
+            return true;
         }
         catch
         {
             return false;
         }
+    }
+
+    private static bool TryReadLong(JsonElement root, string prop, out long value)
+    {
+        value = 0;
+        if (!root.TryGetProperty(prop, out var el)) return false;
+        return el.ValueKind == JsonValueKind.Number && el.TryGetInt64(out value);
     }
 
     public override async Task<long> PurgeOlderThanAsync(DateTimeOffset cutoffUtc, string? projectId = null, CancellationToken ct = default)

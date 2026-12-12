@@ -13,10 +13,12 @@ import {
 } from 'reka-ui';
 import {
   Activity,
+  AlertTriangle,
   Bell,
   Bug,
   ChevronDown,
   FolderKanban,
+  Info,
   KeyRound,
   Loader2,
   LogOut,
@@ -28,8 +30,7 @@ import {
   Sun,
   Terminal,
   Users,
-  X,
-  Zap
+  X
 } from 'lucide-vue-next';
 import { api, isUnauthorizedError, setUnauthorizedHandler, type ProjectInfo, type UserProfile } from '@/api';
 import { useTheme } from '@/composables/useTheme';
@@ -56,13 +57,16 @@ const { theme, toggleTheme } = useTheme();
 
 // Auth & current user
 const authChecked = ref(false);
+const authRequired = ref(true);
 const authenticated = ref(false);
+const usingDefaultPassword = ref(false);
+const defaultPwdBannerDismissed = ref(false);
 const currentUser = ref<UserProfile | null>(null);
 let sessionExpiredNotified = false;
+const AUTH_SYNC_KEY = 'sunlog-auth-sync';
 
 const isAdmin = computed(() => currentUser.value?.role === 'admin');
 const canWrite = computed(() => currentUser.value?.role === 'admin' || currentUser.value?.role === 'developer');
-const canSimulate = computed(() => canWrite.value && (isAdmin.value || projects.value.length > 0));
 
 // Layout & navigation
 const collapsed = ref(false);
@@ -72,9 +76,9 @@ const projects = ref<ProjectInfo[]>([]);
 const selectedProjectId = ref<string>('');
 const selectedIssueId = ref<string>('');
 const selectedTraceId = ref<string>('');
+const selectedServiceName = ref<string>('');
 const initialLogMinLevel = ref<string>('');
 const refreshTrigger = ref(0);
-const simulating = ref(false);
 
 // Change password & MCP personal token modals
 const pwdModalOpen = ref(false);
@@ -133,6 +137,7 @@ function readStateFromUrl() {
   selectedProjectId.value = sp.get('projectId') ?? '';
   selectedIssueId.value = sp.get('issueId') ?? '';
   selectedTraceId.value = sp.get('traceId') ?? '';
+  selectedServiceName.value = sp.get('service') ?? '';
   initialLogMinLevel.value = sp.get('minLevel') ?? '';
   if (authenticated.value) enforceTabAccess();
 }
@@ -144,6 +149,7 @@ function syncUrl(replace = false) {
   if (selectedProjectId.value) sp.set('projectId', selectedProjectId.value);
   if (activeTab.value === 'issues' && selectedIssueId.value) sp.set('issueId', selectedIssueId.value);
   if (activeTab.value === 'logs' && selectedTraceId.value) sp.set('traceId', selectedTraceId.value);
+  if (activeTab.value === 'logs' && selectedServiceName.value) sp.set('service', selectedServiceName.value);
   if (activeTab.value === 'logs' && initialLogMinLevel.value) sp.set('minLevel', initialLogMinLevel.value);
   const q = sp.toString();
   const next = `${window.location.pathname}${q ? `?${q}` : ''}`;
@@ -166,10 +172,26 @@ async function loadProjects() {
   }
 }
 
+function broadcastAuthSync(action: 'login' | 'logout') {
+  try {
+    localStorage.setItem(AUTH_SYNC_KEY, `${action}:${Date.now()}`);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function closeAllShellOverlays() {
+  mobileNavOpen.value = false;
+  pwdModalOpen.value = false;
+  mcpModalOpen.value = false;
+}
+
 async function checkAuth() {
   try {
     const st = await api.getAuthStatus();
+    authRequired.value = st.authRequired;
     currentUser.value = st.user ?? null;
+    usingDefaultPassword.value = Boolean(st.usingDefaultPassword);
     if (st.authenticated) {
       enforceTabAccess();
       await loadProjects();
@@ -177,23 +199,29 @@ async function checkAuth() {
       sessionExpiredNotified = false;
     } else {
       authenticated.value = false;
+      closeAllShellOverlays();
     }
   } catch {
     authenticated.value = false;
     currentUser.value = null;
+    usingDefaultPassword.value = false;
+    closeAllShellOverlays();
   } finally {
     authChecked.value = true;
   }
 }
 
-async function onLoggedIn(user: UserProfile) {
-  currentUser.value = user;
+async function onLoggedIn(payload: { user: UserProfile; usingDefaultPassword?: boolean }) {
+  currentUser.value = payload.user;
+  usingDefaultPassword.value = Boolean(payload.usingDefaultPassword);
+  defaultPwdBannerDismissed.value = false;
   sessionExpiredNotified = false;
   enforceTabAccess();
   // Load & validate authorized projects BEFORE mounting workspace views (prevents stale ?projectId 403 storm)
   await loadProjects();
   authenticated.value = true;
-  toast.success(`欢迎回来，${user.displayName || user.username}`);
+  broadcastAuthSync('login');
+  toast.success(`欢迎回来，${payload.user.displayName || payload.user.username}`);
 }
 
 async function handleLogout() {
@@ -204,16 +232,17 @@ async function handleLogout() {
   } finally {
     authenticated.value = false;
     currentUser.value = null;
+    usingDefaultPassword.value = false;
     projects.value = [];
     selectedProjectId.value = '';
     selectedIssueId.value = '';
     selectedTraceId.value = '';
+    selectedServiceName.value = '';
     initialLogMinLevel.value = '';
     activeTab.value = 'overview';
-    mobileNavOpen.value = false;
-    pwdModalOpen.value = false;
-    mcpModalOpen.value = false;
+    closeAllShellOverlays();
     syncUrl(true);
+    broadcastAuthSync('logout');
     toast.info('已安全退出登录');
   }
 }
@@ -235,6 +264,7 @@ async function submitChangePassword() {
   pwdSubmitting.value = true;
   try {
     await api.changePassword(pwdForm.oldPassword, pwdForm.newPassword);
+    usingDefaultPassword.value = false;
     toast.success('密码修改成功，历史设备会话已自动失效');
     pwdModalOpen.value = false;
   } catch (err) {
@@ -246,24 +276,13 @@ async function submitChangePassword() {
   }
 }
 
-async function simulateTraffic() {
-  if (simulating.value || !canSimulate.value) return;
-  simulating.value = true;
-  try {
-    const res = await api.simulateDemoTraffic(selectedProjectId.value || undefined, 36);
-    refreshTrigger.value++;
-    toast.success(`已注入 ${res.simulated} 条生产级仿真日志与异常样本`);
-  } catch (err) {
-    if (!isUnauthorizedError(err)) {
-      toast.error(`模拟流量失败: ${err instanceof Error ? err.message : String(err)}`);
-    }
-  } finally {
-    simulating.value = false;
-  }
-}
-
 function selectNav(key: NavKey) {
   if (key === 'users' && !isAdmin.value) return;
+  if (key === 'logs') {
+    selectedTraceId.value = '';
+    selectedServiceName.value = '';
+    initialLogMinLevel.value = '';
+  }
   activeTab.value = key;
   mobileNavOpen.value = false;
   syncUrl(false);
@@ -282,13 +301,15 @@ function handleIssueSelected(issueId: string) {
 
 function jumpTrace(traceId: string) {
   selectedTraceId.value = traceId;
+  selectedServiceName.value = '';
   initialLogMinLevel.value = '';
   activeTab.value = 'logs';
   syncUrl(false);
 }
 
-function jumpLogs(minLevel?: string) {
+function jumpLogs(minLevel?: string, serviceName?: string) {
   selectedTraceId.value = '';
+  selectedServiceName.value = serviceName ?? '';
   initialLogMinLevel.value = minLevel ?? '';
   activeTab.value = 'logs';
   syncUrl(false);
@@ -296,8 +317,14 @@ function jumpLogs(minLevel?: string) {
 
 function clearLogUrlFilters() {
   selectedTraceId.value = '';
+  selectedServiceName.value = '';
   initialLogMinLevel.value = '';
   syncUrl(true);
+}
+
+function onStorageSync(ev: StorageEvent) {
+  if (ev.key !== AUTH_SYNC_KEY) return;
+  checkAuth();
 }
 
 function handleSelfProfileUpdated(updated: UserProfile) {
@@ -332,6 +359,8 @@ onMounted(() => {
     const wasAuth = authenticated.value;
     authenticated.value = false;
     currentUser.value = null;
+    usingDefaultPassword.value = false;
+    closeAllShellOverlays();
     if (wasAuth && !sessionExpiredNotified) {
       sessionExpiredNotified = true;
       toast.warning('登录会话已过期或已被管理员吊销，请重新登录');
@@ -340,11 +369,13 @@ onMounted(() => {
   readStateFromUrl();
   checkAuth();
   window.addEventListener('popstate', readStateFromUrl);
+  window.addEventListener('storage', onStorageSync);
 });
 
 onBeforeUnmount(() => {
   releaseMobileNavEsc?.();
   window.removeEventListener('popstate', readStateFromUrl);
+  window.removeEventListener('storage', onStorageSync);
 });
 </script>
 
@@ -513,17 +544,6 @@ onBeforeUnmount(() => {
 
         <div class="flex shrink-0 items-center gap-1.5 sm:gap-2">
           <UiButton
-            v-if="canSimulate"
-            size="sm"
-            :loading="simulating"
-            @click="simulateTraffic"
-          >
-            <Zap class="h-3.5 w-3.5" />
-            <span class="hidden sm:inline">模拟生产流量</span>
-            <span class="sm:hidden">模拟</span>
-          </UiButton>
-
-          <UiButton
             variant="outline"
             size="icon"
             :title="theme === 'light' ? '切换为暗夜模式' : '切换为明亮模式'"
@@ -582,6 +602,7 @@ onBeforeUnmount(() => {
                   MCP 个人凭证
                 </DropdownMenuItem>
                 <DropdownMenuItem
+                  v-if="authRequired"
                   class="flex cursor-pointer items-center gap-2 rounded-md px-2.5 py-1.5 text-xs outline-none transition-colors hover:bg-accent focus:bg-accent"
                   @select="pwdModalOpen = true"
                 >
@@ -589,6 +610,7 @@ onBeforeUnmount(() => {
                   修改登录密码
                 </DropdownMenuItem>
                 <DropdownMenuItem
+                  v-if="authRequired"
                   class="flex cursor-pointer items-center gap-2 rounded-md px-2.5 py-1.5 text-xs text-destructive outline-none transition-colors hover:bg-destructive/10 focus:bg-destructive/10"
                   @select="handleLogout"
                 >
@@ -602,15 +624,43 @@ onBeforeUnmount(() => {
       </header>
 
       <!-- Workspace Canvas -->
-      <main class="mx-auto w-full max-w-[1560px] flex-1 p-4 sm:p-5">
+      <main class="mx-auto w-full max-w-[1560px] flex-1 space-y-4 p-4 sm:p-5">
+        <!-- Default Admin Password Security Warning -->
+        <div
+          v-if="usingDefaultPassword && !defaultPwdBannerDismissed"
+          class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/35 bg-amber-500/[0.08] px-4 py-2.5 text-xs"
+        >
+          <div class="flex items-center gap-2 text-amber-800 dark:text-amber-300">
+            <AlertTriangle class="h-4 w-4 shrink-0" />
+            <span>
+              当前管理员账号仍在使用初始默认密码 <code class="rounded bg-amber-500/15 px-1 font-mono">admin123</code>，上线暴露网络前请尽快修改密码。
+            </span>
+          </div>
+          <div class="flex items-center gap-1.5">
+            <UiButton size="xs" @click="pwdModalOpen = true">立即修改密码</UiButton>
+            <UiButton variant="ghost" size="icon-sm" aria-label="暂时忽略" @click="defaultPwdBannerDismissed = true">
+              <X class="h-3.5 w-3.5" />
+            </UiButton>
+          </div>
+        </div>
+
+        <!-- Unassigned Non-Admin Project Notice -->
+        <div
+          v-if="!isAdmin && projects.length === 0"
+          class="flex items-center gap-2.5 rounded-xl border border-blue-500/25 bg-blue-500/[0.06] px-4 py-3 text-xs text-muted-foreground"
+        >
+          <Info class="h-4 w-4 shrink-0 text-blue-600 dark:text-blue-400" />
+          <span>当前账号尚未分配任何可访问项目，请联系超级管理员在「用户与权限」中为您授权项目后再查看数据。</span>
+        </div>
+
         <OverviewView
           v-if="activeTab === 'overview'"
           :project-id="selectedProjectId"
           :refresh-trigger="refreshTrigger"
-          :can-write="canSimulate"
           @open-issue="openIssue"
+          @jump-issues="selectNav('issues')"
           @jump-logs="jumpLogs"
-          @simulate="simulateTraffic"
+          @jump-projects="selectNav('projects')"
         />
         <IssuesView
           v-else-if="activeTab === 'issues'"
@@ -625,6 +675,7 @@ onBeforeUnmount(() => {
           v-else-if="activeTab === 'logs'"
           :project-id="selectedProjectId"
           :initial-trace-id="selectedTraceId"
+          :initial-service-name="selectedServiceName"
           :initial-min-level="initialLogMinLevel"
           :refresh-trigger="refreshTrigger"
           @clear-url-filters="clearLogUrlFilters"

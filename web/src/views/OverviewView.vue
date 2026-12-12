@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
 import { toast } from 'vue-sonner';
-import { ArrowRight, ChevronRight, RefreshCw, Zap } from 'lucide-vue-next';
+import { ArrowRight, ChevronRight, FolderKanban, RefreshCw } from 'lucide-vue-next';
 import {
   api,
   formatRelativeTime,
@@ -21,13 +21,13 @@ import UiSelect from '@/components/ui/UiSelect.vue';
 const props = defineProps<{
   projectId: string;
   refreshTrigger: number;
-  canWrite: boolean;
 }>();
 
 const emit = defineEmits<{
   (e: 'open-issue', issueId: string): void;
-  (e: 'jump-logs', minLevel?: string): void;
-  (e: 'simulate'): void;
+  (e: 'jump-issues'): void;
+  (e: 'jump-logs', minLevel?: string, serviceName?: string): void;
+  (e: 'jump-projects'): void;
 }>();
 
 const stats = ref<DashboardStats | null>(null);
@@ -90,7 +90,7 @@ async function loadData() {
     const [d, h, iss] = await Promise.all([
       api.getDashboard(pid, hours.value),
       api.getHistogram(pid, hours.value, bucketForHours(hours.value)),
-      api.getIssues({ projectId: pid, sortBy: 'occurrences', pageSize: 10 })
+      api.getIssues({ projectId: pid, activeOnly: true, sortBy: 'occurrences', pageSize: 10 })
     ]);
     if (seq !== loadSeq) return;
     stats.value = d;
@@ -112,7 +112,11 @@ function resetAutoRefresh() {
     timer = null;
   }
   if (autoRefreshSec.value > 0) {
-    timer = window.setInterval(loadData, autoRefreshSec.value * 1000);
+    timer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        loadData();
+      }
+    }, autoRefreshSec.value * 1000);
   }
 }
 
@@ -190,7 +194,10 @@ onBeforeUnmount(() => {
         </div>
       </UiCard>
 
-      <UiCard class="p-4">
+      <UiCard
+        class="cursor-pointer p-4 transition-colors hover:border-amber-500/40"
+        @click="emit('jump-issues')"
+      >
         <div class="flex items-center justify-between text-xs text-muted-foreground">
           <span>待修复聚合异常</span>
           <UiBadge :variant="(stats?.regressedIssuesCount ?? 0) > 0 ? 'violet' : 'emerald'">
@@ -202,7 +209,9 @@ onBeforeUnmount(() => {
             <div class="font-mono text-2xl font-bold tracking-tight tabular-nums text-amber-500">
               {{ (stats?.openIssuesCount ?? 0).toLocaleString() }}
             </div>
-            <div class="mt-1 text-xs text-muted-foreground">堆栈指纹自动去重归类</div>
+            <div class="mt-1 inline-flex items-center gap-1 text-xs text-muted-foreground">
+              点击进入异常聚合处理 <ArrowRight class="h-3 w-3" />
+            </div>
           </div>
           <div class="w-24 shrink-0 sm:w-28">
             <SparklineSvg :values="warnSpark" stroke-color="#f59e0b" />
@@ -270,8 +279,15 @@ onBeforeUnmount(() => {
         >
           暂无服务报错热点
         </div>
-        <div v-else class="space-y-4">
-          <div v-for="svc in serviceBreakdown" :key="svc.service" class="space-y-1.5">
+        <div v-else class="space-y-3">
+          <button
+            v-for="svc in serviceBreakdown"
+            :key="svc.service"
+            type="button"
+            class="block w-full space-y-1.5 rounded-lg p-1.5 text-left transition-colors hover:bg-muted/50"
+            :title="`查看 ${svc.service} 错误日志`"
+            @click="emit('jump-logs', 'error', svc.service)"
+          >
             <div class="flex items-center justify-between text-xs">
               <span class="font-mono font-semibold text-foreground">{{ svc.service }}</span>
               <span class="font-mono tabular-nums text-muted-foreground">
@@ -285,7 +301,7 @@ onBeforeUnmount(() => {
                 :style="{ width: `${svc.pct}%` }"
               />
             </div>
-          </div>
+          </button>
         </div>
       </UiCard>
     </div>
@@ -298,10 +314,10 @@ onBeforeUnmount(() => {
       </div>
 
       <div v-if="topIssues.length === 0" class="flex flex-col items-center justify-center gap-3 py-14 text-center">
-        <p class="text-xs text-muted-foreground">当前暂无聚合异常数据</p>
-        <UiButton v-if="canWrite" size="sm" @click="emit('simulate')">
-          <Zap class="h-3.5 w-3.5" />
-          一键模拟生产流量
+        <p class="text-xs text-muted-foreground">当前暂无聚合异常数据，接入 .NET / 浏览器 SDK 或 OTLP 后异常会自动归组展示</p>
+        <UiButton variant="outline" size="sm" @click="emit('jump-projects')">
+          <FolderKanban class="h-3.5 w-3.5" />
+          查看项目与 API Key
         </UiButton>
       </div>
 

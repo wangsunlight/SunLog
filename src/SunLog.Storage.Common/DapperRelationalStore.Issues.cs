@@ -1,6 +1,7 @@
 using System.Data.Common;
 using Dapper;
 using SunLog.Core.Models;
+using SunLog.Core.Stacking;
 
 namespace SunLog.Storage.Common;
 
@@ -118,24 +119,39 @@ public abstract partial class DapperRelationalStore
                 return new StackUpsertResult(created, true, false);
             }
 
-            var regressed = existing.Status == IssueStatus.Fixed &&
-                !string.Equals(existing.FixedInRelease, update.Release, StringComparison.OrdinalIgnoreCase);
+            var regressed = existing.Status == IssueStatus.Fixed
+                && ReleaseVersionComparer.ShouldTriggerRegression(
+                    existing.FixedInRelease, update.Release, existing.LastSeenAt, update.OccurredAt);
             var addedUser = !string.IsNullOrWhiteSpace(update.UserId) &&
                 await RecordUserAsync(db, tx, existing.Id, update.UserId, ct);
+            var isNewerOrSameEvent = update.OccurredAt >= existing.LastSeenAt;
+            var isEarlierEvent = update.OccurredAt < existing.FirstSeenAt;
             var next = existing with
             {
                 Status = regressed ? IssueStatus.Regressed : existing.Status,
-                LastSeenAt = update.OccurredAt > existing.LastSeenAt ? update.OccurredAt : existing.LastSeenAt,
-                LastRelease = Limit(update.Release, 64) ?? update.Release, TotalOccurrences = existing.TotalOccurrences + 1,
-                AffectedUsers = existing.AffectedUsers + (addedUser ? 1 : 0), SampleEventId = update.SampleEventId
+                FirstSeenAt = isEarlierEvent ? update.OccurredAt : existing.FirstSeenAt,
+                FirstRelease = isEarlierEvent ? (Limit(update.Release, 64) ?? update.Release) : existing.FirstRelease,
+                LastSeenAt = isNewerOrSameEvent ? update.OccurredAt : existing.LastSeenAt,
+                LastRelease = isNewerOrSameEvent ? (Limit(update.Release, 64) ?? update.Release) : existing.LastRelease,
+                TotalOccurrences = existing.TotalOccurrences + 1,
+                AffectedUsers = existing.AffectedUsers + (addedUser ? 1 : 0),
+                SampleEventId = isNewerOrSameEvent ? update.SampleEventId : existing.SampleEventId
             };
             await db.ExecuteAsync(Command("""
-                UPDATE sunlog_issue_stacks SET status = @Status, last_seen_at = @lastSeen, last_release = @LastRelease,
-                    total_occurrences = @TotalOccurrences, affected_users = @AffectedUsers, sample_event_id = @SampleEventId
+                UPDATE sunlog_issue_stacks
+                SET status = @Status,
+                    first_seen_at = @firstSeen,
+                    first_release = @FirstRelease,
+                    last_seen_at = @lastSeen,
+                    last_release = @LastRelease,
+                    total_occurrences = @TotalOccurrences,
+                    affected_users = @AffectedUsers,
+                    sample_event_id = @SampleEventId
                 WHERE id = @Id
                 """, ct, new
                 {
-                    next.Id, next.Status, lastSeen = Time(next.LastSeenAt), next.LastRelease, next.TotalOccurrences,
+                    next.Id, next.Status, firstSeen = Time(next.FirstSeenAt), next.FirstRelease,
+                    lastSeen = Time(next.LastSeenAt), next.LastRelease, next.TotalOccurrences,
                     next.AffectedUsers, next.SampleEventId
                 }, tx));
             return new StackUpsertResult(next, false, regressed);

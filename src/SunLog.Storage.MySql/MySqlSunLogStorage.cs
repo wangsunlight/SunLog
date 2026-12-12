@@ -136,7 +136,7 @@ public sealed class MySqlSunLogStorage : DapperRelationalStore
             KEY idx_proj_ts (project_id, timestamp_ms DESC),
             KEY idx_stack_ts (stack_hash, timestamp_ms DESC),
             KEY idx_trace (trace_id),
-            FULLTEXT KEY ft_message (message, exception_type)
+            FULLTEXT KEY ft_message (message, exception_type) WITH PARSER ngram
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
         """;
 

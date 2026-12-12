@@ -3,6 +3,7 @@ using Microsoft.AspNetCore.Mvc;
 using SunLog.Core.Models;
 using SunLog.Core.Stacking;
 using SunLog.Core.Storage;
+using SunLog.Pipeline;
 using SunLog.Server.Contracts;
 
 namespace SunLog.Server.Controllers;
@@ -11,6 +12,7 @@ namespace SunLog.Server.Controllers;
 public sealed class ProjectsController(
     ISunLogMetadataStore meta,
     ISunLogEventStore events,
+    SunLogIngestionPipeline pipeline,
     SourceMapSymbolicator symbolicator,
     ILogger<ProjectsController> logger) : SunLogControllerBase
 {
@@ -114,18 +116,23 @@ public sealed class ProjectsController(
         var existing = await meta.GetProjectByIdAsync(id, ct);
         if (existing is null) return NotFound();
 
-        await meta.DeleteProjectAsync(id, ct);
-        if (!ReferenceEquals(meta, events))
+        // Serialize project deletion with pipeline flushes so buffered/queued events never write zombie rows back
+        await pipeline.ExecuteWithFlushLockAsync(async () =>
         {
-            try
+            pipeline.MarkProjectDeleted(id);
+            await meta.DeleteProjectAsync(id, ct);
+            if (!ReferenceEquals(meta, events))
             {
-                await events.PurgeOlderThanAsync(DateTimeOffset.UtcNow.AddYears(10), id, ct);
+                try
+                {
+                    await events.PurgeOlderThanAsync(DateTimeOffset.UtcNow.AddYears(10), id, ct);
+                }
+                catch (Exception ex)
+                {
+                    logger.LogWarning(ex, "Best-effort OLAP cleanup failed after deleting project {ProjectId}", id);
+                }
             }
-            catch (Exception ex)
-            {
-                logger.LogWarning(ex, "Best-effort OLAP cleanup failed after deleting project {ProjectId}", id);
-            }
-        }
+        }, ct);
 
         symbolicator.DeleteProjectMaps(id);
         return NoContent();

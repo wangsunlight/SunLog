@@ -335,23 +335,43 @@ public sealed class SunLogMcpHandler
         var (effectiveProj, allowedIds) = ResolveScope(caller, GetStr(args, "projectId"));
 
         if (allowedIds is { Count: 0 })
-            return new { traceId, projectId = (string?)null, total = 0, timeline = Array.Empty<LogEvent>() };
+            return new { traceId, projectId = (string?)null, total = 0L, returned = 0, truncated = false, timeline = Array.Empty<LogEvent>() };
 
-        var res = await _eventStore.QueryEventsAsync(new EventQuery
+        const int pageSize = 200;
+        const int maxTraceEvents = 1000;
+        var collected = new List<LogEvent>();
+        long totalCount = 0;
+
+        for (var page = 1; collected.Count < maxTraceEvents; page++)
         {
-            ProjectId = effectiveProj,
-            AllowedProjectIds = allowedIds,
-            TraceId = traceId,
-            Page = 1,
-            PageSize = 100
-        }, ct);
+            var res = await _eventStore.QueryEventsAsync(new EventQuery
+            {
+                ProjectId = effectiveProj,
+                AllowedProjectIds = allowedIds,
+                TraceId = traceId,
+                Page = page,
+                PageSize = pageSize
+            }, ct);
 
-        var items = res.Items.OrderBy(e => e.Timestamp).ToList();
+            totalCount = res.TotalCount;
+            if (res.Items.Count == 0)
+                break;
+
+            var remaining = maxTraceEvents - collected.Count;
+            collected.AddRange(res.Items.Take(remaining));
+
+            if (res.Items.Count < pageSize || collected.Count >= totalCount)
+                break;
+        }
+
+        var items = collected.OrderBy(e => e.Timestamp).ThenBy(e => e.Id, StringComparer.Ordinal).ToList();
         return new
         {
             traceId,
             projectId = effectiveProj,
-            total = items.Count,
+            total = totalCount,
+            returned = items.Count,
+            truncated = totalCount > items.Count,
             timeline = items
         };
     }
@@ -372,9 +392,7 @@ public sealed class SunLogMcpHandler
         if (!string.IsNullOrWhiteSpace(projectId) && !string.Equals(existing.ProjectId, projectId, StringComparison.OrdinalIgnoreCase))
             throw new KeyNotFoundException($"Issue '{issueId}' not found in project '{projectId}'");
 
-        var statusStr = GetStr(args, "status") ?? "Fixed";
-        if (!Enum.TryParse<IssueStatus>(statusStr, true, out var status) || !Enum.IsDefined(status))
-            throw new ArgumentException($"Invalid issue status '{statusStr}'.");
+        var status = ParseResolveStatusStrict(args);
 
         var fixedIn = status == IssueStatus.Fixed
             ? (string.IsNullOrWhiteSpace(GetStr(args, "fixedInRelease")) ? existing.LastRelease : GetStr(args, "fixedInRelease")!.Trim())
@@ -383,6 +401,24 @@ public sealed class SunLogMcpHandler
         await _metadataStore.UpdateStackStatusAsync(issueId, status, fixedIn, ct);
         var updated = await _metadataStore.GetStackAsync(issueId, ct);
         return new { ok = true, issue = updated };
+    }
+
+    private static IssueStatus ParseResolveStatusStrict(JsonElement args)
+    {
+        if (args.ValueKind != JsonValueKind.Object || !args.TryGetProperty("status", out var statusEl))
+            return IssueStatus.Fixed;
+
+        if (statusEl.ValueKind != JsonValueKind.String)
+            throw new ArgumentException($"Invalid issue status value '{statusEl.GetRawText()}'. Allowed values: Open, Fixed, Ignored.");
+
+        var raw = statusEl.GetString()?.Trim();
+        return raw?.ToLowerInvariant() switch
+        {
+            "open" => IssueStatus.Open,
+            "fixed" => IssueStatus.Fixed,
+            "ignored" => IssueStatus.Ignored,
+            _ => throw new ArgumentException($"Invalid issue status '{raw}'. Allowed values: Open, Fixed, Ignored.")
+        };
     }
 
     private static object[] GetToolDefinitions() =>

@@ -15,6 +15,7 @@ import {
   Trash2
 } from 'lucide-vue-next';
 import { api, formatDateTime, isUnauthorizedError, type ProjectInfo, type SourceMapArtifact } from '@/api';
+import { copyTextToClipboard } from '@/lib/utils';
 import UiCard from '@/components/ui/UiCard.vue';
 import UiButton from '@/components/ui/UiButton.vue';
 import UiBadge from '@/components/ui/UiBadge.vue';
@@ -67,6 +68,7 @@ const confirmState = reactive<{
 });
 
 const platformOptions = [
+  { label: '通用 / 全栈 (Universal)', value: 'universal' },
   { label: '.NET / ASP.NET Core', value: 'dotnet' },
   { label: 'JavaScript / Web', value: 'javascript' },
   { label: 'Vue 3', value: 'vue' },
@@ -145,12 +147,9 @@ function displayKey(project: ProjectInfo): string {
 }
 
 async function copyText(text: string, label: string) {
-  try {
-    await navigator.clipboard.writeText(text);
-    toast.success(`已复制${label}`);
-  } catch {
-    toast.warning('当前浏览器环境不支持剪贴板写入');
-  }
+  const ok = await copyTextToClipboard(text);
+  if (ok) toast.success(`已复制${label}`);
+  else toast.warning('当前浏览器环境不支持自动复制');
 }
 
 function openCreateModal() {
@@ -350,7 +349,8 @@ onMounted(loadData);
                 </div>
                 <div v-else class="flex items-center gap-1">
                   <code
-                    class="max-w-[195px] truncate rounded bg-muted px-2 py-0.5 font-mono text-[11px] text-foreground"
+                    class="rounded bg-muted px-2 py-0.5 font-mono text-[11px] text-foreground"
+                    :class="revealedKeys[proj.id] ? 'select-all' : 'max-w-[195px] truncate'"
                     :title="revealedKeys[proj.id] ? proj.apiKey : '点击右侧眼睛图标查看完整密钥'"
                   >
                     {{ displayKey(proj) }}

@@ -109,8 +109,8 @@ public sealed class IssuesController(
         CancellationToken ct)
     {
         if (!CanWriteIssues) return ForbiddenJson();
-        if (body is null || !Enum.IsDefined(body.Status))
-            return BadRequest(new { error = "无效的状态更新请求" });
+        if (body?.Status is not { } status || !Enum.IsDefined(status))
+            return BadRequest(new { error = "请提供有效的异常状态（open / fixed / ignored / regressed）" });
 
         var existing = await meta.GetStackAsync(id, ct);
         if (existing is null) return NotFound();
@@ -119,10 +119,10 @@ public sealed class IssuesController(
         if (!string.IsNullOrWhiteSpace(projectId) && !string.Equals(existing.ProjectId, projectId, StringComparison.OrdinalIgnoreCase))
             return NotFound();
 
-        var fixedVer = body.Status == IssueStatus.Fixed
+        var fixedVer = status == IssueStatus.Fixed
             ? (string.IsNullOrWhiteSpace(body.FixedInRelease) ? existing.LastRelease : body.FixedInRelease.Trim())
             : null;
-        await meta.UpdateStackStatusAsync(id, body.Status, fixedVer, ct);
+        await meta.UpdateStackStatusAsync(id, status, fixedVer, ct);
         var updated = await meta.GetStackAsync(id, ct);
         return Ok(updated);
     }
@@ -131,8 +131,8 @@ public sealed class IssuesController(
     public async Task<IActionResult> BulkUpdateStatus([FromBody] BulkIssueStatusRequest? body, CancellationToken ct)
     {
         if (!CanWriteIssues) return ForbiddenJson();
-        if (body is null || !Enum.IsDefined(body.Status))
-            return BadRequest(new { error = "无效的批量状态请求" });
+        if (body?.Status is not { } status || !Enum.IsDefined(status))
+            return BadRequest(new { error = "请提供有效的批量异常状态（open / fixed / ignored / regressed）" });
 
         if (body.Ids is null || body.Ids.Count == 0)
             return BadRequest(new { error = "请至少选择一条异常" });
@@ -146,11 +146,13 @@ public sealed class IssuesController(
             if (!string.IsNullOrWhiteSpace(body.ProjectId) && !string.Equals(existing.ProjectId, body.ProjectId, StringComparison.OrdinalIgnoreCase))
                 continue;
 
-            var fixedVer = body.Status == IssueStatus.Fixed ? (body.FixedInRelease ?? existing.LastRelease) : null;
-            await meta.UpdateStackStatusAsync(id, body.Status, fixedVer, ct);
+            var fixedVer = status == IssueStatus.Fixed
+                ? (string.IsNullOrWhiteSpace(body.FixedInRelease) ? existing.LastRelease : body.FixedInRelease.Trim())
+                : null;
+            await meta.UpdateStackStatusAsync(id, status, fixedVer, ct);
             updated++;
         }
 
-        return Ok(new { updated, status = body.Status });
+        return Ok(new { updated, status });
     }
 }
