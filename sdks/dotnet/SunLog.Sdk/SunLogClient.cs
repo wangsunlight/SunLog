@@ -1,0 +1,352 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.IO.Compression;
+using System.Net.Http.Headers;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+
+namespace SunLog.Sdk;
+
+/// <summary>
+/// Zero-dependency, non-blocking .NET client for SunLog.
+/// Uses a lock-free bounded queue + background micro-batching + Gzip compression + exponential retry
+/// with race-free atomic FlushAsync() and graceful shutdown draining.
+/// </summary>
+public sealed class SunLogClient : IAsyncDisposable, IDisposable
+{
+    private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web)
+    {
+        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
+    };
+
+    private static readonly AsyncLocal<ConcurrentQueue<SunLogBreadcrumb>?> RequestBreadcrumbs = new();
+
+    private readonly SunLogClientOptions _options;
+    private readonly HttpClient _httpClient;
+    private readonly ConcurrentQueue<SunLogPayload> _queue = new();
+    private readonly SemaphoreSlim _signal = new(0, int.MaxValue);
+    private readonly SemaphoreSlim _sendLock = new(1, 1);
+    private readonly CancellationTokenSource _cts = new();
+    private readonly Task _workerTask;
+    private readonly Uri _ingestUri;
+
+    private int _currentQueued;
+    private long _enqueuedCount;
+    private long _sentCount;
+    private long _droppedCount;
+
+    public long EnqueuedCount => Volatile.Read(ref _enqueuedCount);
+    public long SentCount => Volatile.Read(ref _sentCount);
+    public long DroppedCount => Volatile.Read(ref _droppedCount);
+
+    public SunLogClient(SunLogClientOptions options)
+    {
+        _options = options ?? throw new ArgumentNullException(nameof(options));
+        var baseUrl = string.IsNullOrWhiteSpace(_options.ServerUrl)
+            ? "http://localhost:5100"
+            : _options.ServerUrl.TrimEnd('/');
+        _ingestUri = new Uri($"{baseUrl}/api/v1/ingest");
+
+        _httpClient = _options.HttpMessageHandler is not null
+            ? new HttpClient(_options.HttpMessageHandler, disposeHandler: false) { Timeout = TimeSpan.FromSeconds(10) }
+            : new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
+
+        _workerTask = Task.Run(() => WorkerLoopAsync(_cts.Token));
+    }
+
+    public void BeginScopeBreadcrumbs()
+    {
+        RequestBreadcrumbs.Value = new ConcurrentQueue<SunLogBreadcrumb>();
+    }
+
+    public void AddBreadcrumb(string category, string message, string level = "info", Dictionary<string, string>? data = null)
+    {
+        var q = RequestBreadcrumbs.Value;
+        if (q is null)
+        {
+            q = new ConcurrentQueue<SunLogBreadcrumb>();
+            RequestBreadcrumbs.Value = q;
+        }
+
+        q.Enqueue(new SunLogBreadcrumb
+        {
+            Timestamp = DateTimeOffset.UtcNow,
+            Category = category,
+            Message = message,
+            Level = level,
+            Data = data
+        });
+
+        var max = Math.Max(1, _options.MaxBreadcrumbs);
+        while (q.Count > max)
+            q.TryDequeue(out _);
+    }
+
+    public void CaptureException(
+        Exception exception,
+        string? message = null,
+        SunLogHttpContext? http = null,
+        Dictionary<string, string>? tags = null,
+        Dictionary<string, object?>? properties = null,
+        string? userId = null,
+        string? userEmail = null,
+        double durationMs = 0)
+    {
+        if (exception is null) return;
+
+        var payload = BuildBasePayload("error", "error", message ?? exception.Message, tags, properties, userId, userEmail, durationMs);
+        payload.ExceptionType = exception.GetType().FullName ?? exception.GetType().Name;
+        payload.StackTrace = exception.ToString();
+        payload.Http = http;
+        payload.Breadcrumbs = SnapshotBreadcrumbs();
+
+        Enqueue(payload);
+    }
+
+    public void Log(
+        string level,
+        string message,
+        Dictionary<string, string>? tags = null,
+        Dictionary<string, object?>? properties = null,
+        double durationMs = 0,
+        string? userId = null,
+        SunLogHttpContext? http = null,
+        Exception? exception = null)
+    {
+        if (!IsLevelEnabled(level)) return;
+
+        var normalizedLevel = NormalizeLevel(level);
+        var eventType = exception is not null || normalizedLevel is "error" or "fatal" ? "error" : "log";
+        var payload = BuildBasePayload(normalizedLevel, eventType, message, tags, properties, userId, null, durationMs);
+        payload.Http = http;
+        if (exception is not null)
+        {
+            payload.ExceptionType = exception.GetType().FullName ?? exception.GetType().Name;
+            payload.StackTrace = exception.ToString();
+            payload.Breadcrumbs = SnapshotBreadcrumbs();
+        }
+
+        Enqueue(payload);
+    }
+
+    public void Info(string message, Dictionary<string, object?>? properties = null) => Log("info", message, properties: properties);
+    public void Warn(string message, Dictionary<string, object?>? properties = null) => Log("warning", message, properties: properties);
+    public void Error(string message, Exception? ex = null, Dictionary<string, object?>? properties = null) => Log("error", message, properties: properties, exception: ex);
+
+    /// <summary>
+    /// Atomically drains and ships all queued events to SunLog Server.
+    /// </summary>
+    public async Task FlushAsync(CancellationToken ct = default)
+    {
+        await _sendLock.WaitAsync(ct);
+        try
+        {
+            var maxBatch = Math.Max(1, _options.BatchSize);
+            var batch = new List<SunLogPayload>(Math.Min(maxBatch, 256));
+
+            while (true)
+            {
+                batch.Clear();
+                while (batch.Count < maxBatch && _queue.TryDequeue(out var item))
+                {
+                    Interlocked.Decrement(ref _currentQueued);
+                    batch.Add(item);
+                }
+
+                if (batch.Count == 0)
+                    break;
+
+                await SendBatchCoreAsync(batch, ct);
+            }
+        }
+        finally
+        {
+            _sendLock.Release();
+        }
+    }
+
+    private SunLogPayload BuildBasePayload(
+        string level,
+        string eventType,
+        string message,
+        Dictionary<string, string>? tags,
+        Dictionary<string, object?>? properties,
+        string? userId,
+        string? userEmail,
+        double durationMs)
+    {
+        var mergedTags = new Dictionary<string, string>(_options.DefaultTags, StringComparer.OrdinalIgnoreCase)
+        {
+            ["sdk"] = "sunlog-dotnet/1.0.0",
+            ["machine"] = System.Environment.MachineName
+        };
+        if (tags is not null)
+        {
+            foreach (var kv in tags)
+                mergedTags[kv.Key] = kv.Value;
+        }
+
+        var activity = Activity.Current;
+        return new SunLogPayload
+        {
+            Timestamp = DateTimeOffset.UtcNow,
+            Level = level,
+            EventType = eventType,
+            ServiceName = _options.ServiceName,
+            Environment = _options.Environment,
+            Release = _options.Release,
+            TraceId = activity?.TraceId.ToString(),
+            SpanId = activity?.SpanId.ToString(),
+            DurationMs = durationMs,
+            UserId = userId,
+            UserEmail = userEmail,
+            Message = message,
+            Tags = mergedTags,
+            Properties = properties is null
+                ? new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase)
+                : new Dictionary<string, object?>(properties, StringComparer.OrdinalIgnoreCase)
+        };
+    }
+
+    private static List<SunLogBreadcrumb> SnapshotBreadcrumbs()
+    {
+        var q = RequestBreadcrumbs.Value;
+        return q is null ? [] : q.ToList();
+    }
+
+    private void Enqueue(SunLogPayload payload)
+    {
+        var cap = Math.Max(100, _options.QueueCapacity);
+        if (Volatile.Read(ref _currentQueued) >= cap && _queue.TryDequeue(out _))
+        {
+            Interlocked.Decrement(ref _currentQueued);
+            Interlocked.Increment(ref _droppedCount);
+        }
+
+        _queue.Enqueue(payload);
+        var count = Interlocked.Increment(ref _currentQueued);
+        Interlocked.Increment(ref _enqueuedCount);
+
+        if (count == 1 || count >= _options.BatchSize)
+            _signal.Release();
+    }
+
+    private async Task WorkerLoopAsync(CancellationToken ct)
+    {
+        var interval = TimeSpan.FromMilliseconds(Math.Clamp(_options.FlushIntervalMs, 100, 10_000));
+
+        while (!ct.IsCancellationRequested)
+        {
+            try
+            {
+                await _signal.WaitAsync(interval, ct);
+
+                // Coalesce bursty writes briefly unless batch size already reached
+                if (Volatile.Read(ref _currentQueued) > 0 && Volatile.Read(ref _currentQueued) < _options.BatchSize)
+                {
+                    await Task.Delay(Math.Min(150, _options.FlushIntervalMs), ct);
+                }
+
+                if (Volatile.Read(ref _currentQueued) > 0)
+                    await FlushAsync(ct);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                break;
+            }
+            catch
+            {
+                try { await Task.Delay(300, ct); } catch { break; }
+            }
+        }
+    }
+
+    private async Task SendBatchCoreAsync(List<SunLogPayload> batch, CancellationToken ct)
+    {
+        var jsonBytes = JsonSerializer.SerializeToUtf8Bytes(batch, JsonOptions);
+        byte[] bodyBytes = jsonBytes;
+        var isGzip = false;
+
+        if (_options.EnableGzip && jsonBytes.Length >= 512)
+        {
+            using var ms = new MemoryStream();
+            await using (var gzip = new GZipStream(ms, CompressionLevel.Fastest, leaveOpen: true))
+            {
+                await gzip.WriteAsync(jsonBytes, ct);
+            }
+            bodyBytes = ms.ToArray();
+            isGzip = true;
+        }
+
+        var retries = Math.Clamp(_options.MaxRetries, 0, 5);
+        for (var attempt = 0; attempt <= retries; attempt++)
+        {
+            try
+            {
+                using var req = new HttpRequestMessage(HttpMethod.Post, _ingestUri);
+                if (!string.IsNullOrWhiteSpace(_options.ApiKey))
+                    req.Headers.TryAddWithoutValidation("X-SunLog-Key", _options.ApiKey);
+
+                var content = new ByteArrayContent(bodyBytes);
+                content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
+                if (isGzip)
+                    content.Headers.ContentEncoding.Add("gzip");
+                req.Content = content;
+
+                using var resp = await _httpClient.SendAsync(req, ct);
+                if (resp.IsSuccessStatusCode)
+                {
+                    Interlocked.Add(ref _sentCount, batch.Count);
+                    return;
+                }
+            }
+            catch when (!ct.IsCancellationRequested)
+            {
+                // Retry with exponential backoff
+            }
+
+            if (attempt < retries)
+                await Task.Delay(TimeSpan.FromMilliseconds(150 * (attempt + 1) * (attempt + 1)), ct);
+        }
+
+        Interlocked.Add(ref _droppedCount, batch.Count);
+    }
+
+    private bool IsLevelEnabled(string level) => LevelRank(level) >= LevelRank(_options.MinimumLevel);
+
+    private static int LevelRank(string? level) => (level ?? "info").ToLowerInvariant() switch
+    {
+        "trace" or "verbose" => 0,
+        "debug" => 1,
+        "info" or "information" => 2,
+        "warn" or "warning" => 3,
+        "error" => 4,
+        "fatal" or "critical" => 5,
+        _ => 2
+    };
+
+    private static string NormalizeLevel(string level) => level.ToLowerInvariant() switch
+    {
+        "verbose" => "trace",
+        "information" => "info",
+        "warn" => "warning",
+        "critical" => "fatal",
+        var other => other
+    };
+
+    public async ValueTask DisposeAsync()
+    {
+        await _cts.CancelAsync();
+        try { await _workerTask; } catch { }
+        try { await FlushAsync(CancellationToken.None); } catch { }
+        _cts.Dispose();
+        _signal.Dispose();
+        _sendLock.Dispose();
+        _httpClient.Dispose();
+    }
+
+    public void Dispose()
+    {
+        DisposeAsync().AsTask().GetAwaiter().GetResult();
+    }
+}

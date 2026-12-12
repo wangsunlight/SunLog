@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <RootNamespace>SunLog.Bench</RootNamespace>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\SunLog.Core\SunLog.Core.csproj" />
+    <ProjectReference Include="..\..\src\SunLog.Storage.Sqlite\SunLog.Storage.Sqlite.csproj" />
+  </ItemGroup>
+</Project>

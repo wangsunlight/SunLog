@@ -1,0 +1,34 @@
+{
+  "name": "@sunlog/browser",
+  "version": "1.0.0",
+  "description": "Zero-dependency browser & Vue 3 SDK for SunLog error tracking, breadcrumbs, and frontend telemetry.",
+  "type": "module",
+  "main": "./dist/index.js",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "keywords": [
+    "sunlog",
+    "logging",
+    "error-tracking",
+    "vue3",
+    "observability"
+  ],
+  "license": "Apache-2.0",
+  "devDependencies": {
+    "typescript": "^5.8.2"
+  }
+}

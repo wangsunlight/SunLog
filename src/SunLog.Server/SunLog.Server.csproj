@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+  <PropertyGroup>
+    <RootNamespace>SunLog.Server</RootNamespace>
+    <AssemblyName>SunLog.Server</AssemblyName>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\SunLog.Core\SunLog.Core.csproj" />
+    <ProjectReference Include="..\SunLog.Pipeline\SunLog.Pipeline.csproj" />
+    <ProjectReference Include="..\SunLog.AI\SunLog.AI.csproj" />
+    <ProjectReference Include="..\SunLog.Storage.Sqlite\SunLog.Storage.Sqlite.csproj" />
+    <ProjectReference Include="..\SunLog.Storage.MySql\SunLog.Storage.MySql.csproj" />
+    <ProjectReference Include="..\SunLog.Storage.PostgreSql\SunLog.Storage.PostgreSql.csproj" />
+    <ProjectReference Include="..\SunLog.Storage.ClickHouse\SunLog.Storage.ClickHouse.csproj" />
+    <ProjectReference Include="..\SunLog.Storage.Doris\SunLog.Storage.Doris.csproj" />
+  </ItemGroup>
+</Project>

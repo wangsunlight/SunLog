@@ -1,0 +1,15 @@
+<Project>
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <LangVersion>latest</LangVersion>
+    <Deterministic>true</Deterministic>
+    <Company>SunLog</Company>
+    <Product>SunLog</Product>
+    <Version>0.1.0</Version>
+    <Authors>SunLog Contributors</Authors>
+    <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
+    <RepositoryUrl>https://github.com/wangsunlight/SunLog</RepositoryUrl>
+  </PropertyGroup>
+</Project>

@@ -1,0 +1,7 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <RootNamespace>SunLog.Sdk</RootNamespace>
+    <PackageId>SunLog.Sdk</PackageId>
+    <Description>High-performance, zero-dependency .NET client SDK for SunLog error tracking and structured logging.</Description>
+  </PropertyGroup>
+</Project>

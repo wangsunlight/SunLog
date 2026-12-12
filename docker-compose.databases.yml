@@ -1,0 +1,148 @@
+# =============================================================================
+# SunLog Multi-Database Production Profiles
+# Usage examples:
+#   PostgreSQL:  docker compose -f docker-compose.databases.yml --profile postgres up -d
+#   MySQL 8:     docker compose -f docker-compose.databases.yml --profile mysql up -d
+#   ClickHouse:  docker compose -f docker-compose.databases.yml --profile clickhouse up -d
+#   Apache Doris:docker compose -f docker-compose.databases.yml --profile doris up -d
+# =============================================================================
+
+services:
+  # ---------------------------------------------------------------------------
+  # Profile 1: PostgreSQL 16 (JSONB + GIN FTS + Binary COPY)
+  # ---------------------------------------------------------------------------
+  postgres:
+    image: postgres:16-alpine
+    profiles: ["postgres", "clickhouse"]
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: sunlog
+      POSTGRES_USER: sunlog
+      POSTGRES_PASSWORD: sunlog_change_me
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U sunlog -d sunlog"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  sunlog-postgres:
+    build: .
+    profiles: ["postgres"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "5100:5100"
+    environment:
+      SUNLOG_STORAGE_PROVIDER: postgres
+      SUNLOG_STORAGE_CONNECTION: "Host=postgres;Port=5432;Database=sunlog;Username=sunlog;Password=sunlog_change_me"
+    volumes:
+      - sunlog_wal:/app/data
+
+  # ---------------------------------------------------------------------------
+  # Profile 2: MySQL 8 (InnoDB + FULLTEXT + Multi-row Batch)
+  # ---------------------------------------------------------------------------
+  mysql:
+    image: mysql:8.4
+    profiles: ["mysql", "doris"]
+    restart: unless-stopped
+    environment:
+      MYSQL_DATABASE: sunlog
+      MYSQL_USER: sunlog
+      MYSQL_PASSWORD: sunlog_change_me
+      MYSQL_ROOT_PASSWORD: root_change_me
+    volumes:
+      - mysql_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-uroot", "-proot_change_me"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+
+  sunlog-mysql:
+    build: .
+    profiles: ["mysql"]
+    depends_on:
+      mysql:
+        condition: service_healthy
+    ports:
+      - "5100:5100"
+    environment:
+      SUNLOG_STORAGE_PROVIDER: mysql
+      SUNLOG_STORAGE_CONNECTION: "Server=mysql;Port=3306;Database=sunlog;Uid=sunlog;Pwd=sunlog_change_me;"
+    volumes:
+      - sunlog_wal:/app/data
+
+  # ---------------------------------------------------------------------------
+  # Profile 3: Hybrid PostgreSQL (Metadata) + ClickHouse (100M+/day OLAP Events)
+  # ---------------------------------------------------------------------------
+  clickhouse:
+    image: clickhouse/clickhouse-server:24.8-alpine
+    profiles: ["clickhouse"]
+    restart: unless-stopped
+    environment:
+      CLICKHOUSE_DB: sunlog
+      CLICKHOUSE_USER: default
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: 1
+    volumes:
+      - ch_data:/var/lib/clickhouse
+
+  sunlog-clickhouse:
+    build: .
+    profiles: ["clickhouse"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      clickhouse:
+        condition: service_started
+    ports:
+      - "5100:5100"
+    environment:
+      SUNLOG_STORAGE_PROVIDER: postgres
+      SUNLOG_STORAGE_CONNECTION: "Host=postgres;Port=5432;Database=sunlog;Username=sunlog;Password=sunlog_change_me"
+      SUNLOG_EVENT_PROVIDER: clickhouse
+      SUNLOG_EVENT_CONNECTION: "Host=clickhouse;Port=8123;Database=sunlog;Username=default;Password="
+      SUNLOG_CLICKHOUSE_DATABASE: sunlog
+    volumes:
+      - sunlog_wal:/app/data
+
+  # ---------------------------------------------------------------------------
+  # Profile 4: Hybrid MySQL (Metadata) + Apache Doris (Stream Load + Inverted Index)
+  # ---------------------------------------------------------------------------
+  doris:
+    image: apache/doris:2.1.6-all-in-one
+    profiles: ["doris"]
+    restart: unless-stopped
+    ports:
+      - "8030:8030"
+      - "9030:9030"
+
+  sunlog-doris:
+    build: .
+    profiles: ["doris"]
+    depends_on:
+      mysql:
+        condition: service_healthy
+      doris:
+        condition: service_started
+    ports:
+      - "5100:5100"
+    environment:
+      SUNLOG_STORAGE_PROVIDER: mysql
+      SUNLOG_STORAGE_CONNECTION: "Server=mysql;Port=3306;Database=sunlog;Uid=sunlog;Pwd=sunlog_change_me;"
+      SUNLOG_EVENT_PROVIDER: doris
+      SUNLOG_EVENT_CONNECTION: "Server=doris;Port=9030;Database=sunlog;Uid=root;Pwd=;"
+      SUNLOG_DORIS_STREAM_LOAD_URL: "http://doris:8030"
+      SUNLOG_DORIS_DATABASE: sunlog
+      SUNLOG_DORIS_USER: root
+      SUNLOG_DORIS_PASSWORD: ""
+    volumes:
+      - sunlog_wal:/app/data
+
+volumes:
+  pg_data:
+  mysql_data:
+  ch_data:
+  sunlog_wal:

@@ -1,0 +1,11 @@
+**/.git
+**/.vs
+**/.vscode
+**/bin
+**/obj
+**/node_modules
+**/data
+*.db
+*.db-wal
+*.db-shm
+*.log

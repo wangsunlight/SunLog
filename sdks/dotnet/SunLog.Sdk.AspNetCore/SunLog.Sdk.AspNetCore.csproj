@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <RootNamespace>SunLog.Sdk.AspNetCore</RootNamespace>
+    <PackageId>SunLog.Sdk.AspNetCore</PackageId>
+    <Description>One-line ASP.NET Core integration for SunLog (exception capture, ILogger sink, HTTP context &amp; TraceId enrichment).</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <ProjectReference Include="..\SunLog.Sdk\SunLog.Sdk.csproj" />
+  </ItemGroup>
+</Project>

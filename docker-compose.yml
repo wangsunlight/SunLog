@@ -1,0 +1,22 @@
+services:
+  sunlog:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ghcr.io/wangsunlight/sunlog:latest
+    container_name: sunlog
+    restart: unless-stopped
+    ports:
+      - "5100:5100"
+    environment:
+      # Default zero-config storage: SQLite WAL + FTS5
+      SUNLOG_STORAGE_PROVIDER: sqlite
+      SUNLOG_STORAGE_CONNECTION: "Data Source=/app/data/sunlog.db;Cache=Shared"
+      # Production security baseline (uncomment before exposing to public networks)
+      # SUNLOG_ADMIN_PASSWORD: "change_me_strong_password"
+      # SUNLOG_REQUIRE_API_KEY: "true"
+    volumes:
+      - sunlog_data:/app/data
+
+volumes:
+  sunlog_data:
