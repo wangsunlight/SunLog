@@ -29,9 +29,9 @@ app.UseRouting();
 app.UseCors();
 app.UseRateLimiter();
 app.UseMiddleware<SunLogAuthMiddleware>();
+app.UseMiddleware<SpaFallbackMiddleware>();
 
 app.MapControllers();
-app.MapFallbackToFile("{*path:nonfile:regex(^(?!api(?:/|$)|mcp(?:/|$)).*)}", "index.html");
 
 app.Run();
 

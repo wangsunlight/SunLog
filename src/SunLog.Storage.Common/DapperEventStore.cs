@@ -141,7 +141,9 @@ public abstract class DapperEventStore : ISunLogEventStore
                 }
                 else
                 {
-                    f.Add("(message LIKE @q ESCAPE '\\' OR exception_type LIKE @q ESCAPE '\\' OR service_name LIKE @q ESCAPE '\\' OR trace_id LIKE @q ESCAPE '\\' OR tags_json LIKE @q ESCAPE '\\')");
+                    // sunlog_events_fts.tags_text stores unescaped UTF-8 tags (including astral Emoji like 🔥🔥),
+                    // whereas System.Text.Json still escapes surrogate pairs (\ud83d\udd25) in tags_json.
+                    f.Add("(message LIKE @q ESCAPE '\\' OR exception_type LIKE @q ESCAPE '\\' OR service_name LIKE @q ESCAPE '\\' OR trace_id LIKE @q ESCAPE '\\' OR tags_json LIKE @q ESCAPE '\\' OR id IN (SELECT event_id FROM sunlog_events_fts WHERE tags_text LIKE @q ESCAPE '\\'))");
                     f.Parameters.Add("q", $"%{EscapeLike(term)}%");
                 }
                 break;
