@@ -78,6 +78,7 @@ public sealed class DiskWalBuffer
         foreach (var file in files)
         {
             var events = new List<LogEvent>();
+            var readFailed = false;
             try
             {
                 using var sr = new StreamReader(file, Encoding.UTF8);
@@ -97,12 +98,13 @@ public sealed class DiskWalBuffer
             }
             catch
             {
-                // Unreadable segment file: skip cleanly.
+                // Transient sharing violation / unreadable segment: do NOT delete!
+                readFailed = true;
             }
 
             if (events.Count > 0)
                 results.Add((file, events));
-            else
+            else if (!readFailed)
                 CommitSegment(file);
         }
 

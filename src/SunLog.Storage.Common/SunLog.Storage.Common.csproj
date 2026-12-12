@@ -1,0 +1,6 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <ItemGroup>
+    <PackageReference Include="Dapper" />
+    <ProjectReference Include="..\SunLog.Core\SunLog.Core.csproj" />
+  </ItemGroup>
+</Project>

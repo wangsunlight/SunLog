@@ -1,0 +1,156 @@
+using Microsoft.AspNetCore.Mvc;
+using SunLog.Core.Models;
+using SunLog.Core.Stacking;
+using SunLog.Core.Storage;
+using SunLog.Server.Contracts;
+
+namespace SunLog.Server.Controllers;
+
+[Route("api/issues")]
+public sealed class IssuesController(
+    ISunLogMetadataStore meta,
+    ISunLogEventStore events,
+    SourceMapSymbolicator symbolicator) : SunLogControllerBase
+{
+    [HttpGet]
+    public async Task<IActionResult> ListIssues(
+        [FromQuery] string? projectId,
+        [FromQuery] string? status,
+        [FromQuery] bool? activeOnly,
+        [FromQuery] string? serviceName,
+        [FromQuery] string? environment,
+        [FromQuery] string? search,
+        [FromQuery] string? sortBy,
+        [FromQuery] int? page,
+        [FromQuery] int? pageSize,
+        CancellationToken ct)
+    {
+        var (allowed, effectivePid, allowedSet) = ResolveProjectScope(projectId);
+        if (!allowed) return ForbiddenJson();
+        if (allowedSet is { Count: 0 })
+            return Ok(new PagedResult<IssueStack>([], 0, 1, pageSize ?? 30));
+
+        IssueStatus? parsedStatus = Enum.TryParse<IssueStatus>(status, true, out var st) ? st : null;
+        var res = await meta.QueryStacksAsync(new StackQuery
+        {
+            ProjectId = effectivePid,
+            AllowedProjectIds = effectivePid is null ? allowedSet : null,
+            Status = parsedStatus,
+            ActiveOnly = activeOnly == true,
+            ServiceName = serviceName,
+            Environment = environment,
+            Search = search,
+            SortBy = string.IsNullOrWhiteSpace(sortBy) ? "last_seen" : sortBy,
+            Page = Math.Max(1, page ?? 1),
+            PageSize = Math.Clamp(pageSize ?? 30, 1, 100)
+        }, ct);
+
+        return Ok(res);
+    }
+
+    [HttpGet("{id}")]
+    public async Task<IActionResult> GetIssueDetail(string id, [FromQuery] string? projectId, CancellationToken ct)
+    {
+        var stack = await meta.GetStackAsync(id, ct);
+        if (stack is null) return NotFound();
+
+        if (!CanAccessProject(stack.ProjectId))
+            return ForbiddenJson();
+
+        if (!string.IsNullOrWhiteSpace(projectId) && !string.Equals(stack.ProjectId, projectId, StringComparison.OrdinalIgnoreCase))
+            return NotFound();
+
+        LogEvent? sample = null;
+        if (!string.IsNullOrWhiteSpace(stack.SampleEventId))
+            sample = await events.GetEventAsync(stack.SampleEventId, ct);
+
+        if (sample is not null && !string.Equals(sample.ProjectId, stack.ProjectId, StringComparison.OrdinalIgnoreCase))
+            sample = null;
+
+        var recent = await events.QueryEventsAsync(new EventQuery
+        {
+            ProjectId = stack.ProjectId,
+            StackHash = stack.StackHash,
+            Page = 1,
+            PageSize = 15
+        }, ct);
+
+        sample ??= recent.Items.FirstOrDefault();
+        if (sample is not null)
+            sample = symbolicator.SymbolicateEvent(sample);
+
+        IReadOnlyList<LogEvent> traceEvents = [];
+        if (!string.IsNullOrWhiteSpace(sample?.TraceId))
+        {
+            var tr = await events.QueryEventsAsync(new EventQuery
+            {
+                ProjectId = stack.ProjectId,
+                TraceId = sample.TraceId,
+                Page = 1,
+                PageSize = 50
+            }, ct);
+            traceEvents = tr.Items.OrderBy(e => e.Timestamp).ToList();
+        }
+
+        return Ok(new
+        {
+            issue = stack,
+            sampleEvent = sample,
+            recentEvents = recent.Items,
+            traceEvents
+        });
+    }
+
+    [HttpPatch("{id}/status")]
+    public async Task<IActionResult> UpdateStatus(
+        string id,
+        [FromQuery] string? projectId,
+        [FromBody] UpdateIssueStatusRequest? body,
+        CancellationToken ct)
+    {
+        if (!CanWriteIssues) return ForbiddenJson();
+        if (body is null || !Enum.IsDefined(body.Status))
+            return BadRequest(new { error = "无效的状态更新请求" });
+
+        var existing = await meta.GetStackAsync(id, ct);
+        if (existing is null) return NotFound();
+        if (!CanAccessProject(existing.ProjectId))
+            return ForbiddenJson();
+        if (!string.IsNullOrWhiteSpace(projectId) && !string.Equals(existing.ProjectId, projectId, StringComparison.OrdinalIgnoreCase))
+            return NotFound();
+
+        var fixedVer = body.Status == IssueStatus.Fixed
+            ? (string.IsNullOrWhiteSpace(body.FixedInRelease) ? existing.LastRelease : body.FixedInRelease.Trim())
+            : null;
+        await meta.UpdateStackStatusAsync(id, body.Status, fixedVer, ct);
+        var updated = await meta.GetStackAsync(id, ct);
+        return Ok(updated);
+    }
+
+    [HttpPost("bulk-status")]
+    public async Task<IActionResult> BulkUpdateStatus([FromBody] BulkIssueStatusRequest? body, CancellationToken ct)
+    {
+        if (!CanWriteIssues) return ForbiddenJson();
+        if (body is null || !Enum.IsDefined(body.Status))
+            return BadRequest(new { error = "无效的批量状态请求" });
+
+        if (body.Ids is null || body.Ids.Count == 0)
+            return BadRequest(new { error = "请至少选择一条异常" });
+
+        var updated = 0;
+        foreach (var id in body.Ids.Take(100))
+        {
+            var existing = await meta.GetStackAsync(id, ct);
+            if (existing is null || !CanAccessProject(existing.ProjectId))
+                continue;
+            if (!string.IsNullOrWhiteSpace(body.ProjectId) && !string.Equals(existing.ProjectId, body.ProjectId, StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            var fixedVer = body.Status == IssueStatus.Fixed ? (body.FixedInRelease ?? existing.LastRelease) : null;
+            await meta.UpdateStackStatusAsync(id, body.Status, fixedVer, ct);
+            updated++;
+        }
+
+        return Ok(new { updated, status = body.Status });
+    }
+}

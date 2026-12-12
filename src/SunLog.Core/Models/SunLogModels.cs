@@ -33,6 +33,43 @@ public enum AlertTriggerType
     SpikeRate = 2
 }
 
+public enum UserRole
+{
+    Viewer = 0,
+    Developer = 1,
+    Admin = 2
+}
+
+public sealed record UserAccount
+{
+    public string Id { get; init; } = $"usr-{Guid.NewGuid():N}"[..12];
+    public string Username { get; init; } = string.Empty;
+    public string DisplayName { get; init; } = string.Empty;
+    public string? Email { get; init; }
+    public string PasswordHash { get; init; } = string.Empty;
+    public UserRole Role { get; init; } = UserRole.Developer;
+    public bool Enabled { get; init; } = true;
+    public List<string> ProjectIds { get; init; } = [];
+    public DateTimeOffset CreatedAt { get; init; } = DateTimeOffset.UtcNow;
+    public DateTimeOffset? LastLoginAt { get; init; }
+
+    public UserProfile ToProfile() => new(
+        Id, Username, DisplayName, Email, Role, Enabled, ProjectIds, CreatedAt, LastLoginAt);
+}
+
+public sealed record UserProfile(
+    string Id,
+    string Username,
+    string DisplayName,
+    string? Email,
+    UserRole Role,
+    bool Enabled,
+    List<string> ProjectIds,
+    DateTimeOffset CreatedAt,
+    DateTimeOffset? LastLoginAt,
+    bool HasMcpToken = false
+);
+
 public sealed record ProjectInfo
 {
     public string Id { get; init; } = Guid.NewGuid().ToString("N")[..12];
@@ -164,6 +201,8 @@ public sealed record AlertRule
 public sealed record EventQuery
 {
     public string? ProjectId { get; init; }
+    /// <summary>Optional RBAC project scope pushed down into SQL (empty collection = no access).</summary>
+    public IReadOnlyCollection<string>? AllowedProjectIds { get; init; }
     public LogEventLevel? MinLevel { get; init; }
     public LogEventLevel? ExactLevel { get; init; }
     public LogEventType? EventType { get; init; }
@@ -181,7 +220,11 @@ public sealed record EventQuery
 public sealed record StackQuery
 {
     public string? ProjectId { get; init; }
+    /// <summary>Optional RBAC project scope pushed down into SQL (empty collection = no access).</summary>
+    public IReadOnlyCollection<string>? AllowedProjectIds { get; init; }
     public IssueStatus? Status { get; init; }
+    /// <summary>When true and Status is null, returns only unresolved active issues (Open + Regressed).</summary>
+    public bool ActiveOnly { get; init; }
     public string? ServiceName { get; init; }
     public string? Environment { get; init; }
     public string? Search { get; init; }
@@ -193,6 +236,8 @@ public sealed record StackQuery
 public sealed record HistogramQuery
 {
     public string? ProjectId { get; init; }
+    /// <summary>Optional RBAC project scope pushed down into SQL (empty collection = no access).</summary>
+    public IReadOnlyCollection<string>? AllowedProjectIds { get; init; }
     public DateTimeOffset FromUtc { get; init; } = DateTimeOffset.UtcNow.AddHours(-24);
     public DateTimeOffset ToUtc { get; init; } = DateTimeOffset.UtcNow;
     public int BucketMinutes { get; init; } = 60;
@@ -255,11 +300,15 @@ public sealed record SunLogPipelineOptions
 
 public sealed record SunLogSecurityOptions
 {
-    /// <summary>Optional admin password protecting console APIs and /mcp. Empty = zero-config local open mode.</summary>
-    public string? AdminPassword { get; init; }
+    /// <summary>Initial password for the seeded 'admin' account on first boot (default: admin123).</summary>
+    public string InitialAdminPassword { get; init; } = "admin123";
+    /// <summary>Optional signing secret for auth tokens (auto-derived if empty).</summary>
+    public string? TokenSecret { get; init; }
+    /// <summary>Disable console login requirement (for local unauthenticated dev/testing only; default false).</summary>
+    public bool DisableAuth { get; init; }
     /// <summary>When true, rejects ingestion requests without a valid project API key.</summary>
     public bool RequireApiKey { get; init; }
-    /// <summary>Optional comma-separated CORS origins for console APIs (default "*" for ingestion compatibility).</summary>
+    /// <summary>Optional comma-separated CORS origins for console APIs.</summary>
     public string? AllowedOrigins { get; init; }
     /// <summary>Max request payload bytes accepted by ingestion endpoints (default 4 MB).</summary>
     public long MaxIngestPayloadBytes { get; init; } = 4 * 1024 * 1024;
@@ -267,4 +316,41 @@ public sealed record SunLogSecurityOptions
     public int IngestRateLimitPerMinute { get; init; } = 6000;
     /// <summary>Directory storing uploaded frontend SourceMap (.map) files.</summary>
     public string SourceMapDirectory { get; init; } = "data/sourcemaps";
+    /// <summary>Allow alert webhooks to target loopback/private RFC1918 hosts (default false for SSRF defense).</summary>
+    public bool AllowPrivateAlertWebhooks { get; init; }
+    /// <summary>Per-IP login rate limit per minute to mitigate brute-force and PBKDF2 CPU DoS.</summary>
+    public int LoginRateLimitPerMinute { get; init; } = 20;
+    /// <summary>Max concurrent Live Tail SSE connections allowed server-wide.</summary>
+    public int MaxLiveTailSubscribers { get; init; } = 128;
+    /// <summary>Comma-separated trusted reverse proxy IPs/CIDRs (or "*" to trust any proxy) for X-Forwarded-For/Proto.</summary>
+    public string? TrustedProxies { get; init; }
+}
+
+/// <summary>
+/// Per-user personal MCP credential bound to a single SunLog user account.
+/// Only the SHA-256 hash and display prefix are persisted; plaintext is returned once on creation.
+/// </summary>
+public sealed record UserMcpToken
+{
+    public string Id { get; init; } = $"mcp-{Guid.NewGuid():N}"[..16];
+    public string UserId { get; init; } = string.Empty;
+    public string Name { get; init; } = "个人 MCP 凭证";
+    public string TokenHash { get; init; } = string.Empty;
+    public string TokenPrefix { get; init; } = string.Empty;
+    public DateTimeOffset CreatedAt { get; init; } = DateTimeOffset.UtcNow;
+    public DateTimeOffset? LastUsedAt { get; init; }
+
+    public UserMcpTokenSummary ToSummary() => new(true, Id, Name, TokenPrefix, CreatedAt, LastUsedAt);
+}
+
+public sealed record UserMcpTokenSummary(
+    bool HasToken,
+    string? Id,
+    string? Name,
+    string? TokenPrefix,
+    DateTimeOffset? CreatedAt,
+    DateTimeOffset? LastUsedAt
+)
+{
+    public static UserMcpTokenSummary Empty { get; } = new(false, null, null, null, null, null);
 }

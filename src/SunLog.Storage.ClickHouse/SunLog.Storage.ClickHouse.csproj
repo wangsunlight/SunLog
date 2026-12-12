@@ -4,6 +4,7 @@
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="ClickHouse.Client" />
-    <ProjectReference Include="..\SunLog.Core\SunLog.Core.csproj" />
+    <PackageReference Include="Dapper" />
+    <ProjectReference Include="..\SunLog.Storage.Common\SunLog.Storage.Common.csproj" />
   </ItemGroup>
 </Project>

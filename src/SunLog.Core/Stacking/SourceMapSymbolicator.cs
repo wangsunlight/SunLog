@@ -20,14 +20,19 @@ public sealed record SourceMapArtifactInfo(
 /// </summary>
 public sealed class SourceMapSymbolicator
 {
+    private const int MaxCachedMaps = 128;
     private static readonly int[] Base64Lookup = BuildBase64Lookup();
 
     private readonly string _rootDir;
+    private readonly string _rootFullPath;
     private readonly ConcurrentDictionary<string, ParsedSourceMap?> _cache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentQueue<string> _cacheOrder = new();
 
     public SourceMapSymbolicator(string rootDirectory = "data/sourcemaps")
     {
         _rootDir = string.IsNullOrWhiteSpace(rootDirectory) ? "data/sourcemaps" : rootDirectory;
+        _rootFullPath = Path.GetFullPath(_rootDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+            + Path.DirectorySeparatorChar;
     }
 
     public async Task<SourceMapArtifactInfo> SaveAsync(
@@ -47,15 +52,37 @@ public sealed class SourceMapSymbolicator
         if (!safeFile.EndsWith(".map", StringComparison.OrdinalIgnoreCase))
             safeFile += ".map";
 
-        var dir = Path.Combine(_rootDir, safeProj, safeRel);
+        var dir = ResolveSafePath(_rootDir, safeProj, safeRel);
         Directory.CreateDirectory(dir);
-        var fullPath = Path.Combine(dir, safeFile);
+        var fullPath = ResolveSafePath(dir, safeFile);
 
         await File.WriteAllTextAsync(fullPath, mapJsonContent, Encoding.UTF8, ct);
-        _cache[fullPath] = parsed;
+        PutCache(fullPath, parsed);
 
         var fi = new FileInfo(fullPath);
         return new SourceMapArtifactInfo(projectId, release, safeFile, fi.Length, fi.LastWriteTimeUtc);
+    }
+
+    public void DeleteProjectMaps(string projectId)
+    {
+        if (string.IsNullOrWhiteSpace(projectId)) return;
+        try
+        {
+            var projDir = ResolveSafePath(_rootDir, SanitizeSegment(projectId));
+            if (Directory.Exists(projDir))
+                Directory.Delete(projDir, recursive: true);
+
+            var prefix = projDir.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+            foreach (var key in _cache.Keys)
+            {
+                if (key.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                    _cache.TryRemove(key, out _);
+            }
+        }
+        catch
+        {
+            // Ignore cleanup errors
+        }
     }
 
     public List<SourceMapArtifactInfo> ListArtifacts(string? projectId = null)
@@ -117,14 +144,15 @@ public sealed class SourceMapSymbolicator
         if (string.IsNullOrWhiteSpace(baseName)) return null;
 
         var safeFile = SanitizeFileName(baseName.EndsWith(".map", StringComparison.OrdinalIgnoreCase) ? baseName : baseName + ".map");
-        var path = Path.Combine(_rootDir, SanitizeSegment(projectId), SanitizeSegment(release), safeFile);
+        var path = ResolveSafePath(_rootDir, SanitizeSegment(projectId), SanitizeSegment(release), safeFile);
         if (!File.Exists(path)) return null;
 
-        var map = _cache.GetOrAdd(path, p =>
+        if (!_cache.TryGetValue(path, out var map))
         {
-            try { return ParseSourceMap(File.ReadAllText(p, Encoding.UTF8)); }
-            catch { return null; }
-        });
+            try { map = ParseSourceMap(File.ReadAllText(path, Encoding.UTF8)); }
+            catch { map = null; }
+            PutCache(path, map);
+        }
 
         if (map is null) return null;
 
@@ -282,12 +310,35 @@ public sealed class SourceMapSymbolicator
         return slash >= 0 ? clean[(slash + 1)..] : clean;
     }
 
+    private void PutCache(string path, ParsedSourceMap? map)
+    {
+        if (_cache.TryAdd(path, map))
+        {
+            _cacheOrder.Enqueue(path);
+            while (_cache.Count > MaxCachedMaps && _cacheOrder.TryDequeue(out var oldest))
+                _cache.TryRemove(oldest, out _);
+        }
+        else
+        {
+            _cache[path] = map;
+        }
+    }
+
+    private string ResolveSafePath(params string[] segments)
+    {
+        var combined = Path.GetFullPath(Path.Combine(segments));
+        if (!combined.StartsWith(_rootFullPath, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("Invalid SourceMap path outside configured root directory.");
+        return combined;
+    }
+
     private static string SanitizeSegment(string s)
     {
         var sb = new StringBuilder(s.Length);
         foreach (var c in s)
             sb.Append(char.IsLetterOrDigit(c) || c is '-' or '_' or '.' ? c : '_');
-        return sb.Length == 0 ? "default" : sb.ToString().Replace("..", "_");
+        var cleaned = sb.ToString().Replace("..", "_").Trim('.');
+        return string.IsNullOrWhiteSpace(cleaned) ? "default" : cleaned;
     }
 
     private static string SanitizeFileName(string name)

@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Net.Http.Json;
 using Microsoft.Extensions.Logging;
 using SunLog.Core.Models;
+using SunLog.Core.Security;
 using SunLog.Core.Storage;
 
 namespace SunLog.Pipeline;
@@ -10,23 +11,32 @@ public sealed record AlertDispatchResult(bool Success, int StatusCode, string Me
 
 /// <summary>
 /// Intelligent alert engine supporting FirstSeen, Regression, and sliding-window SpikeRate triggers
-/// with atomic in-memory + persistent cooldown deduplication (zero alert storms even within burst batches)
+/// with atomic in-memory + persistent cooldown deduplication, bounded memory pruning, SSRF protection,
 /// and native Feishu / DingTalk / WeCom / Slack / Webhook formatters.
 /// </summary>
 public sealed class AlertEngine
 {
+    private const int MaxTrackedKeys = 10_000;
+
     private readonly ISunLogMetadataStore _metadataStore;
     private readonly HttpClient _httpClient;
     private readonly ILogger<AlertEngine> _logger;
+    private readonly bool _allowPrivateWebhooks;
     private readonly ConcurrentDictionary<string, ConcurrentQueue<DateTimeOffset>> _spikeWindows = new();
     private readonly ConcurrentDictionary<string, DateTimeOffset> _cooldownMemory = new();
     private readonly object _cooldownGate = new();
+    private DateTimeOffset _lastPruneUtc = DateTimeOffset.UtcNow;
 
-    public AlertEngine(ISunLogMetadataStore metadataStore, HttpClient httpClient, ILogger<AlertEngine> logger)
+    public AlertEngine(
+        ISunLogMetadataStore metadataStore,
+        HttpClient httpClient,
+        ILogger<AlertEngine> logger,
+        bool allowPrivateWebhooks = false)
     {
         _metadataStore = metadataStore;
         _httpClient = httpClient;
         _logger = logger;
+        _allowPrivateWebhooks = allowPrivateWebhooks;
     }
 
     public async Task EvaluateAsync(IReadOnlyList<StackUpsertResult> upserts, CancellationToken ct = default)
@@ -48,13 +58,11 @@ public sealed class AlertEngine
         if (enabledRules.Count == 0) return;
 
         var now = DateTimeOffset.UtcNow;
+        MaybePruneMemory(now);
 
         foreach (var upsert in upserts)
         {
             var stack = upsert.Stack;
-            var windowKey = $"{stack.ProjectId}:{stack.StackHash}";
-            var queue = _spikeWindows.GetOrAdd(windowKey, _ => new ConcurrentQueue<DateTimeOffset>());
-            queue.Enqueue(now);
 
             foreach (var rule in enabledRules)
             {
@@ -77,6 +85,11 @@ public sealed class AlertEngine
                         break;
 
                     case AlertTriggerType.SpikeRate:
+                        // Keyed per rule + project + stack so independent window lengths never corrupt each other
+                        var windowKey = $"{rule.Id}:{stack.ProjectId}:{stack.StackHash}";
+                        var queue = _spikeWindows.GetOrAdd(windowKey, _ => new ConcurrentQueue<DateTimeOffset>());
+                        queue.Enqueue(now);
+
                         var cutoff = now.AddMinutes(-Math.Max(1, rule.WindowMinutes));
                         while (queue.TryPeek(out var oldest) && oldest < cutoff)
                             queue.TryDequeue(out _);
@@ -104,7 +117,7 @@ public sealed class AlertEngine
     private bool TryReserveCooldownSlot(AlertRule rule, IssueStack stack, DateTimeOffset now)
     {
         var cooldown = TimeSpan.FromMinutes(Math.Max(1, rule.CooldownMinutes));
-        // Track cooldown at both rule+stack granularity AND honor rule-level persisted LastTriggeredAt on cold boot
+        // Scope cooldown per (ruleId, projectId, stackHash) so one FirstSeen/Regression never silences distinct errors
         var key = $"{rule.Id}:{stack.ProjectId}:{stack.StackHash}";
 
         lock (_cooldownGate)
@@ -112,22 +125,50 @@ public sealed class AlertEngine
             if (_cooldownMemory.TryGetValue(key, out var lastMem) && (now - lastMem) < cooldown)
                 return false;
 
-            if (_cooldownMemory.TryGetValue(rule.Id, out var lastRuleMem) && (now - lastRuleMem) < cooldown)
+            // For SpikeRate rules, also honor persisted rule.LastTriggeredAt on cold restart
+            if (rule.TriggerType == AlertTriggerType.SpikeRate
+                && rule.LastTriggeredAt.HasValue
+                && (now - rule.LastTriggeredAt.Value) < cooldown)
+            {
                 return false;
-
-            if (rule.LastTriggeredAt.HasValue && (now - rule.LastTriggeredAt.Value) < cooldown)
-                return false;
+            }
 
             _cooldownMemory[key] = now;
-            _cooldownMemory[rule.Id] = now;
             return true;
+        }
+    }
+
+    private void MaybePruneMemory(DateTimeOffset now)
+    {
+        if ((now - _lastPruneUtc).TotalMinutes < 10 && _spikeWindows.Count < MaxTrackedKeys && _cooldownMemory.Count < MaxTrackedKeys)
+            return;
+
+        _lastPruneUtc = now;
+        var expiry = now.AddHours(-6);
+
+        foreach (var kvp in _spikeWindows)
+        {
+            while (kvp.Value.TryPeek(out var ts) && ts < expiry)
+                kvp.Value.TryDequeue(out _);
+            if (kvp.Value.IsEmpty)
+                _spikeWindows.TryRemove(kvp.Key, out _);
+        }
+
+        lock (_cooldownGate)
+        {
+            foreach (var kvp in _cooldownMemory)
+            {
+                if (kvp.Value < expiry)
+                    _cooldownMemory.TryRemove(kvp.Key, out _);
+            }
         }
     }
 
     public async Task<AlertDispatchResult> SendTestAlertAsync(AlertRule rule, CancellationToken ct = default)
     {
-        if (string.IsNullOrWhiteSpace(rule.WebhookUrl))
-            return new AlertDispatchResult(false, 0, "Webhook URL 不能为空");
+        var (ok, err) = AlertWebhookGuard.ValidateUrlFormat(rule.WebhookUrl, _allowPrivateWebhooks);
+        if (!ok)
+            return new AlertDispatchResult(false, 0, err ?? "Webhook URL 无效");
 
         var sampleStack = new IssueStack
         {
@@ -160,6 +201,10 @@ public sealed class AlertEngine
 
     private async Task<AlertDispatchResult> DispatchAsync(AlertRule rule, IssueStack stack, string reason, CancellationToken ct)
     {
+        var (valid, err) = AlertWebhookGuard.ValidateUrlFormat(rule.WebhookUrl, _allowPrivateWebhooks);
+        if (!valid)
+            return new AlertDispatchResult(false, 0, err ?? "Webhook URL 未通过安全校验");
+
         var text = $"[SunLog 告警] {rule.Name}\n原因: {reason}\n服务: {stack.ServiceName} ({stack.Environment})\n异常: {stack.Title}\n定位: {stack.Culprit}\n累计次数: {stack.TotalOccurrences} | 版本: {stack.LastRelease}";
 
         object payload = rule.ChannelType.ToLowerInvariant() switch
@@ -217,11 +262,17 @@ public sealed class AlertEngine
         {
             using var resp = await _httpClient.PostAsJsonAsync(rule.WebhookUrl, payload, ct);
             var ok = resp.IsSuccessStatusCode;
-            return new AlertDispatchResult(ok, (int)resp.StatusCode, ok ? "告警推送成功" : $"目标返回 HTTP {(int)resp.StatusCode}");
+            return new AlertDispatchResult(ok, (int)resp.StatusCode, ok ? "告警推送成功" : $"目标 Webhook 返回非成功状态 (HTTP {(int)resp.StatusCode})");
+        }
+        catch (InvalidOperationException ex)
+        {
+            _logger.LogWarning(ex, "Alert webhook blocked by SSRF guard for rule {RuleId}", rule.Id);
+            return new AlertDispatchResult(false, 0, ex.Message);
         }
         catch (Exception ex)
         {
-            return new AlertDispatchResult(false, 0, $"推送失败: {ex.Message}");
+            _logger.LogWarning(ex, "Alert webhook request failed for rule {RuleId}", rule.Id);
+            return new AlertDispatchResult(false, 0, "告警目标连接超时或不可达，请检查 Webhook 地址与网络策略");
         }
     }
 }

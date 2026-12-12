@@ -88,8 +88,10 @@ public sealed partial class StackFingerprintEngine
         {
             if (frames.Count >= 40) break;
 
-            // V8 / Chrome / Firefox JS stack line: "at handleCheckout (https://app.com/assets/cart.js:84:15)"
+            // V8 / Chrome JS stack line: "at [async] handleCheckout (https://app.com/assets/cart.js:84:15)"
             var jsMatch = JsFrameRegex().Match(line);
+            if (!jsMatch.Success)
+                jsMatch = FirefoxSafariFrameRegex().Match(line);
             if (jsMatch.Success)
             {
                 var fn = jsMatch.Groups["fn"].Success && !string.IsNullOrWhiteSpace(jsMatch.Groups["fn"].Value)
@@ -179,8 +181,11 @@ public sealed partial class StackFingerprintEngine
     [GeneratedRegex(@"^(?:at|在)\s+(?<fn>.+?)(?:\s+(?:in|位置)\s+(?<file>.+?):(?:line|行号)\s+(?<line>\d+))?$", RegexOptions.Compiled)]
     private static partial Regex DotNetFrameRegex();
 
-    [GeneratedRegex(@"^at\s+(?:(?<fn>[^\s(]+)\s+\()?(?<file>[^\s)]+):(?<line>\d+):(?<col>\d+)\)?$", RegexOptions.Compiled)]
+    [GeneratedRegex(@"^at\s+(?:async\s+)?(?:(?<fn>[^\s(]+)\s+\()?(?<file>[^\s)]+):(?<line>\d+):(?<col>\d+)\)?$", RegexOptions.Compiled)]
     private static partial Regex JsFrameRegex();
+
+    [GeneratedRegex(@"^(?<fn>[^@\s]*)@(?<file>[^\s]+):(?<line>\d+):(?<col>\d+)$", RegexOptions.Compiled)]
+    private static partial Regex FirefoxSafariFrameRegex();
 
     [GeneratedRegex(@"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b", RegexOptions.Compiled)]
     private static partial Regex GuidRegex();

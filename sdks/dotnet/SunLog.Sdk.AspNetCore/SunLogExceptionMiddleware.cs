@@ -50,6 +50,7 @@ public sealed class SunLogExceptionMiddleware
                 userId: ExtractUserId(context),
                 userEmail: context.User?.FindFirstValue(ClaimTypes.Email),
                 durationMs: sw.Elapsed.TotalMilliseconds);
+            try { ex.Data["SunLog.Captured"] = true; } catch { }
             throw;
         }
     }
@@ -62,10 +63,14 @@ public sealed class SunLogExceptionMiddleware
             if (h.Key.Equals("Host", StringComparison.OrdinalIgnoreCase)
                 || h.Key.Equals("User-Agent", StringComparison.OrdinalIgnoreCase)
                 || h.Key.Equals("Content-Type", StringComparison.OrdinalIgnoreCase)
-                || h.Key.Equals("X-Request-Id", StringComparison.OrdinalIgnoreCase)
-                || h.Key.Equals("Authorization", StringComparison.OrdinalIgnoreCase))
+                || h.Key.Equals("X-Request-Id", StringComparison.OrdinalIgnoreCase))
             {
                 headers[h.Key] = h.Value.ToString();
+            }
+            else if (h.Key.Equals("Authorization", StringComparison.OrdinalIgnoreCase))
+            {
+                // Never ship raw Authorization credentials over the wire from client SDK
+                headers[h.Key] = "[REDACTED]";
             }
         }
 

@@ -1,26 +1,27 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
+import { toast } from 'vue-sonner';
+import { ArrowRight, ChevronRight, RefreshCw, Zap } from 'lucide-vue-next';
 import {
-  Activity,
-  AlertTriangle,
-  Flame,
-  RefreshCw,
-  Sparkles,
-  Users,
-  ArrowUpRight,
-  Database,
-  BarChart3,
-  TrendingUp,
-  Server
-} from 'lucide-vue-next';
-import { api, formatRelativeTime, type DashboardStats, type HistogramBucket, type IssueStack } from '@/api';
+  api,
+  formatRelativeTime,
+  isUnauthorizedError,
+  type DashboardStats,
+  type HistogramBucket,
+  type IssueStack
+} from '@/api';
 import TrafficChart from '@/components/TrafficChart.vue';
 import SparklineSvg from '@/components/SparklineSvg.vue';
-import { useToast } from '@/composables/useToast';
+import UiCard from '@/components/ui/UiCard.vue';
+import UiBadge from '@/components/ui/UiBadge.vue';
+import UiButton from '@/components/ui/UiButton.vue';
+import UiSegmented from '@/components/ui/UiSegmented.vue';
+import UiSelect from '@/components/ui/UiSelect.vue';
 
 const props = defineProps<{
   projectId: string;
   refreshTrigger: number;
+  canWrite: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -29,22 +30,32 @@ const emit = defineEmits<{
   (e: 'simulate'): void;
 }>();
 
-const toast = useToast();
-const hours = ref(24);
-const chartMode = ref<'bar' | 'area'>('bar');
-const autoRefreshSec = ref<number>(0);
-const loading = ref(false);
-const lastUpdated = ref('');
-let pollTimer: ReturnType<typeof setInterval> | null = null;
-
 const stats = ref<DashboardStats | null>(null);
 const buckets = shallowRef<HistogramBucket[]>([]);
 const topIssues = shallowRef<IssueStack[]>([]);
+const hours = ref<number>(24);
+const chartMode = ref<'bar' | 'area'>('bar');
+const autoRefreshSec = ref<number>(0);
+const loading = ref(false);
+const lastUpdated = ref<string>('');
+let timer: number | null = null;
+let loadSeq = 0;
 
-const timeOptions = [
-  { label: '近 6h', value: 6, bucket: 15 },
-  { label: '近 24h', value: 24, bucket: 60 },
-  { label: '近 7d', value: 168, bucket: 360 }
+const modeSegments = [
+  { label: '堆叠柱状', value: 'bar' },
+  { label: '趋势面积', value: 'area' }
+];
+
+const timeSegments = [
+  { label: '近 6h', value: 6 },
+  { label: '近 24h', value: 24 },
+  { label: '近 7d', value: 168 }
+];
+
+const refreshOptions = [
+  { label: '手动刷新', value: 0 },
+  { label: '每 10 秒刷新', value: 10 },
+  { label: '每 30 秒刷新', value: 30 }
 ];
 
 const totalSpark = computed(() => buckets.value.slice(-14).map((b) => b.totalCount));
@@ -62,475 +73,288 @@ const serviceBreakdown = computed(() => {
   }
   const list = Array.from(map.values()).sort((a, b) => b.occurrences - a.occurrences);
   const maxOcc = Math.max(...list.map((x) => x.occurrences), 1);
-  return list.map((x) => ({ ...x, pct: Math.max(10, Math.round((x.occurrences / maxOcc) * 100)) }));
+  return list.map((x) => ({ ...x, pct: Math.max(8, Math.round((x.occurrences / maxOcc) * 100)) }));
 });
 
-const maxIssueOccurrences = computed(() =>
-  Math.max(...topIssues.value.map((i) => i.totalOccurrences), 1)
-);
+function bucketForHours(h: number) {
+  if (h <= 6) return 15;
+  if (h <= 24) return 60;
+  return 360;
+}
 
 async function loadData() {
+  const seq = ++loadSeq;
   loading.value = true;
   try {
     const pid = props.projectId || undefined;
-    const activeOpt = timeOptions.find((o) => o.value === hours.value) ?? timeOptions[1];
-    const [d, h, issues] = await Promise.all([
+    const [d, h, iss] = await Promise.all([
       api.getDashboard(pid, hours.value),
-      api.getHistogram(pid, hours.value, activeOpt.bucket),
+      api.getHistogram(pid, hours.value, bucketForHours(hours.value)),
       api.getIssues({ projectId: pid, sortBy: 'occurrences', pageSize: 10 })
     ]);
+    if (seq !== loadSeq) return;
     stats.value = d;
     buckets.value = h;
-    topIssues.value = issues.items;
+    topIssues.value = iss.items;
     const now = new Date();
-    lastUpdated.value = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}:${String(now.getSeconds()).padStart(2, '0')}`;
+    lastUpdated.value = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
   } catch (err) {
-    toast.error(`加载总览数据失败: ${err instanceof Error ? err.message : String(err)}`);
+    if (seq !== loadSeq || isUnauthorizedError(err)) return;
+    toast.error(`加载仪表盘失败: ${err instanceof Error ? err.message : String(err)}`);
   } finally {
-    loading.value = false;
+    if (seq === loadSeq) loading.value = false;
   }
 }
 
-function syncAutoRefresh() {
-  if (pollTimer !== null) {
-    clearInterval(pollTimer);
-    pollTimer = null;
+function resetAutoRefresh() {
+  if (timer) {
+    window.clearInterval(timer);
+    timer = null;
   }
   if (autoRefreshSec.value > 0) {
-    pollTimer = setInterval(() => {
-      if (typeof document !== 'undefined' && document.hidden) return;
-      if (!loading.value) loadData();
-    }, autoRefreshSec.value * 1000);
+    timer = window.setInterval(loadData, autoRefreshSec.value * 1000);
   }
 }
 
-watch(autoRefreshSec, syncAutoRefresh);
+function statusMeta(s: string): { text: string; variant: 'violet' | 'emerald' | 'muted' | 'rose' } {
+  switch (s) {
+    case 'regressed': return { text: '已回归', variant: 'violet' };
+    case 'fixed': return { text: '已修复', variant: 'emerald' };
+    case 'ignored': return { text: '已忽略', variant: 'muted' };
+    default: return { text: '待处理', variant: 'rose' };
+  }
+}
+
 watch(() => [props.projectId, props.refreshTrigger, hours.value], loadData);
+watch(autoRefreshSec, resetAutoRefresh);
+
 onMounted(() => {
   loadData();
-  syncAutoRefresh();
-});
-onBeforeUnmount(() => {
-  if (pollTimer !== null) clearInterval(pollTimer);
+  resetAutoRefresh();
 });
 
-function statusMeta(s: string) {
-  switch (s) {
-    case 'regressed':
-      return { text: '已回归', bg: 'var(--status-regressed-soft)', color: 'var(--status-regressed)', border: 'var(--status-regressed-border)' };
-    case 'fixed':
-      return { text: '已修复', bg: 'var(--status-live-soft)', color: 'var(--status-live)', border: 'var(--status-live-border)' };
-    case 'ignored':
-      return { text: '已忽略', bg: 'var(--bg-inset)', color: 'var(--text-muted)', border: 'var(--border-subtle)' };
-    default:
-      return { text: '待处理', bg: 'var(--status-error-soft)', color: 'var(--status-error)', border: 'var(--status-error-border)' };
-  }
-}
+onBeforeUnmount(() => {
+  if (timer) window.clearInterval(timer);
+});
 </script>
 
 <template>
-  <div class="sun-enter space-y-5">
-    <!-- Row 1: 4 Bento KPI Cards with Embedded Sparklines -->
-    <div class="grid grid-cols-1 gap-3.5 sm:grid-cols-2 xl:grid-cols-4">
-      <!-- KPI 1 -->
-      <button
-        type="button"
-        class="sun-panel sun-panel-interactive group flex flex-col justify-between p-4 text-left"
+  <div class="space-y-4">
+    <!-- Row 1: KPI Metrics -->
+    <div class="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
+      <UiCard
+        class="cursor-pointer p-4 transition-colors hover:border-primary/40"
         @click="emit('jump-logs')"
       >
-        <div class="flex items-center justify-between gap-2">
-          <span class="text-xs font-medium" style="color: var(--text-muted)">周期事件吞吐</span>
-          <span
-            class="flex h-7 w-7 items-center justify-center rounded-lg"
-            style="background: var(--status-info-soft); color: var(--status-info)"
-          >
-            <Activity class="h-3.5 w-3.5" aria-hidden="true" />
-          </span>
+        <div class="flex items-center justify-between text-xs text-muted-foreground">
+          <span>周期事件总量</span>
+          <UiBadge variant="blue">全部日志</UiBadge>
         </div>
-        <div class="mt-2.5 flex items-end justify-between gap-3">
+        <div class="mt-3 flex items-end justify-between gap-3">
           <div>
-            <div class="font-mono text-2xl font-bold tracking-tight tabular-nums" style="color: var(--text-primary)">
+            <div class="font-mono text-2xl font-bold tracking-tight tabular-nums text-foreground">
               {{ (stats?.totalEvents24h ?? 0).toLocaleString() }}
             </div>
-            <div class="mt-1 text-[11px]" style="color: var(--text-subtle)">
-              启动累计 {{ (stats?.totalIngestedSinceBoot ?? 0).toLocaleString() }} 条
+            <div class="mt-1 text-xs text-muted-foreground">
+              累计摄取 {{ (stats?.totalIngestedSinceBoot ?? 0).toLocaleString() }} 条
             </div>
           </div>
-          <div class="w-24 shrink-0">
-            <SparklineSvg
-              :values="totalSpark"
-              stroke-color="var(--status-info)"
-              fill-color="var(--status-info-soft)"
-            />
+          <div class="w-24 shrink-0 sm:w-28">
+            <SparklineSvg :values="totalSpark" stroke-color="#2563eb" />
           </div>
         </div>
-      </button>
+      </UiCard>
 
-      <!-- KPI 2 -->
-      <button
-        type="button"
-        class="sun-panel sun-panel-interactive group flex flex-col justify-between p-4 text-left"
+      <UiCard
+        class="cursor-pointer p-4 transition-colors hover:border-rose-500/40"
         @click="emit('jump-logs', 'error')"
       >
-        <div class="flex items-center justify-between gap-2">
-          <span class="text-xs font-medium" style="color: var(--text-muted)">错误总量与错误率</span>
-          <span
-            class="flex h-7 w-7 items-center justify-center rounded-lg"
-            style="background: var(--status-error-soft); color: var(--status-error)"
-          >
-            <Flame class="h-3.5 w-3.5" aria-hidden="true" />
-          </span>
+        <div class="flex items-center justify-between text-xs text-muted-foreground">
+          <span>错误事件与异常率</span>
+          <UiBadge :variant="(stats?.errorRatePercent ?? 0) >= 10 ? 'rose' : 'amber'">
+            {{ (stats?.errorRatePercent ?? 0).toFixed(2) }}%
+          </UiBadge>
         </div>
-        <div class="mt-2.5 flex items-end justify-between gap-3">
+        <div class="mt-3 flex items-end justify-between gap-3">
           <div>
-            <div class="flex items-baseline gap-2">
-              <span class="font-mono text-2xl font-bold tracking-tight tabular-nums" style="color: var(--status-error)">
-                {{ (stats?.errorEvents24h ?? 0).toLocaleString() }}
-              </span>
-              <span
-                class="sun-badge font-mono tabular-nums"
-                style="background: var(--status-error-soft); color: var(--status-error); border-color: var(--status-error-border)"
-              >
-                {{ stats?.errorRatePercent ?? 0 }}%
-              </span>
+            <div class="font-mono text-2xl font-bold tracking-tight tabular-nums text-rose-500">
+              {{ (stats?.errorEvents24h ?? 0).toLocaleString() }}
             </div>
-            <div class="mt-1 text-[11px]" style="color: var(--text-subtle)">点击直达错误日志流 →</div>
-          </div>
-          <div class="w-24 shrink-0">
-            <SparklineSvg
-              :values="errorSpark"
-              stroke-color="var(--status-error-solid)"
-              fill-color="var(--status-error-soft)"
-            />
-          </div>
-        </div>
-      </button>
-
-      <!-- KPI 3 -->
-      <div class="sun-panel flex flex-col justify-between p-4">
-        <div class="flex items-center justify-between gap-2">
-          <span class="text-xs font-medium" style="color: var(--text-muted)">活跃聚合异常</span>
-          <span
-            class="flex h-7 w-7 items-center justify-center rounded-lg"
-            style="background: var(--status-warn-soft); color: var(--status-warn)"
-          >
-            <AlertTriangle class="h-3.5 w-3.5" aria-hidden="true" />
-          </span>
-        </div>
-        <div class="mt-2.5 flex items-end justify-between gap-3">
-          <div>
-            <div class="flex items-baseline gap-2">
-              <span class="font-mono text-2xl font-bold tracking-tight tabular-nums" style="color: var(--status-warn)">
-                {{ stats?.openIssuesCount ?? 0 }}
-              </span>
-              <span
-                v-if="(stats?.regressedIssuesCount ?? 0) > 0"
-                class="sun-badge"
-                style="background: var(--status-regressed-soft); color: var(--status-regressed); border-color: var(--status-regressed-border)"
-              >
-                {{ stats?.regressedIssuesCount }} 回归
-              </span>
-              <span
-                v-else
-                class="sun-badge"
-                style="background: var(--status-live-soft); color: var(--status-live); border-color: var(--status-live-border)"
-              >
-                无回归
-              </span>
+            <div class="mt-1 inline-flex items-center gap-1 text-xs text-muted-foreground">
+              点击直达错误原始日志 <ArrowRight class="h-3 w-3" />
             </div>
-            <div class="mt-1 text-[11px]" style="color: var(--text-subtle)">堆栈指纹自动去重归并</div>
           </div>
-          <div class="w-24 shrink-0">
-            <SparklineSvg
-              :values="warnSpark"
-              stroke-color="var(--brand-primary)"
-              fill-color="var(--brand-soft)"
-            />
+          <div class="w-24 shrink-0 sm:w-28">
+            <SparklineSvg :values="errorSpark" stroke-color="#ef4444" />
           </div>
         </div>
-      </div>
+      </UiCard>
 
-      <!-- KPI 4 -->
-      <div class="sun-panel flex flex-col justify-between p-4">
-        <div class="flex items-center justify-between gap-2">
-          <span class="text-xs font-medium" style="color: var(--text-muted)">受影响用户与引擎</span>
-          <span
-            class="flex h-7 w-7 items-center justify-center rounded-lg"
-            style="background: var(--status-live-soft); color: var(--status-live)"
-          >
-            <Users class="h-3.5 w-3.5" aria-hidden="true" />
-          </span>
+      <UiCard class="p-4">
+        <div class="flex items-center justify-between text-xs text-muted-foreground">
+          <span>待修复聚合异常</span>
+          <UiBadge :variant="(stats?.regressedIssuesCount ?? 0) > 0 ? 'violet' : 'emerald'">
+            {{ (stats?.regressedIssuesCount ?? 0) > 0 ? `${stats?.regressedIssuesCount} 项回归` : '无回归' }}
+          </UiBadge>
         </div>
-        <div class="mt-2.5 flex items-end justify-between gap-2">
+        <div class="mt-3 flex items-end justify-between gap-3">
           <div>
-            <div class="font-mono text-2xl font-bold tracking-tight tabular-nums" style="color: var(--text-primary)">
+            <div class="font-mono text-2xl font-bold tracking-tight tabular-nums text-amber-500">
+              {{ (stats?.openIssuesCount ?? 0).toLocaleString() }}
+            </div>
+            <div class="mt-1 text-xs text-muted-foreground">堆栈指纹自动去重归类</div>
+          </div>
+          <div class="w-24 shrink-0 sm:w-28">
+            <SparklineSvg :values="warnSpark" stroke-color="#f59e0b" />
+          </div>
+        </div>
+      </UiCard>
+
+      <UiCard class="p-4">
+        <div class="flex items-center justify-between text-xs text-muted-foreground">
+          <span>受影响独立用户</span>
+          <UiBadge variant="cyan">{{ stats?.totalProjects ?? 0 }} 个项目</UiBadge>
+        </div>
+        <div class="mt-3 flex items-end justify-between gap-3">
+          <div>
+            <div class="font-mono text-2xl font-bold tracking-tight tabular-nums text-foreground">
               {{ (stats?.affectedUsers24h ?? 0).toLocaleString() }}
             </div>
-            <div class="mt-1 text-[11px]" style="color: var(--text-subtle)">
-              管理项目 {{ stats?.totalProjects ?? 1 }} 个
+            <div class="mt-1 text-xs text-muted-foreground">
+              实时队列积压 {{ stats?.queuedInPipeline ?? 0 }} 条
             </div>
           </div>
-          <span
-            class="sun-badge font-mono"
-            style="background: var(--bg-inset); color: var(--text-secondary); border-color: var(--border-default)"
-          >
-            <Database class="h-3 w-3" style="color: var(--brand-primary)" aria-hidden="true" />
-            {{ stats?.eventProvider ?? 'sqlite' }}
-          </span>
         </div>
-      </div>
+      </UiCard>
     </div>
 
-    <!-- Row 2: 12-Col Asymmetric Bento Analytics (8 cols Telemetry Chart + 4 cols Service Hotspots) -->
+    <!-- Row 2: Telemetry Chart + Service Hotspots -->
     <div class="grid grid-cols-1 gap-4 xl:grid-cols-12">
-      <!-- Telemetry Chart -->
-      <div class="sun-panel p-4 sm:p-5 xl:col-span-8">
-        <div class="mb-3.5 flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <div class="flex items-center gap-2">
-              <h2 class="text-sm font-semibold" style="color: var(--text-primary)">全栈遥测时序分布</h2>
-              <span v-if="lastUpdated" class="font-mono text-[11px]" style="color: var(--text-subtle)">
-                更新于 {{ lastUpdated }}
-              </span>
-            </div>
-            <p class="mt-0.5 text-xs" style="color: var(--text-muted)">
-              区分常规日志、告警与致命错误，实时定位发版引发的异常尖峰
-            </p>
+      <UiCard class="p-5 xl:col-span-8">
+        <div class="mb-4 flex flex-wrap items-center justify-between gap-3">
+          <div class="flex items-center gap-2">
+            <h3 class="text-sm font-semibold text-foreground">全栈遥测时序分布</h3>
+            <span v-if="lastUpdated" class="font-mono text-[11px] text-muted-foreground">
+              更新于 {{ lastUpdated }}
+            </span>
           </div>
-
           <div class="flex flex-wrap items-center gap-2">
-            <!-- Chart Type Switch -->
-            <div class="sun-segmented inline-flex items-center" role="group" aria-label="图表模式切换">
-              <button
-                type="button"
-                class="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium transition"
-                :style="chartMode === 'bar' ? { background: 'var(--brand-soft)', color: 'var(--brand-primary)' } : { color: 'var(--text-muted)' }"
-                :aria-pressed="chartMode === 'bar'"
-                @click="chartMode = 'bar'"
-              >
-                <BarChart3 class="h-3.5 w-3.5" aria-hidden="true" />
-                柱状
-              </button>
-              <button
-                type="button"
-                class="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium transition"
-                :style="chartMode === 'area' ? { background: 'var(--brand-soft)', color: 'var(--brand-primary)' } : { color: 'var(--text-muted)' }"
-                :aria-pressed="chartMode === 'area'"
-                @click="chartMode = 'area'"
-              >
-                <TrendingUp class="h-3.5 w-3.5" aria-hidden="true" />
-                趋势
-              </button>
+            <UiSegmented
+              :model-value="chartMode"
+              :options="modeSegments"
+              size="xs"
+              @update:model-value="chartMode = $event as 'bar' | 'area'"
+            />
+            <UiSegmented
+              :model-value="hours"
+              :options="timeSegments"
+              size="xs"
+              @update:model-value="hours = Number($event)"
+            />
+            <div class="w-[116px]">
+              <UiSelect v-model="autoRefreshSec" :options="refreshOptions" size="sm" aria-label="自动刷新频率" />
             </div>
-
-            <!-- Range Segmented -->
-            <div class="sun-segmented inline-flex items-center" role="group" aria-label="时间范围">
-              <button
-                v-for="opt in timeOptions"
-                :key="opt.value"
-                type="button"
-                class="rounded-md px-2.5 py-1 font-mono text-[11px] font-medium transition"
-                :style="hours === opt.value ? { background: 'var(--brand-soft)', color: 'var(--brand-primary)' } : { color: 'var(--text-muted)' }"
-                :aria-pressed="hours === opt.value"
-                @click="hours = opt.value"
-              >
-                {{ opt.label }}
-              </button>
-            </div>
-
-            <select
-              v-model.number="autoRefreshSec"
-              class="sun-input h-8 px-2 font-mono text-[11px]"
-              aria-label="自动刷新间隔"
-              title="后台标签页自动暂停省资源"
-            >
-              <option :value="0">手动刷新</option>
-              <option :value="10">自动 10s</option>
-              <option :value="30">自动 30s</option>
-            </select>
-
-            <button
-              type="button"
-              class="sun-btn-secondary inline-flex h-8 w-8 items-center justify-center"
-              aria-label="刷新总览数据"
-              @click="loadData"
-            >
-              <RefreshCw class="h-3.5 w-3.5" :class="{ 'animate-spin': loading }" aria-hidden="true" />
-            </button>
+            <UiButton variant="outline" size="icon-sm" :loading="loading" aria-label="立即刷新" @click="loadData">
+              <RefreshCw v-if="!loading" class="h-3.5 w-3.5" />
+            </UiButton>
           </div>
         </div>
-
         <TrafficChart :buckets="buckets" :mode="chartMode" :loading="loading" />
-      </div>
+      </UiCard>
 
-      <!-- Service Error Hotspot Breakdown -->
-      <div class="sun-panel flex flex-col p-4 sm:p-5 xl:col-span-4">
-        <div class="mb-3.5 flex items-center justify-between gap-2">
-          <div>
-            <h2 class="text-sm font-semibold" style="color: var(--text-primary)">服务异常热点分布</h2>
-            <p class="mt-0.5 text-xs" style="color: var(--text-muted)">按微服务 / 前端应用归集错误占比</p>
-          </div>
-          <Server class="h-4 w-4 shrink-0" style="color: var(--brand-primary)" aria-hidden="true" />
-        </div>
-
+      <UiCard class="flex flex-col p-5 xl:col-span-4">
+        <h3 class="mb-4 text-sm font-semibold text-foreground">服务异常热点分布</h3>
         <div
           v-if="serviceBreakdown.length === 0"
-          class="sun-inset flex flex-1 flex-col items-center justify-center p-6 text-center"
+          class="flex flex-1 items-center justify-center py-12 text-xs text-muted-foreground"
         >
-          <p class="text-xs font-medium" style="color: var(--text-secondary)">暂无服务报错热点</p>
-          <p class="mt-1 text-[11px]" style="color: var(--text-subtle)">点击右上角「模拟生产流量」生成多服务遥测</p>
+          暂无服务报错热点
         </div>
-
-        <div v-else class="flex-1 space-y-3">
-          <div
-            v-for="svc in serviceBreakdown"
-            :key="svc.service"
-            class="sun-inset p-3 space-y-2"
-          >
-            <div class="flex items-center justify-between gap-2">
-              <div class="flex min-w-0 items-center gap-2">
-                <span
-                  class="h-2 w-2 shrink-0 rounded-full"
-                  :style="{ background: svc.hasFatal ? 'var(--status-error-solid)' : 'var(--brand-primary)' }"
-                />
-                <span class="truncate font-mono text-xs font-semibold" style="color: var(--text-primary)">
-                  {{ svc.service }}
-                </span>
-              </div>
-              <div class="flex shrink-0 items-center gap-2 font-mono text-[11px] tabular-nums">
-                <span style="color: var(--text-muted)">{{ svc.issues }} 类</span>
-                <span class="font-semibold" style="color: var(--status-error)">{{ svc.occurrences }} 次</span>
-              </div>
+        <div v-else class="space-y-4">
+          <div v-for="svc in serviceBreakdown" :key="svc.service" class="space-y-1.5">
+            <div class="flex items-center justify-between text-xs">
+              <span class="font-mono font-semibold text-foreground">{{ svc.service }}</span>
+              <span class="font-mono tabular-nums text-muted-foreground">
+                {{ svc.issues }} 类 · <strong class="text-rose-500">{{ svc.occurrences }}</strong> 次
+              </span>
             </div>
-            <div class="h-1.5 w-full overflow-hidden rounded-full" style="background: var(--bg-surface-elevated)">
+            <div class="h-1.5 w-full overflow-hidden rounded-full bg-muted">
               <div
                 class="h-full rounded-full transition-all duration-300"
-                :style="{
-                  width: `${svc.pct}%`,
-                  background: svc.hasFatal ? 'var(--status-error-solid)' : 'var(--brand-primary)'
-                }"
+                :class="svc.hasFatal ? 'bg-rose-500' : 'bg-primary'"
+                :style="{ width: `${svc.pct}%` }"
               />
             </div>
           </div>
         </div>
-      </div>
+      </UiCard>
     </div>
 
-    <!-- Row 3: Top Issues Bento Table -->
-    <div class="sun-panel overflow-hidden">
-      <div
-        class="flex flex-wrap items-center justify-between gap-2 border-b px-5 py-3.5"
-        style="border-color: var(--border-subtle)"
-      >
-        <div>
-          <h2 class="text-sm font-semibold" style="color: var(--text-primary)">高频聚合异常（Top Issues）</h2>
-          <p class="mt-0.5 text-xs" style="color: var(--text-muted)">
-            自动折叠相同调用栈的重复报错，点击任一异常进入堆栈与 Trace 排查工作台
-          </p>
-        </div>
-        <span class="font-mono text-xs tabular-nums" style="color: var(--text-muted)">
-          共 {{ topIssues.length }} 项
-        </span>
+    <!-- Row 3: Top Issues Table -->
+    <UiCard class="overflow-hidden">
+      <div class="flex items-center justify-between border-b border-border px-5 py-3.5">
+        <h3 class="text-sm font-semibold text-foreground">高频聚合异常（Top Issues）</h3>
+        <span class="font-mono text-xs text-muted-foreground">共 {{ topIssues.length }} 项</span>
       </div>
 
-      <div v-if="topIssues.length === 0" class="flex flex-col items-center justify-center px-6 py-14 text-center">
-        <div
-          class="flex h-12 w-12 items-center justify-center rounded-2xl border"
-          style="background: var(--brand-soft); border-color: var(--brand-border); color: var(--brand-primary)"
-        >
-          <Sparkles class="h-5 w-5" aria-hidden="true" />
-        </div>
-        <h3 class="mt-4 text-sm font-semibold" style="color: var(--text-primary)">暂无聚合异常记录</h3>
-        <p class="mt-1.5 max-w-md text-xs leading-relaxed" style="color: var(--text-muted)">
-          接入 .NET / Vue SDK 即可开始实时追踪；您也可以立即生成一组包含后端支付超时、空引用、Vue 组件报错与分布式链路追踪的真实仿真数据。
-        </p>
-        <button
-          type="button"
-          class="sun-btn-primary mt-4 inline-flex items-center gap-1.5 px-4 py-2 text-xs"
-          @click="emit('simulate')"
-        >
-          <Sparkles class="h-3.5 w-3.5" aria-hidden="true" />
+      <div v-if="topIssues.length === 0" class="flex flex-col items-center justify-center gap-3 py-14 text-center">
+        <p class="text-xs text-muted-foreground">当前暂无聚合异常数据</p>
+        <UiButton v-if="canWrite" size="sm" @click="emit('simulate')">
+          <Zap class="h-3.5 w-3.5" />
           一键模拟生产流量
-        </button>
+        </UiButton>
       </div>
 
-      <div v-else class="divide-y" style="border-color: var(--border-subtle)">
-        <button
-          v-for="issue in topIssues"
-          :key="issue.id"
-          type="button"
-          class="group flex w-full flex-col justify-between gap-3 px-5 py-3.5 text-left transition sm:flex-row sm:items-center"
-          style="border-color: var(--border-subtle)"
-          @mouseenter="($event.currentTarget as HTMLElement).style.background = 'var(--bg-surface-hover)'"
-          @mouseleave="($event.currentTarget as HTMLElement).style.background = 'transparent'"
-          @click="emit('open-issue', issue.id)"
-        >
-          <div class="min-w-0 flex-1 space-y-1.5">
-            <div class="flex flex-wrap items-center gap-2">
-              <span
-                class="sun-badge"
-                :style="{
-                  background: statusMeta(issue.status).bg,
-                  color: statusMeta(issue.status).color,
-                  borderColor: statusMeta(issue.status).border
-                }"
-              >
-                {{ statusMeta(issue.status).text }}
-              </span>
-              <span
-                class="sun-badge font-mono"
-                style="background: var(--bg-inset); color: var(--text-secondary); border-color: var(--border-subtle)"
-              >
-                {{ issue.serviceName }}
-              </span>
-              <span class="truncate text-sm font-semibold" style="color: var(--text-primary)">
-                {{ issue.title }}
-              </span>
-            </div>
-            <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px]" style="color: var(--text-muted)">
-              <span class="truncate font-mono">{{ issue.culprit }}</span>
-              <span class="font-mono">v{{ issue.lastRelease }}</span>
-              <span>{{ formatRelativeTime(issue.lastSeenAt) }}</span>
-            </div>
-          </div>
-
-          <div class="flex shrink-0 items-center gap-5">
-            <div class="hidden w-24 sm:block">
-              <div class="mb-1 flex justify-between font-mono text-[10px]" style="color: var(--text-subtle)">
-                <span>占比</span>
-                <span>{{ Math.round((issue.totalOccurrences / maxIssueOccurrences) * 100) }}%</span>
-              </div>
-              <div class="h-1.5 w-full overflow-hidden rounded-full" style="background: var(--bg-inset)">
-                <div
-                  class="h-full rounded-full"
-                  :style="{
-                    width: `${Math.max(12, Math.round((issue.totalOccurrences / maxIssueOccurrences) * 100))}%`,
-                    background: 'var(--brand-primary)'
-                  }"
-                />
-              </div>
-            </div>
-
-            <div class="text-right">
-              <div class="font-mono text-sm font-bold tabular-nums" style="color: var(--text-primary)">
-                {{ issue.totalOccurrences }}
-              </div>
-              <div class="text-[10px]" style="color: var(--text-subtle)">触发次数</div>
-            </div>
-            <div class="text-right">
-              <div class="font-mono text-sm font-semibold tabular-nums" style="color: var(--text-secondary)">
-                {{ issue.affectedUsers }}
-              </div>
-              <div class="text-[10px]" style="color: var(--text-subtle)">影响用户</div>
-            </div>
-            <ArrowUpRight
-              class="h-4 w-4 shrink-0 transition group-hover:translate-x-0.5 group-hover:-translate-y-0.5"
-              style="color: var(--text-subtle)"
-              aria-hidden="true"
-            />
-          </div>
-        </button>
+      <div v-else class="overflow-x-auto">
+        <table class="w-full min-w-[780px] border-collapse text-left text-xs">
+          <thead>
+            <tr class="border-b border-border bg-muted/40 text-[11px] font-medium text-muted-foreground">
+              <th class="w-[88px] px-4 py-2.5">状态</th>
+              <th class="w-[150px] px-3 py-2.5">服务</th>
+              <th class="px-3 py-2.5">异常标题与定位</th>
+              <th class="w-[84px] px-3 py-2.5">版本</th>
+              <th class="w-[88px] px-3 py-2.5 text-right">触发次数</th>
+              <th class="w-[84px] px-3 py-2.5 text-right">影响用户</th>
+              <th class="w-[100px] px-3 py-2.5 text-right">最近出现</th>
+              <th class="w-10 px-2 py-2.5" />
+            </tr>
+          </thead>
+          <tbody class="divide-y divide-border/70">
+            <tr
+              v-for="item in topIssues"
+              :key="item.id"
+              class="cursor-pointer transition-colors hover:bg-muted/40"
+              @click="emit('open-issue', item.id)"
+            >
+              <td class="px-4 py-3">
+                <UiBadge :variant="statusMeta(item.status).variant">{{ statusMeta(item.status).text }}</UiBadge>
+              </td>
+              <td class="px-3 py-3">
+                <UiBadge variant="muted" class="max-w-[136px] truncate font-mono">{{ item.serviceName }}</UiBadge>
+              </td>
+              <td class="max-w-[360px] px-3 py-3">
+                <div class="truncate font-medium text-foreground" :title="item.title">{{ item.title }}</div>
+                <div class="mt-0.5 truncate font-mono text-[11px] text-muted-foreground" :title="item.culprit">
+                  {{ item.culprit }}
+                </div>
+              </td>
+              <td class="px-3 py-3 font-mono text-muted-foreground">v{{ item.lastRelease }}</td>
+              <td class="px-3 py-3 text-right font-mono font-semibold tabular-nums text-foreground">
+                {{ item.totalOccurrences }}
+              </td>
+              <td class="px-3 py-3 text-right font-mono tabular-nums text-muted-foreground">
+                {{ item.affectedUsers }}
+              </td>
+              <td class="px-3 py-3 text-right text-muted-foreground">
+                {{ formatRelativeTime(item.lastSeenAt) }}
+              </td>
+              <td class="px-2 py-3 text-center text-muted-foreground">
+                <ChevronRight class="inline h-4 w-4" />
+              </td>
+            </tr>
+          </tbody>
+        </table>
       </div>
-    </div>
+    </UiCard>
   </div>
 </template>

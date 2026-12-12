@@ -42,12 +42,18 @@ public static class StorageFactory
         if (primary is "clickhouse" or "doris" && eventOverride is null)
         {
             var metaSqlite = new SqliteSunLogStorage("Data Source=data/sunlog-meta.db;Cache=Shared");
-            var olapEvents = CreateEventStore(primary, options.EventConnectionString ?? options.ConnectionString, options);
+            var olapConn = string.IsNullOrWhiteSpace(options.EventConnectionString)
+                ? options.ConnectionString
+                : options.EventConnectionString;
+            var olapEvents = CreateEventStore(primary, olapConn, options);
             return (metaSqlite, olapEvents);
         }
 
-        // Single-store shared instance when metadata & events use the same relational engine
-        if (eventOverride is null || string.Equals(primary, eventOverride, StringComparison.OrdinalIgnoreCase))
+        // Single-store shared instance when EventProvider is omitted, OR matches Provider without a distinct EventConnectionString
+        var hasDistinctEventConn = !string.IsNullOrWhiteSpace(options.EventConnectionString)
+            && !string.Equals(options.EventConnectionString.Trim(), options.ConnectionString.Trim(), StringComparison.OrdinalIgnoreCase);
+
+        if (eventOverride is null || (string.Equals(primary, eventOverride, StringComparison.OrdinalIgnoreCase) && !hasDistinctEventConn))
         {
             return primary switch
             {
@@ -58,6 +64,7 @@ public static class StorageFactory
         }
 
         // Hybrid mode: OLTP relational metadata + OLAP / separate event store
+        var resolvedEventProvider = eventOverride ?? primary;
         ISunLogMetadataStore metadata = primary switch
         {
             "mysql" => new MySqlSunLogStorage(options.ConnectionString),
@@ -68,7 +75,7 @@ public static class StorageFactory
         var eventConn = string.IsNullOrWhiteSpace(options.EventConnectionString)
             ? options.ConnectionString
             : options.EventConnectionString;
-        var events = CreateEventStore(eventOverride, eventConn, options);
+        var events = CreateEventStore(resolvedEventProvider, eventConn, options);
         return (metadata, events);
     }
 

@@ -27,7 +27,7 @@ public sealed class SunLogIngestionPipeline : BackgroundService
     private readonly DiskWalBuffer _wal;
     private readonly ILogger<SunLogIngestionPipeline> _logger;
     private readonly ConcurrentQueue<LogEvent> _queue = new();
-    private readonly SemaphoreSlim _signal = new(0, int.MaxValue);
+    private readonly SemaphoreSlim _signal = new(0, 1);
     private readonly SemaphoreSlim _flushLock = new(1, 1);
 
     // Fast in-memory bounded deduplication ring (complements DB-level INSERT OR IGNORE idempotency)
@@ -89,8 +89,11 @@ public sealed class SunLogIngestionPipeline : BackgroundService
             accepted++;
         }
 
-        if (accepted > 0)
-            _signal.Release();
+        if (accepted > 0 && _signal.CurrentCount == 0)
+        {
+            try { _signal.Release(); }
+            catch (SemaphoreFullException) { }
+        }
 
         return accepted;
     }
@@ -186,6 +189,7 @@ public sealed class SunLogIngestionPipeline : BackgroundService
 
         var flushInterval = TimeSpan.FromMilliseconds(Math.Clamp(_options.FlushIntervalMs, 50, 5000));
         var lastPurge = DateTimeOffset.UtcNow;
+        var lastWalReplay = DateTimeOffset.UtcNow;
 
         while (!stoppingToken.IsCancellationRequested)
         {
@@ -201,9 +205,16 @@ public sealed class SunLogIngestionPipeline : BackgroundService
                 if (Volatile.Read(ref _queuedCount) > 0)
                     await FlushNowAsync(stoppingToken);
 
-                if ((DateTimeOffset.UtcNow - lastPurge).TotalHours >= 1)
+                var now = DateTimeOffset.UtcNow;
+                if ((now - lastWalReplay).TotalSeconds >= 45)
                 {
-                    lastPurge = DateTimeOffset.UtcNow;
+                    lastWalReplay = now;
+                    await ReplayPendingWalAsync(stoppingToken);
+                }
+
+                if ((now - lastPurge).TotalHours >= 1)
+                {
+                    lastPurge = now;
                     await RunRetentionPurgeNowAsync(stoppingToken);
                 }
             }
@@ -343,9 +354,13 @@ public sealed class SunLogIngestionPipeline : BackgroundService
         }
         catch (Exception batchEx)
         {
-            // Fault-isolation fallback: bisect / write events individually so 1 poison DB record never loses the whole batch!
+            // Fault-isolation fallback: write events individually so 1 poison DB record never loses healthy events,
+            // BUT if EVERY event fails (downstream DB outage), rethrow so the WAL segment is preserved for retry!
             _logger.LogWarning(batchEx, "Batch write failed for {Count} events; falling back to per-event isolated writes", prepared.Count);
             insertedIds = new HashSet<string>(StringComparer.Ordinal);
+            var failedEvents = new List<LogEvent>();
+            Exception? lastSingleEx = null;
+
             foreach (var single in prepared)
             {
                 try
@@ -355,9 +370,23 @@ public sealed class SunLogIngestionPipeline : BackgroundService
                 }
                 catch (Exception singleEx)
                 {
-                    Interlocked.Increment(ref _totalPoisonQuarantined);
-                    _logger.LogWarning(singleEx, "Quarantined single poison event {EventId} during fallback write", single.Id);
+                    lastSingleEx = singleEx;
+                    failedEvents.Add(single);
                 }
+            }
+
+            if (failedEvents.Count == prepared.Count)
+            {
+                // All writes failed -> storage outage, NOT poison data! Retain WAL segment cleanly.
+                throw new InvalidOperationException(
+                    $"Storage unavailable during batch write ({prepared.Count} events retained in WAL).",
+                    lastSingleEx ?? batchEx);
+            }
+
+            foreach (var bad in failedEvents)
+            {
+                Interlocked.Increment(ref _totalPoisonQuarantined);
+                _logger.LogWarning(lastSingleEx, "Quarantined single poison event {EventId} during fallback write", bad.Id);
             }
         }
 

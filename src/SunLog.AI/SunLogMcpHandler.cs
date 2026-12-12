@@ -8,10 +8,8 @@ using SunLog.Core.Storage;
 namespace SunLog.AI;
 
 /// <summary>
-/// Built-in Streamable HTTP Model Context Protocol (MCP) JSON-RPC 2.0 handler.
-/// Pure observability protocol bridge (zero external LLM calls): allows Cursor, Claude Code,
-/// Antigravity, and Windsurf to query SunLog issues, SourceMap-symbolicated stack traces,
-/// FTS5 logs, and project-isolated distributed traces directly from the developer's IDE.
+/// Built-in Streamable HTTP Model Context Protocol (MCP) JSON-RPC 2.0 handler with strict RBAC
+/// and SQL-pushed project-level access control (fails closed when caller is missing).
 /// </summary>
 public sealed class SunLogMcpHandler
 {
@@ -29,32 +27,111 @@ public sealed class SunLogMcpHandler
         _symbolicator = symbolicator;
     }
 
-    public async Task<object?> HandleJsonRpcAsync(JsonElement request, CancellationToken ct = default)
+    private static readonly string[] SupportedProtocolVersions = ["2025-03-26", "2024-11-05"];
+
+    public async Task<object?> HandleJsonRpcAsync(JsonElement request, UserAccount caller, CancellationToken ct = default)
     {
-        var id = request.TryGetProperty("id", out var idEl) ? JsonNode.Parse(idEl.GetRawText()) : null;
-        var method = request.TryGetProperty("method", out var mEl) ? mEl.GetString() ?? "" : "";
+        ArgumentNullException.ThrowIfNull(caller);
+
+        if (request.ValueKind != JsonValueKind.Object)
+        {
+            return new
+            {
+                jsonrpc = "2.0",
+                id = (object?)null,
+                error = new { code = -32600, message = "Invalid Request: expected JSON-RPC object." }
+            };
+        }
+
+        var hasId = request.TryGetProperty("id", out var idEl) && idEl.ValueKind != JsonValueKind.Undefined;
+        var id = hasId ? JsonNode.Parse(idEl.GetRawText()) : null;
+        var method = request.TryGetProperty("method", out var mEl) && mEl.ValueKind == JsonValueKind.String
+            ? mEl.GetString() ?? ""
+            : "";
         var hasParams = request.TryGetProperty("params", out var paramsEl);
 
-        if (method == "notifications/initialized")
+        // JSON-RPC 2.0 notifications (no id, or notifications/*) receive 202 Accepted with no body
+        if (!hasId || method.StartsWith("notifications/", StringComparison.Ordinal))
             return null;
+
+        if (string.IsNullOrWhiteSpace(method))
+        {
+            return new
+            {
+                jsonrpc = "2.0",
+                id,
+                error = new { code = -32600, message = "Invalid Request: missing method." }
+            };
+        }
 
         try
         {
-            object result = method switch
+            switch (method)
             {
-                "initialize" => new
+                case "initialize":
                 {
-                    protocolVersion = "2024-11-05",
-                    capabilities = new { tools = new { listChanged = false } },
-                    serverInfo = new { name = "sunlog-mcp", version = "1.0.0" }
-                },
-                "ping" => new { },
-                "tools/list" => new { tools = GetToolDefinitions() },
-                "tools/call" when hasParams => await ExecuteToolAsync(paramsEl, ct),
-                _ => throw new InvalidOperationException($"Unsupported MCP method: {method}")
-            };
+                    var requestedVersion = hasParams ? GetStr(paramsEl, "protocolVersion") : null;
+                    var negotiatedVersion = requestedVersion is not null && SupportedProtocolVersions.Contains(requestedVersion, StringComparer.Ordinal)
+                        ? requestedVersion
+                        : SupportedProtocolVersions[0];
 
-            return new { jsonrpc = "2.0", id, result };
+                    return new
+                    {
+                        jsonrpc = "2.0",
+                        id,
+                        result = new
+                        {
+                            protocolVersion = negotiatedVersion,
+                            capabilities = new { tools = new { listChanged = false } },
+                            serverInfo = new { name = "sunlog-mcp", version = "1.0.0" }
+                        }
+                    };
+                }
+                case "ping":
+                    return new { jsonrpc = "2.0", id, result = new { } };
+                case "tools/list":
+                    return new { jsonrpc = "2.0", id, result = new { tools = GetToolDefinitions() } };
+                case "tools/call":
+                {
+                    if (!hasParams || paramsEl.ValueKind != JsonValueKind.Object)
+                    {
+                        return new
+                        {
+                            jsonrpc = "2.0",
+                            id,
+                            error = new { code = -32602, message = "Invalid params: expected object with 'name'." }
+                        };
+                    }
+
+                    var toolResult = await ExecuteToolAsync(paramsEl, caller, ct);
+                    return new { jsonrpc = "2.0", id, result = toolResult };
+                }
+                default:
+                    return new
+                    {
+                        jsonrpc = "2.0",
+                        id,
+                        error = new { code = -32601, message = $"Method not found: {method}" }
+                    };
+            }
+        }
+        catch (UnauthorizedAccessException ex)
+        {
+            return new
+            {
+                jsonrpc = "2.0",
+                id,
+                error = new { code = -32003, message = ex.Message }
+            };
+        }
+        catch (InvalidParamsException ex)
+        {
+            return new
+            {
+                jsonrpc = "2.0",
+                id,
+                error = new { code = -32602, message = ex.Message }
+            };
         }
         catch (Exception ex)
         {
@@ -67,55 +144,123 @@ public sealed class SunLogMcpHandler
         }
     }
 
-    private async Task<object> ExecuteToolAsync(JsonElement paramsEl, CancellationToken ct)
+    private async Task<object> ExecuteToolAsync(JsonElement paramsEl, UserAccount caller, CancellationToken ct)
     {
-        var toolName = paramsEl.GetProperty("name").GetString() ?? string.Empty;
+        if (!paramsEl.TryGetProperty("name", out var nameEl) || nameEl.ValueKind != JsonValueKind.String)
+            throw new InvalidParamsException("Missing required string parameter 'name'.");
+
+        var toolName = nameEl.GetString() ?? string.Empty;
         var args = paramsEl.TryGetProperty("arguments", out var argsEl) ? argsEl : default;
 
-        object data = toolName switch
+        try
         {
-            "list_issues" => await HandleListIssuesAsync(args, ct),
-            "get_issue_detail" => await HandleGetIssueDetailAsync(args, ct),
-            "search_logs" => await HandleSearchLogsAsync(args, ct),
-            "get_trace_timeline" => await HandleGetTraceTimelineAsync(args, ct),
-            "resolve_issue" => await HandleResolveIssueAsync(args, ct),
-            _ => throw new ArgumentException($"Unknown SunLog MCP tool: {toolName}")
-        };
-
-        var jsonText = JsonSerializer.Serialize(data, SunLogJson.Default);
-        return new
-        {
-            content = new[]
+            object data = toolName switch
             {
-                new { type = "text", text = jsonText }
-            },
-            isError = false
-        };
+                "list_projects" => await HandleListProjectsAsync(caller, ct),
+                "list_issues" => await HandleListIssuesAsync(args, caller, ct),
+                "get_issue_detail" => await HandleGetIssueDetailAsync(args, caller, ct),
+                "search_logs" => await HandleSearchLogsAsync(args, caller, ct),
+                "get_trace_timeline" => await HandleGetTraceTimelineAsync(args, caller, ct),
+                "resolve_issue" => await HandleResolveIssueAsync(args, caller, ct),
+                _ => throw new InvalidParamsException($"Unknown SunLog MCP tool: {toolName}")
+            };
+
+            var jsonText = JsonSerializer.Serialize(data, SunLogJson.Default);
+            return new
+            {
+                content = new[]
+                {
+                    new { type = "text", text = jsonText }
+                },
+                isError = false
+            };
+        }
+        catch (Exception ex) when (ex is ArgumentException or KeyNotFoundException)
+        {
+            return new
+            {
+                content = new[]
+                {
+                    new { type = "text", text = ex.Message }
+                },
+                isError = true
+            };
+        }
     }
 
-    private async Task<object> HandleListIssuesAsync(JsonElement args, CancellationToken ct)
+    private async Task<object> HandleListProjectsAsync(UserAccount caller, CancellationToken ct)
+    {
+        var all = await _metadataStore.GetProjectsAsync(ct);
+        var accessible = caller.Role == UserRole.Admin
+            ? all
+            : all.Where(p => CanAccess(caller, p.Id)).ToList();
+
+        // Never expose project ingestion API keys over MCP
+        return accessible.Select(p => new
+        {
+            p.Id,
+            p.Name,
+            p.Slug,
+            p.Platform,
+            p.RetentionDays,
+            p.CreatedAt
+        }).ToList();
+    }
+
+    private static bool CanAccess(UserAccount caller, string projectId)
+        => caller.Role == UserRole.Admin
+        || caller.ProjectIds.Contains(projectId, StringComparer.OrdinalIgnoreCase);
+
+    private static (string? ProjectId, IReadOnlyCollection<string>? AllowedIds) ResolveScope(UserAccount caller, string? requestedProjectId)
+    {
+        if (caller.Role == UserRole.Admin)
+            return (string.IsNullOrWhiteSpace(requestedProjectId) ? null : requestedProjectId, null);
+
+        if (!string.IsNullOrWhiteSpace(requestedProjectId))
+        {
+            if (!CanAccess(caller, requestedProjectId))
+                throw new UnauthorizedAccessException($"Access denied for project '{requestedProjectId}'.");
+            return (requestedProjectId, null);
+        }
+
+        if (caller.ProjectIds.Count == 1)
+            return (caller.ProjectIds[0], null);
+
+        return (null, caller.ProjectIds);
+    }
+
+    private async Task<object> HandleListIssuesAsync(JsonElement args, UserAccount caller, CancellationToken ct)
     {
         var statusStr = GetStr(args, "status");
         IssueStatus? status = Enum.TryParse<IssueStatus>(statusStr, true, out var st) ? st : null;
-        var query = new StackQuery
+        var (effectiveProj, allowedIds) = ResolveScope(caller, GetStr(args, "projectId"));
+        var limit = Math.Clamp(GetInt(args, "limit", 20), 1, 100);
+
+        if (allowedIds is { Count: 0 })
+            return new PagedResult<IssueStack>([], 0, 1, limit);
+
+        return await _metadataStore.QueryStacksAsync(new StackQuery
         {
-            ProjectId = GetStr(args, "projectId"),
+            ProjectId = effectiveProj,
+            AllowedProjectIds = allowedIds,
             Status = status,
             ServiceName = GetStr(args, "serviceName"),
             Search = GetStr(args, "search"),
             Page = 1,
-            PageSize = Math.Clamp(GetInt(args, "limit", 20), 1, 100)
-        };
-        return await _metadataStore.QueryStacksAsync(query, ct);
+            PageSize = limit
+        }, ct);
     }
 
-    private async Task<object> HandleGetIssueDetailAsync(JsonElement args, CancellationToken ct)
+    private async Task<object> HandleGetIssueDetailAsync(JsonElement args, UserAccount caller, CancellationToken ct)
     {
         var issueId = GetStr(args, "issueId") ?? throw new ArgumentException("issueId is required");
         var projectId = GetStr(args, "projectId");
 
         var stack = await _metadataStore.GetStackAsync(issueId, ct)
             ?? throw new KeyNotFoundException($"Issue '{issueId}' not found");
+
+        if (!CanAccess(caller, stack.ProjectId))
+            throw new UnauthorizedAccessException($"Access denied for issue '{issueId}'.");
 
         if (!string.IsNullOrWhiteSpace(projectId) && !string.Equals(stack.ProjectId, projectId, StringComparison.OrdinalIgnoreCase))
             throw new KeyNotFoundException($"Issue '{issueId}' not found in project '{projectId}'");
@@ -161,57 +306,79 @@ public sealed class SunLogMcpHandler
         };
     }
 
-    private async Task<object> HandleSearchLogsAsync(JsonElement args, CancellationToken ct)
+    private async Task<object> HandleSearchLogsAsync(JsonElement args, UserAccount caller, CancellationToken ct)
     {
         var levelStr = GetStr(args, "minLevel");
         LogEventLevel? minLevel = Enum.TryParse<LogEventLevel>(levelStr, true, out var lv) ? lv : null;
-        var q = new EventQuery
+        var (effectiveProj, allowedIds) = ResolveScope(caller, GetStr(args, "projectId"));
+        var limit = Math.Clamp(GetInt(args, "limit", 25), 1, 100);
+
+        if (allowedIds is { Count: 0 })
+            return new PagedResult<LogEvent>([], 0, 1, limit);
+
+        return await _eventStore.QueryEventsAsync(new EventQuery
         {
-            ProjectId = GetStr(args, "projectId"),
+            ProjectId = effectiveProj,
+            AllowedProjectIds = allowedIds,
             ServiceName = GetStr(args, "serviceName"),
             TraceId = GetStr(args, "traceId"),
             Search = GetStr(args, "search"),
             MinLevel = minLevel,
             Page = 1,
-            PageSize = Math.Clamp(GetInt(args, "limit", 25), 1, 100)
-        };
-        return await _eventStore.QueryEventsAsync(q, ct);
+            PageSize = limit
+        }, ct);
     }
 
-    private async Task<object> HandleGetTraceTimelineAsync(JsonElement args, CancellationToken ct)
+    private async Task<object> HandleGetTraceTimelineAsync(JsonElement args, UserAccount caller, CancellationToken ct)
     {
         var traceId = GetStr(args, "traceId") ?? throw new ArgumentException("traceId is required");
-        var projectId = GetStr(args, "projectId");
+        var (effectiveProj, allowedIds) = ResolveScope(caller, GetStr(args, "projectId"));
+
+        if (allowedIds is { Count: 0 })
+            return new { traceId, projectId = (string?)null, total = 0, timeline = Array.Empty<LogEvent>() };
+
         var res = await _eventStore.QueryEventsAsync(new EventQuery
         {
-            ProjectId = projectId,
+            ProjectId = effectiveProj,
+            AllowedProjectIds = allowedIds,
             TraceId = traceId,
             Page = 1,
             PageSize = 100
         }, ct);
 
+        var items = res.Items.OrderBy(e => e.Timestamp).ToList();
         return new
         {
             traceId,
-            projectId,
-            total = res.TotalCount,
-            timeline = res.Items.OrderBy(e => e.Timestamp).ToList()
+            projectId = effectiveProj,
+            total = items.Count,
+            timeline = items
         };
     }
 
-    private async Task<object> HandleResolveIssueAsync(JsonElement args, CancellationToken ct)
+    private async Task<object> HandleResolveIssueAsync(JsonElement args, UserAccount caller, CancellationToken ct)
     {
+        if (caller.Role < UserRole.Developer)
+            throw new UnauthorizedAccessException("Viewer role is read-only and cannot resolve issues.");
+
         var issueId = GetStr(args, "issueId") ?? throw new ArgumentException("issueId is required");
         var projectId = GetStr(args, "projectId");
         var existing = await _metadataStore.GetStackAsync(issueId, ct)
             ?? throw new KeyNotFoundException($"Issue '{issueId}' not found");
 
+        if (!CanAccess(caller, existing.ProjectId))
+            throw new UnauthorizedAccessException($"Access denied for issue '{issueId}'.");
+
         if (!string.IsNullOrWhiteSpace(projectId) && !string.Equals(existing.ProjectId, projectId, StringComparison.OrdinalIgnoreCase))
             throw new KeyNotFoundException($"Issue '{issueId}' not found in project '{projectId}'");
 
         var statusStr = GetStr(args, "status") ?? "Fixed";
-        var status = Enum.TryParse<IssueStatus>(statusStr, true, out var st) ? st : IssueStatus.Fixed;
-        var fixedIn = GetStr(args, "fixedInRelease");
+        if (!Enum.TryParse<IssueStatus>(statusStr, true, out var status) || !Enum.IsDefined(status))
+            throw new ArgumentException($"Invalid issue status '{statusStr}'.");
+
+        var fixedIn = status == IssueStatus.Fixed
+            ? (string.IsNullOrWhiteSpace(GetStr(args, "fixedInRelease")) ? existing.LastRelease : GetStr(args, "fixedInRelease")!.Trim())
+            : null;
 
         await _metadataStore.UpdateStackStatusAsync(issueId, status, fixedIn, ct);
         var updated = await _metadataStore.GetStackAsync(issueId, ct);
@@ -220,6 +387,16 @@ public sealed class SunLogMcpHandler
 
     private static object[] GetToolDefinitions() =>
     [
+        new
+        {
+            name = "list_projects",
+            description = "列出当前用户有权访问的 SunLog 项目列表（返回 projectId、名称与平台信息）",
+            inputSchema = new
+            {
+                type = "object",
+                properties = new { }
+            }
+        },
         new
         {
             name = "list_issues",
@@ -313,4 +490,6 @@ public sealed class SunLogMcpHandler
         => el.ValueKind == JsonValueKind.Object && el.TryGetProperty(prop, out var v) && v.TryGetInt32(out var i)
             ? i
             : fallback;
+
+    private sealed class InvalidParamsException(string message) : Exception(message);
 }

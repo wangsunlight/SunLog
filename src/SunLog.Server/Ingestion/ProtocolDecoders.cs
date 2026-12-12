@@ -6,27 +6,59 @@ using SunLog.Core.Serialization;
 
 namespace SunLog.Server.Ingestion;
 
+public sealed class PayloadTooLargeException(long maxBytes)
+    : Exception($"Payload exceeds maximum allowed size of {maxBytes} bytes.")
+{
+    public long MaxBytes { get; } = maxBytes;
+}
+
 /// <summary>
 /// Multi-protocol payload decoders supporting:
-/// 1. Native SunLog JSON / Array / NDJSON (with optional Gzip Content-Encoding)
+/// 1. Native SunLog JSON / Array / NDJSON (with bounded Gzip decompression defense)
 /// 2. OpenTelemetry OTLP HTTP/JSON (/v1/logs)
 /// 3. Serilog / Seq Compact Log Event Format - CLEF (/api/events/raw)
 /// </summary>
 public static class ProtocolDecoders
 {
-    public static async Task<string> ReadRequestBodyTextAsync(HttpRequest request, CancellationToken ct)
-    {
-        Stream stream = request.Body;
-        var encoding = request.Headers.ContentEncoding.ToString();
-        if (encoding.Contains("gzip", StringComparison.OrdinalIgnoreCase))
-        {
-            await using var gzip = new GZipStream(stream, CompressionMode.Decompress, leaveOpen: true);
-            using var reader = new StreamReader(gzip, Encoding.UTF8);
-            return await reader.ReadToEndAsync(ct);
-        }
+    private const int MaxClientEventIdLength = 48;
 
-        using var plainReader = new StreamReader(stream, Encoding.UTF8);
-        return await plainReader.ReadToEndAsync(ct);
+    /// <summary>
+    /// Reads request body (with optional Gzip decompression) while enforcing an incremental byte ceiling
+    /// on the decompressed output to defend against Gzip bombs and chunked body DoS.
+    /// </summary>
+    public static async Task<string> ReadRequestBodyTextAsync(HttpRequest request, long maxBytes, CancellationToken ct)
+    {
+        var limit = Math.Max(1024, maxBytes);
+        Stream source = request.Body;
+        GZipStream? gzip = null;
+        try
+        {
+            var encoding = request.Headers.ContentEncoding.ToString();
+            if (encoding.Contains("gzip", StringComparison.OrdinalIgnoreCase))
+            {
+                gzip = new GZipStream(source, CompressionMode.Decompress, leaveOpen: true);
+                source = gzip;
+            }
+
+            using var ms = new MemoryStream();
+            var buffer = new byte[16 * 1024];
+            long total = 0;
+            int read;
+            while ((read = await source.ReadAsync(buffer, ct)) > 0)
+            {
+                total += read;
+                if (total > limit)
+                    throw new PayloadTooLargeException(limit);
+                ms.Write(buffer, 0, read);
+            }
+
+            return Encoding.UTF8.GetString(ms.GetBuffer(), 0, (int)ms.Length);
+        }
+        finally
+        {
+            if (gzip is not null)
+                await gzip.DisposeAsync();
+        }
     }
 
     public static (List<LogEvent> Events, int Rejected) DecodeNativePayloadTolerant(string body, string projectId)
@@ -57,7 +89,6 @@ public static class ProtocolDecoders
 
         if (trimmed.StartsWith('{'))
         {
-            // Could be a single object, { "events": [...] }, or NDJSON lines
             try
             {
                 using var doc = JsonDocument.Parse(trimmed);
@@ -86,7 +117,6 @@ public static class ProtocolDecoders
             }
             catch (JsonException)
             {
-                // Fall through to line-by-line NDJSON parsing if multiline
                 if (!trimmed.Contains('\n'))
                     throw;
             }
@@ -122,12 +152,21 @@ public static class ProtocolDecoders
         if (string.IsNullOrWhiteSpace(body)) return list;
 
         using var doc = JsonDocument.Parse(body);
-        if (!doc.RootElement.TryGetProperty("resourceLogs", out var resourceLogs) || resourceLogs.ValueKind != JsonValueKind.Array)
+        if (doc.RootElement.ValueKind != JsonValueKind.Object
+            || !doc.RootElement.TryGetProperty("resourceLogs", out var resourceLogs)
+            || resourceLogs.ValueKind != JsonValueKind.Array)
+        {
             return list;
+        }
 
         foreach (var rl in resourceLogs.EnumerateArray())
         {
-            var resAttrs = ParseOtlpAttributes(rl.TryGetProperty("resource", out var res) && res.TryGetProperty("attributes", out var ra) ? ra : default);
+            if (rl.ValueKind != JsonValueKind.Object) continue;
+
+            var resAttrs = ParseOtlpAttributes(
+                rl.TryGetProperty("resource", out var res) && res.ValueKind == JsonValueKind.Object && res.TryGetProperty("attributes", out var ra)
+                    ? ra
+                    : default);
             var serviceName = resAttrs.TryGetValue("service.name", out var sn) ? sn?.ToString() ?? "otlp-service" : "otlp-service";
             var environment = resAttrs.TryGetValue("deployment.environment", out var env) ? env?.ToString() ?? "production" : "production";
             var release = resAttrs.TryGetValue("service.version", out var ver) ? ver?.ToString() ?? "1.0.0" : "1.0.0";
@@ -137,37 +176,46 @@ public static class ProtocolDecoders
 
             foreach (var sl in scopeLogs.EnumerateArray())
             {
-                if (!sl.TryGetProperty("logRecords", out var records) || records.ValueKind != JsonValueKind.Array)
+                if (sl.ValueKind != JsonValueKind.Object
+                    || !sl.TryGetProperty("logRecords", out var records)
+                    || records.ValueKind != JsonValueKind.Array)
                     continue;
 
                 foreach (var rec in records.EnumerateArray())
                 {
-                    var attrs = ParseOtlpAttributes(rec.TryGetProperty("attributes", out var la) ? la : default);
-                    var ts = DateTimeOffset.UtcNow;
-                    if (rec.TryGetProperty("timeUnixNano", out var tn))
-                    {
-                        var nanoStr = tn.ValueKind == JsonValueKind.String ? tn.GetString() : tn.GetRawText();
-                        if (long.TryParse(nanoStr, out var nanos) && nanos > 0)
-                            ts = DateTimeOffset.FromUnixTimeMilliseconds(nanos / 1_000_000L);
-                    }
+                    if (rec.ValueKind != JsonValueKind.Object) continue;
 
-                    var sevNum = rec.TryGetProperty("severityNumber", out var sev) && sev.TryGetInt32(out var s) ? s : 9;
-                    var level = sevNum switch
+                    var attrs = ParseOtlpAttributes(rec.TryGetProperty("attributes", out var la) ? la : default);
+                    var ts = ParseOtlpTimestamp(rec);
+
+                    var sevNum = rec.TryGetProperty("severityNumber", out var sev) && sev.ValueKind == JsonValueKind.Number && sev.TryGetInt32(out var s) ? s : 0;
+                    LogEventLevel level;
+                    if (sevNum > 0)
                     {
-                        >= 21 => LogEventLevel.Fatal,
-                        >= 17 => LogEventLevel.Error,
-                        >= 13 => LogEventLevel.Warning,
-                        >= 9 => LogEventLevel.Info,
-                        >= 5 => LogEventLevel.Debug,
-                        _ => LogEventLevel.Trace
-                    };
+                        level = sevNum switch
+                        {
+                            >= 21 => LogEventLevel.Fatal,
+                            >= 17 => LogEventLevel.Error,
+                            >= 13 => LogEventLevel.Warning,
+                            >= 9 => LogEventLevel.Info,
+                            >= 5 => LogEventLevel.Debug,
+                            _ => LogEventLevel.Trace
+                        };
+                    }
+                    else
+                    {
+                        var sevText = TryReadString(rec, "severityText");
+                        level = ParseLevelText(sevText, LogEventLevel.Info);
+                    }
 
                     var message = string.Empty;
                     if (rec.TryGetProperty("body", out var b))
                     {
-                        message = b.ValueKind == JsonValueKind.Object && b.TryGetProperty("stringValue", out var sv)
+                        message = b.ValueKind == JsonValueKind.Object && b.TryGetProperty("stringValue", out var sv) && sv.ValueKind == JsonValueKind.String
                             ? sv.GetString() ?? ""
-                            : b.ToString();
+                            : b.ValueKind == JsonValueKind.String
+                                ? b.GetString() ?? ""
+                                : b.ToString();
                     }
 
                     var exType = attrs.TryGetValue("exception.type", out var et) ? et?.ToString() : null;
@@ -176,19 +224,19 @@ public static class ProtocolDecoders
                     if (string.IsNullOrWhiteSpace(message) && !string.IsNullOrWhiteSpace(exMsg))
                         message = exMsg;
 
-                    var traceId = rec.TryGetProperty("traceId", out var tid) ? tid.GetString() : null;
-                    var spanId = rec.TryGetProperty("spanId", out var sid) ? sid.GetString() : null;
+                    var traceId = TryReadString(rec, "traceId");
+                    var spanId = TryReadString(rec, "spanId");
 
                     list.Add(new LogEvent
                     {
-                        Id = Guid.NewGuid().ToString("N"),
-                        Timestamp = ts,
+                        Id = $"{projectId}:{Guid.NewGuid():N}",
+                        Timestamp = ts.ToUniversalTime(),
                         ProjectId = projectId,
                         Level = level,
                         EventType = !string.IsNullOrWhiteSpace(exType) || level >= LogEventLevel.Error ? LogEventType.Error : LogEventType.Log,
-                        ServiceName = serviceName,
-                        Environment = environment,
-                        Release = release,
+                        ServiceName = string.IsNullOrWhiteSpace(serviceName) ? "otlp-service" : serviceName,
+                        Environment = string.IsNullOrWhiteSpace(environment) ? "production" : environment,
+                        Release = string.IsNullOrWhiteSpace(release) ? "1.0.0" : release,
                         TraceId = string.IsNullOrWhiteSpace(traceId) ? null : traceId,
                         SpanId = string.IsNullOrWhiteSpace(spanId) ? null : spanId,
                         Message = message,
@@ -218,27 +266,21 @@ public static class ProtocolDecoders
             {
                 using var doc = JsonDocument.Parse(line);
                 var root = doc.RootElement;
+                if (root.ValueKind != JsonValueKind.Object) { rejected++; continue; }
 
-                var ts = root.TryGetProperty("@t", out var tEl) && DateTimeOffset.TryParse(tEl.GetString(), out var parsedTs)
-                    ? parsedTs
+                var tsRaw = TryReadString(root, "@t");
+                var ts = DateTimeOffset.TryParse(tsRaw, out var parsedTs)
+                    ? parsedTs.ToUniversalTime()
                     : DateTimeOffset.UtcNow;
 
-                var levelStr = root.TryGetProperty("@l", out var lEl) ? lEl.GetString() : "Information";
-                var level = (levelStr ?? "Information").ToLowerInvariant() switch
-                {
-                    "verbose" or "trace" => LogEventLevel.Trace,
-                    "debug" => LogEventLevel.Debug,
-                    "warning" or "warn" => LogEventLevel.Warning,
-                    "error" => LogEventLevel.Error,
-                    "fatal" or "critical" => LogEventLevel.Fatal,
-                    _ => LogEventLevel.Info
-                };
+                var levelStr = TryReadString(root, "@l");
+                var level = ParseLevelText(levelStr, LogEventLevel.Info);
 
-                var msg = root.TryGetProperty("@m", out var mEl) ? mEl.GetString() : null;
-                if (string.IsNullOrWhiteSpace(msg) && root.TryGetProperty("@mt", out var mtEl))
-                    msg = mtEl.GetString();
+                var msg = TryReadString(root, "@m");
+                if (string.IsNullOrWhiteSpace(msg))
+                    msg = TryReadString(root, "@mt");
 
-                var exRaw = root.TryGetProperty("@x", out var xEl) ? xEl.GetString() : null;
+                var exRaw = TryReadString(root, "@x");
                 string? exType = null;
                 if (!string.IsNullOrWhiteSpace(exRaw))
                 {
@@ -247,8 +289,8 @@ public static class ProtocolDecoders
                     exType = colonIdx > 0 ? firstLine[..colonIdx].Trim() : "Exception";
                 }
 
-                var traceId = root.TryGetProperty("@tr", out var trEl) ? trEl.GetString() : null;
-                var spanId = root.TryGetProperty("@sp", out var spEl) ? spEl.GetString() : null;
+                var traceId = TryReadString(root, "@tr");
+                var spanId = TryReadString(root, "@sp");
 
                 var props = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase);
                 var serviceName = "serilog-app";
@@ -274,8 +316,8 @@ public static class ProtocolDecoders
                     EventType = !string.IsNullOrWhiteSpace(exRaw) || level >= LogEventLevel.Error ? LogEventType.Error : LogEventType.Log,
                     ServiceName = serviceName,
                     Environment = environment,
-                    TraceId = traceId,
-                    SpanId = spanId,
+                    TraceId = string.IsNullOrWhiteSpace(traceId) ? null : traceId,
+                    SpanId = string.IsNullOrWhiteSpace(spanId) ? null : spanId,
                     Message = msg ?? exType ?? "(CLEF Event)",
                     ExceptionType = exType,
                     StackTrace = exRaw,
@@ -299,16 +341,66 @@ public static class ProtocolDecoders
     {
         var rawId = string.IsNullOrWhiteSpace(ev.Id) ? Guid.NewGuid().ToString("N") : ev.Id.Trim();
         var prefix = $"{projectId}:";
-        var scopedId = rawId.StartsWith(prefix, StringComparison.Ordinal) ? rawId : $"{prefix}{rawId}";
+        if (rawId.StartsWith(prefix, StringComparison.Ordinal))
+            rawId = rawId[prefix.Length..];
+        if (rawId.Length > MaxClientEventIdLength)
+            rawId = rawId[..MaxClientEventIdLength];
+        var scopedId = $"{prefix}{rawId}";
 
         return ev with
         {
             Id = scopedId,
-            Timestamp = ev.Timestamp == default ? DateTimeOffset.UtcNow : ev.Timestamp,
+            Timestamp = (ev.Timestamp == default ? DateTimeOffset.UtcNow : ev.Timestamp).ToUniversalTime(),
             ProjectId = projectId,
-            ServiceName = string.IsNullOrWhiteSpace(ev.ServiceName) ? "default-service" : ev.ServiceName,
-            Environment = string.IsNullOrWhiteSpace(ev.Environment) ? "production" : ev.Environment,
-            Release = string.IsNullOrWhiteSpace(ev.Release) ? "1.0.0" : ev.Release
+            ServiceName = string.IsNullOrWhiteSpace(ev.ServiceName) ? "default-service" : ev.ServiceName.Trim(),
+            Environment = string.IsNullOrWhiteSpace(ev.Environment) ? "production" : ev.Environment.Trim(),
+            Release = string.IsNullOrWhiteSpace(ev.Release) ? "1.0.0" : ev.Release.Trim(),
+            Message = ev.Message ?? string.Empty,
+            StackFrames = ev.StackFrames ?? [],
+            Breadcrumbs = ev.Breadcrumbs ?? [],
+            Tags = ev.Tags ?? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase),
+            Properties = ev.Properties ?? new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase)
+        };
+    }
+
+    private static DateTimeOffset ParseOtlpTimestamp(JsonElement rec)
+    {
+        foreach (var field in new[] { "timeUnixNano", "observedTimeUnixNano" })
+        {
+            if (rec.TryGetProperty(field, out var tn))
+            {
+                var nanoStr = tn.ValueKind == JsonValueKind.String ? tn.GetString() : tn.GetRawText();
+                if (long.TryParse(nanoStr, out var nanos) && nanos > 0)
+                    return DateTimeOffset.FromUnixTimeMilliseconds(nanos / 1_000_000L);
+            }
+        }
+        return DateTimeOffset.UtcNow;
+    }
+
+    private static LogEventLevel ParseLevelText(string? text, LogEventLevel fallback)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return fallback;
+        return text.Trim().ToLowerInvariant() switch
+        {
+            "verbose" or "trace" => LogEventLevel.Trace,
+            "debug" => LogEventLevel.Debug,
+            "info" or "information" => LogEventLevel.Info,
+            "warning" or "warn" => LogEventLevel.Warning,
+            "error" or "err" => LogEventLevel.Error,
+            "fatal" or "critical" or "crit" => LogEventLevel.Fatal,
+            _ => fallback
+        };
+    }
+
+    private static string? TryReadString(JsonElement obj, string prop)
+    {
+        if (obj.ValueKind != JsonValueKind.Object || !obj.TryGetProperty(prop, out var el))
+            return null;
+        return el.ValueKind switch
+        {
+            JsonValueKind.String => el.GetString(),
+            JsonValueKind.Null or JsonValueKind.Undefined => null,
+            _ => el.ToString()
         };
     }
 
@@ -319,16 +411,21 @@ public static class ProtocolDecoders
 
         foreach (var item in attrsEl.EnumerateArray())
         {
-            if (!item.TryGetProperty("key", out var kEl) || !item.TryGetProperty("value", out var vEl))
+            if (item.ValueKind != JsonValueKind.Object) continue;
+            var key = TryReadString(item, "key");
+            if (string.IsNullOrWhiteSpace(key) || !item.TryGetProperty("value", out var vEl) || vEl.ValueKind != JsonValueKind.Object)
                 continue;
-            var key = kEl.GetString();
-            if (string.IsNullOrWhiteSpace(key)) continue;
 
-            if (vEl.TryGetProperty("stringValue", out var sv)) dict[key] = sv.GetString();
-            else if (vEl.TryGetProperty("intValue", out var iv)) dict[key] = iv.ToString();
-            else if (vEl.TryGetProperty("doubleValue", out var dv)) dict[key] = dv.GetDouble();
-            else if (vEl.TryGetProperty("boolValue", out var bv)) dict[key] = bv.GetBoolean();
-            else dict[key] = vEl.ToString();
+            if (vEl.TryGetProperty("stringValue", out var sv) && sv.ValueKind == JsonValueKind.String)
+                dict[key] = sv.GetString();
+            else if (vEl.TryGetProperty("intValue", out var iv))
+                dict[key] = iv.ValueKind == JsonValueKind.String ? iv.GetString() : iv.ToString();
+            else if (vEl.TryGetProperty("doubleValue", out var dv) && dv.ValueKind == JsonValueKind.Number && dv.TryGetDouble(out var d))
+                dict[key] = d;
+            else if (vEl.TryGetProperty("boolValue", out var bv) && (bv.ValueKind == JsonValueKind.True || bv.ValueKind == JsonValueKind.False))
+                dict[key] = bv.GetBoolean();
+            else
+                dict[key] = vEl.ToString();
         }
         return dict;
     }

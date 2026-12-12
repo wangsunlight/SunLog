@@ -64,10 +64,26 @@ function randomId(): string {
   return `${Date.now().toString(16)}${Math.random().toString(16).slice(2, 14)}`;
 }
 
+function safeStringify(value: unknown): string {
+  const seen = new WeakSet<object>();
+  try {
+    return JSON.stringify(value, (_key, val: unknown) => {
+      if (typeof val === 'bigint') return val.toString();
+      if (typeof val === 'object' && val !== null) {
+        if (seen.has(val)) return '[Circular]';
+        seen.add(val);
+      }
+      return val;
+    });
+  } catch {
+    return String(value);
+  }
+}
+
 /**
  * Zero-dependency browser & SPA observability SDK for SunLog.
  * Captures JS exceptions, unhandled promise rejections, failed fetch calls,
- * click/navigation breadcrumbs, and flushes via keepalive fetch + sendBeacon.
+ * click/navigation breadcrumbs, and flushes via CORS-safe sendBeacon + fetch.
  */
 export class SunLogBrowser {
   private readonly options: Required<Pick<SunLogBrowserOptions, 'serverUrl' | 'apiKey' | 'serviceName' | 'environment' | 'release' | 'maxBreadcrumbs' | 'batchSize' | 'flushIntervalMs' | 'autoInstrument'>> & {
@@ -80,6 +96,7 @@ export class SunLogBrowser {
   private user: { id?: string; email?: string } = {};
   private flushTimer: ReturnType<typeof setInterval> | null = null;
   private installed = false;
+  private cleanups: Array<() => void> = [];
 
   constructor(options: SunLogBrowserOptions) {
     this.options = {
@@ -121,11 +138,29 @@ export class SunLogBrowser {
     }
   }
 
-  public captureException(error: unknown, extra?: { component?: string; info?: string; tags?: Record<string, string>; properties?: Record<string, unknown> }): void {
-    const err = error instanceof Error ? error : new Error(typeof error === 'string' ? error : JSON.stringify(error));
+  public captureException(
+    error: unknown,
+    extra?: {
+      component?: string;
+      info?: string;
+      traceId?: string;
+      method?: string;
+      url?: string;
+      statusCode?: number;
+      durationMs?: number;
+      tags?: Record<string, string>;
+      properties?: Record<string, unknown>;
+    }
+  ): void {
+    const err = error instanceof Error ? error : new Error(typeof error === 'string' ? error : safeStringify(error));
     const event = this.createEvent('error', 'frontend', err.message || String(error), {
       exceptionType: err.name || 'Error',
       stackTrace: err.stack,
+      traceId: extra?.traceId,
+      method: extra?.method,
+      url: extra?.url,
+      statusCode: extra?.statusCode,
+      durationMs: extra?.durationMs,
       tags: {
         ...(extra?.component ? { component: extra.component } : {}),
         ...(extra?.tags ?? {})
@@ -138,28 +173,40 @@ export class SunLogBrowser {
     this.enqueue(event);
   }
 
-  public log(level: SunLogLevel, message: string, properties?: Record<string, unknown>, tags?: Record<string, string>): void {
+  public log(
+    level: SunLogLevel,
+    message: string,
+    properties?: Record<string, unknown>,
+    tags?: Record<string, string>,
+    traceId?: string
+  ): void {
     const eventType = level === 'error' || level === 'fatal' ? 'frontend' : 'log';
-    const event = this.createEvent(level, eventType, message, { tags, properties });
+    const event = this.createEvent(level, eventType, message, { tags, properties, traceId });
     this.enqueue(event);
   }
 
   public flush(useBeacon = false): void {
     if (this.queue.length === 0) return;
     const batch = this.queue.splice(0, this.queue.length);
-    const body = JSON.stringify(batch);
+    const body = safeStringify(batch);
 
-    if (useBeacon && typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
+    // Measure actual UTF-8 byte length (Chinese text is 3 bytes/char; browsers enforce a 64 KiB byte ceiling)
+    const blob = typeof Blob !== 'undefined' ? new Blob([body], { type: 'text/plain;charset=UTF-8' }) : null;
+    const byteSize = blob ? blob.size : body.length * 3;
+    const fitsBeaconOrKeepalive = byteSize < 60_000;
+
+    if (useBeacon && fitsBeaconOrKeepalive && blob && typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
       const urlWithKey = `${this.ingestUrl}?apiKey=${encodeURIComponent(this.options.apiKey)}`;
-      const blob = new Blob([body], { type: 'application/json' });
-      navigator.sendBeacon(urlWithKey, blob);
-      return;
+      // Use CORS-safelisted text/plain MIME so cross-origin unload beacons never fail preflight
+      if (navigator.sendBeacon(urlWithKey, blob)) {
+        return;
+      }
     }
 
     if (typeof fetch === 'function') {
       fetch(this.ingestUrl, {
         method: 'POST',
-        keepalive: true,
+        keepalive: fitsBeaconOrKeepalive,
         headers: {
           'Content-Type': 'application/json',
           'X-SunLog-Key': this.options.apiKey
@@ -177,6 +224,14 @@ export class SunLogBrowser {
       this.flushTimer = null;
     }
     this.flush(true);
+    for (const cleanup of this.cleanups.splice(0)) {
+      try {
+        cleanup();
+      } catch {
+        // ignore
+      }
+    }
+    this.installed = false;
   }
 
   private createEvent(
@@ -186,6 +241,7 @@ export class SunLogBrowser {
     extra?: {
       exceptionType?: string;
       stackTrace?: string;
+      traceId?: string;
       statusCode?: number;
       method?: string;
       url?: string;
@@ -203,6 +259,7 @@ export class SunLogBrowser {
       serviceName: this.options.serviceName,
       environment: this.options.environment,
       release: this.options.release,
+      traceId: extra?.traceId,
       durationMs: extra?.durationMs,
       userId: this.user.id,
       userEmail: this.user.email,
@@ -240,7 +297,7 @@ export class SunLogBrowser {
     if (this.installed || typeof window === 'undefined') return;
     this.installed = true;
 
-    window.addEventListener('error', (event: ErrorEvent) => {
+    const onError = (event: ErrorEvent) => {
       if (event.error) {
         this.captureException(event.error);
       } else {
@@ -248,61 +305,88 @@ export class SunLogBrowser {
           properties: { filename: event.filename, lineno: event.lineno, colno: event.colno }
         });
       }
-    });
+    };
+    window.addEventListener('error', onError);
+    this.cleanups.push(() => window.removeEventListener('error', onError));
 
-    window.addEventListener('unhandledrejection', (event: PromiseRejectionEvent) => {
+    const onRejection = (event: PromiseRejectionEvent) => {
       this.captureException(event.reason ?? new Error('Unhandled Promise Rejection'), {
         tags: { source: 'unhandledrejection' }
       });
-    });
+    };
+    window.addEventListener('unhandledrejection', onRejection);
+    this.cleanups.push(() => window.removeEventListener('unhandledrejection', onRejection));
 
-    // Click breadcrumbs
-    window.addEventListener(
-      'click',
-      (ev: MouseEvent) => {
-        const target = ev.target as HTMLElement | null;
-        if (!target) return;
-        const tag = target.tagName.toLowerCase();
-        const id = target.id ? `#${target.id}` : '';
-        const text = (target.innerText || '').trim().slice(0, 40);
-        this.addBreadcrumb('ui.click', `点击 <${tag}${id}> ${text}`.trim());
-      },
-      { capture: true, passive: true }
-    );
+    const onClick = (ev: MouseEvent) => {
+      const rawTarget = ev.target as HTMLElement | null;
+      if (!rawTarget || typeof rawTarget.tagName !== 'string') return;
+      const target = (rawTarget.closest?.('button,a,[role="button"],input,select') as HTMLElement | null) ?? rawTarget;
+      const tag = target.tagName.toLowerCase();
+      const id = target.id ? `#${target.id}` : '';
+      const text = (target.innerText || '').trim().slice(0, 40);
+      this.addBreadcrumb('ui.click', `点击 <${tag}${id}> ${text}`.trim());
+    };
+    window.addEventListener('click', onClick, { capture: true, passive: true });
+    this.cleanups.push(() => window.removeEventListener('click', onClick, { capture: true }));
 
-    // SPA route navigation breadcrumbs
-    const origPushState = window.history.pushState.bind(window.history);
+    // SPA route navigation breadcrumbs (pushState + replaceState + popstate)
+    const origPushState = window.history.pushState;
+    const boundPushState = origPushState.bind(window.history);
     window.history.pushState = (...args: Parameters<History['pushState']>) => {
       const from = window.location.pathname;
-      origPushState(...args);
+      boundPushState(...args);
       this.addBreadcrumb('navigation', `路由切换 ${from} -> ${window.location.pathname}`);
     };
-    window.addEventListener('popstate', () => {
-      this.addBreadcrumb('navigation', `浏览器回退/前进 -> ${window.location.pathname}`);
+    const origReplaceState = window.history.replaceState;
+    const boundReplaceState = origReplaceState.bind(window.history);
+    window.history.replaceState = (...args: Parameters<History['replaceState']>) => {
+      const from = window.location.pathname;
+      boundReplaceState(...args);
+      if (from !== window.location.pathname) {
+        this.addBreadcrumb('navigation', `路由替换 ${from} -> ${window.location.pathname}`);
+      }
+    };
+    this.cleanups.push(() => {
+      window.history.pushState = origPushState;
+      window.history.replaceState = origReplaceState;
     });
+
+    const onPopState = () => {
+      this.addBreadcrumb('navigation', `浏览器回退/前进 -> ${window.location.pathname}`);
+    };
+    window.addEventListener('popstate', onPopState);
+    this.cleanups.push(() => window.removeEventListener('popstate', onPopState));
 
     // Wrap fetch to record breadcrumbs & report 5xx/network failures (skipping SunLog ingest itself)
     if (typeof window.fetch === 'function') {
-      const origFetch = window.fetch.bind(window);
+      const origFetch = window.fetch;
+      const boundFetch = origFetch.bind(window);
+      const resolvedIngestUrl = new URL(this.ingestUrl, window.location.origin).href;
       window.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
-        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
-        if (url.startsWith(this.options.serverUrl)) {
-          return origFetch(input, init);
+        const rawUrl = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        let resolvedUrl = rawUrl;
+        try {
+          resolvedUrl = new URL(rawUrl, window.location.origin).href;
+        } catch {
+          // keep rawUrl
+        }
+        if (resolvedUrl.startsWith(resolvedIngestUrl)) {
+          return boundFetch(input, init);
         }
 
-        const method = (init?.method ?? 'GET').toUpperCase();
+        const method = (init?.method ?? (input instanceof Request ? input.method : 'GET')).toUpperCase();
         const started = performance.now();
         try {
-          const resp = await origFetch(input, init);
+          const resp = await boundFetch(input, init);
           const durationMs = Math.round(performance.now() - started);
-          this.addBreadcrumb('fetch', `${method} ${url} -> ${resp.status} (${durationMs}ms)`, resp.ok ? 'info' : 'warning');
+          this.addBreadcrumb('fetch', `${method} ${rawUrl} -> ${resp.status} (${durationMs}ms)`, resp.ok ? 'info' : 'warning');
 
           if (resp.status >= 500) {
             this.enqueue(
-              this.createEvent('error', 'frontend', `HTTP ${resp.status} on ${method} ${url}`, {
+              this.createEvent('error', 'frontend', `HTTP ${resp.status} on ${method} ${rawUrl}`, {
                 exceptionType: 'HttpFetchError',
                 method,
-                url,
+                url: rawUrl,
                 statusCode: resp.status,
                 durationMs
               })
@@ -310,27 +394,46 @@ export class SunLogBrowser {
           }
           return resp;
         } catch (err) {
+          // Ignore intentional request cancellations (AbortController)
+          if (init?.signal?.aborted || (err as { name?: string } | null)?.name === 'AbortError') {
+            throw err;
+          }
           const durationMs = Math.round(performance.now() - started);
-          this.addBreadcrumb('fetch', `${method} ${url} -> NetworkError (${durationMs}ms)`, 'error');
-          this.captureException(err, { properties: { method, url, durationMs } });
+          this.addBreadcrumb('fetch', `${method} ${rawUrl} -> NetworkError (${durationMs}ms)`, 'error');
+          this.captureException(err, {
+            method,
+            url: rawUrl,
+            durationMs,
+            properties: { method, url: rawUrl, durationMs }
+          });
           throw err;
         }
       };
+      this.cleanups.push(() => {
+        window.fetch = origFetch;
+      });
     }
 
-    // Flush reliably when user hides or leaves the tab
-    document.addEventListener('visibilitychange', () => {
+    const onVisibilityChange = () => {
       if (document.visibilityState === 'hidden') {
         this.flush(true);
       }
-    });
-    window.addEventListener('pagehide', () => this.flush(true));
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    this.cleanups.push(() => document.removeEventListener('visibilitychange', onVisibilityChange));
+
+    const onPageHide = () => this.flush(true);
+    window.addEventListener('pagehide', onPageHide);
+    this.cleanups.push(() => window.removeEventListener('pagehide', onPageHide));
   }
 }
 
 let defaultClient: SunLogBrowser | null = null;
 
 export function initSunLog(options: SunLogBrowserOptions): SunLogBrowser {
+  if (defaultClient) {
+    defaultClient.destroy();
+  }
   defaultClient = new SunLogBrowser(options);
   return defaultClient;
 }
@@ -347,8 +450,10 @@ export const SunLogVuePlugin = {
   install(
     app: {
       config: {
-        errorHandler?: (err: unknown, instance: unknown, info: string) => void;
-        globalProperties?: Record<string, unknown>;
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        errorHandler?: (err: unknown, instance: any, info: string) => void;
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        globalProperties?: Record<string, any>;
       };
     },
     options: SunLogBrowserOptions
@@ -359,7 +464,8 @@ export const SunLogVuePlugin = {
     }
 
     const prevHandler = app.config.errorHandler;
-    app.config.errorHandler = (err: unknown, instance: unknown, info: string) => {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    app.config.errorHandler = (err: unknown, instance: any, info: string) => {
       const compName =
         (instance as { $options?: { name?: string; __name?: string } } | null)?.$options?.name ??
         (instance as { $options?: { __name?: string } } | null)?.$options?.__name ??

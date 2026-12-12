@@ -2,6 +2,33 @@ export type LogEventLevel = 'trace' | 'debug' | 'info' | 'warning' | 'error' | '
 export type LogEventType = 'log' | 'error' | 'frontend' | 'trace';
 export type IssueStatus = 'open' | 'fixed' | 'ignored' | 'regressed';
 export type AlertTriggerType = 'firstSeen' | 'regression' | 'spikeRate';
+export type UserRole = 'viewer' | 'developer' | 'admin';
+
+export interface UserProfile {
+  id: string;
+  username: string;
+  displayName: string;
+  email?: string;
+  role: UserRole;
+  enabled: boolean;
+  projectIds: string[];
+  createdAt: string;
+  lastLoginAt?: string;
+}
+
+export interface McpTokenSummary {
+  hasToken: boolean;
+  id?: string | null;
+  name?: string | null;
+  tokenPrefix?: string | null;
+  createdAt?: string | null;
+  lastUsedAt?: string | null;
+}
+
+export interface CreateMcpTokenResponse {
+  token: string;
+  credential: McpTokenSummary;
+}
 
 export interface ProjectInfo {
   id: string;
@@ -118,8 +145,6 @@ export interface DashboardStats {
   affectedUsers24h: number;
   totalProjects: number;
   errorRatePercent: number;
-  metadataProvider: string;
-  eventProvider: string;
   queuedInPipeline: number;
   totalIngestedSinceBoot: number;
 }
@@ -138,43 +163,6 @@ export interface AlertRule {
   lastTriggeredAt?: string;
 }
 
-export interface StorageDriverDescriptor {
-  id: string;
-  name: string;
-  category: string;
-  supportsMetadata: boolean;
-  supportsEvents: boolean;
-  recommendedScale: string;
-  highlights: string;
-}
-
-export interface StorageSystemInfo {
-  topology: {
-    metadataProvider: string;
-    eventProvider: string;
-    isHybridMode: boolean;
-    supportedDrivers: StorageDriverDescriptor[];
-  };
-  pipeline: {
-    channelCapacity: number;
-    batchSize: number;
-    flushIntervalMs: number;
-    infoSampleRate: number;
-    enableDiskWal: boolean;
-    enablePiiScrubbing: boolean;
-  };
-  security?: {
-    adminAuthEnabled: boolean;
-    requireApiKey: boolean;
-    ingestRateLimitPerMinute: number;
-  };
-  mcp?: {
-    enabled: boolean;
-    endpoint: string;
-    tools: string[];
-  };
-}
-
 export interface SourceMapArtifact {
   projectId: string;
   release: string;
@@ -183,15 +171,52 @@ export interface SourceMapArtifact {
   uploadedAt: string;
 }
 
+export class UnauthorizedError extends Error {
+  constructor(message = '登录会话已过期，请重新登录') {
+    super(message);
+    this.name = 'UnauthorizedError';
+  }
+}
+
+export function isUnauthorizedError(err: unknown): boolean {
+  return err instanceof UnauthorizedError;
+}
+
+let unauthorizedHandler: (() => void) | null = null;
+export function setUnauthorizedHandler(fn: () => void) {
+  unauthorizedHandler = fn;
+}
+
+export function triggerUnauthorized() {
+  unauthorizedHandler?.();
+}
+
 async function req<T>(url: string, init?: RequestInit): Promise<T> {
   const resp = await fetch(url, {
     credentials: 'same-origin',
     headers: { 'Content-Type': 'application/json', ...(init?.headers ?? {}) },
     ...init
   });
+  if (resp.status === 401 && !url.startsWith('/api/auth/')) {
+    unauthorizedHandler?.();
+    throw new UnauthorizedError();
+  }
   if (!resp.ok) {
-    const text = await resp.text();
-    throw new Error(text || `HTTP ${resp.status}`);
+    let errMsg = `HTTP ${resp.status}`;
+    try {
+      const text = await resp.text();
+      if (text) {
+        try {
+          const parsed = JSON.parse(text) as { error?: string; message?: string };
+          errMsg = parsed.error || parsed.message || text;
+        } catch {
+          errMsg = text;
+        }
+      }
+    } catch {
+      // ignore
+    }
+    throw new Error(errMsg);
   }
   if (resp.status === 204) return undefined as T;
   return resp.json() as Promise<T>;
@@ -209,20 +234,71 @@ function qs(params: Record<string, string | number | undefined | null>): string 
 }
 
 export const api = {
-  getAuthStatus: () => req<{ authRequired: boolean; authenticated: boolean }>('/api/auth/status'),
-  login: (password: string) =>
-    req<{ authenticated: boolean; token?: string }>('/api/auth/login', {
+  // Auth & Current User
+  getAuthStatus: () =>
+    req<{ authRequired: boolean; authenticated: boolean; user?: UserProfile }>('/api/auth/status'),
+  login: (username: string, password: string) =>
+    req<{ authenticated: boolean; token: string; user: UserProfile }>('/api/auth/login', {
       method: 'POST',
-      body: JSON.stringify({ password })
+      body: JSON.stringify({ username, password })
     }),
   logout: () => req<{ authenticated: boolean }>('/api/auth/logout', { method: 'POST' }),
+  changePassword: (oldPassword: string, newPassword: string) =>
+    req<{ ok: boolean; token?: string }>('/api/auth/change-password', {
+      method: 'POST',
+      body: JSON.stringify({ oldPassword, newPassword })
+    }),
+  getMcpToken: () => req<McpTokenSummary>('/api/auth/mcp-token'),
+  createMcpToken: (name?: string) =>
+    req<CreateMcpTokenResponse>('/api/auth/mcp-token', {
+      method: 'POST',
+      body: JSON.stringify({ name: name?.trim() || undefined })
+    }),
+  revokeMcpToken: () => req<void>('/api/auth/mcp-token', { method: 'DELETE' }),
 
+  // Users & RBAC (Admin Only)
+  getUsers: () => req<UserProfile[]>('/api/users'),
+  createUser: (payload: {
+    username: string;
+    password: string;
+    displayName?: string;
+    email?: string;
+    role: UserRole;
+    enabled?: boolean;
+    projectIds?: string[];
+  }) =>
+    req<UserProfile>('/api/users', {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    }),
+  updateUser: (
+    id: string,
+    payload: {
+      displayName?: string;
+      email?: string;
+      role?: UserRole;
+      enabled?: boolean;
+      projectIds?: string[];
+    }
+  ) =>
+    req<UserProfile>(`/api/users/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload)
+    }),
+  resetUserPassword: (id: string, newPassword: string) =>
+    req<{ ok: boolean }>(`/api/users/${encodeURIComponent(id)}/reset-password`, {
+      method: 'POST',
+      body: JSON.stringify({ newPassword })
+    }),
+  deleteUser: (id: string) => req<void>(`/api/users/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+
+  // Dashboard & Telemetry
   getDashboard: (projectId?: string, hours = 24) =>
     req<DashboardStats>(`/api/dashboard${qs({ projectId, hours })}`),
-
   getHistogram: (projectId?: string, hours = 24, bucketMinutes?: number) =>
     req<HistogramBucket[]>(`/api/histogram${qs({ projectId, hours, bucketMinutes })}`),
 
+  // Issues
   getIssues: (params: {
     projectId?: string;
     status?: string;
@@ -232,22 +308,20 @@ export const api = {
     page?: number;
     pageSize?: number;
   }) => req<PagedResult<IssueStack>>(`/api/issues${qs(params)}`),
-
   getIssueDetail: (id: string, projectId?: string) =>
     req<IssueDetailResponse>(`/api/issues/${encodeURIComponent(id)}${qs({ projectId })}`),
-
   updateIssueStatus: (id: string, status: IssueStatus, fixedInRelease?: string, projectId?: string) =>
     req<IssueStack>(`/api/issues/${encodeURIComponent(id)}/status${qs({ projectId })}`, {
       method: 'PATCH',
       body: JSON.stringify({ status, fixedInRelease })
     }),
-
   bulkUpdateIssues: (ids: string[], status: IssueStatus, fixedInRelease?: string, projectId?: string) =>
     req<{ updated: number; status: IssueStatus }>('/api/issues/bulk-status', {
       method: 'POST',
       body: JSON.stringify({ ids, status, fixedInRelease, projectId: projectId || null })
     }),
 
+  // Events & Export
   getEvents: (params: {
     projectId?: string;
     minLevel?: string;
@@ -260,7 +334,6 @@ export const api = {
     page?: number;
     pageSize?: number;
   }) => req<PagedResult<LogEvent>>(`/api/events${qs(params)}`),
-
   getExportEventsUrl: (
     format: 'csv' | 'json',
     params: {
@@ -272,53 +345,30 @@ export const api = {
     }
   ) => `/api/events/export${qs({ format, ...params })}`,
 
+  // Projects
   getProjects: () => req<ProjectInfo[]>('/api/projects'),
-
   createProject: (payload: { name: string; platform: string; retentionDays: number }) =>
-    req<ProjectInfo>('/api/projects', {
-      method: 'POST',
-      body: JSON.stringify(payload)
-    }),
-
+    req<ProjectInfo>('/api/projects', { method: 'POST', body: JSON.stringify(payload) }),
   updateProject: (id: string, payload: { name?: string; platform?: string; retentionDays?: number }) =>
-    req<ProjectInfo>(`/api/projects/${encodeURIComponent(id)}`, {
-      method: 'PATCH',
-      body: JSON.stringify(payload)
-    }),
-
+    req<ProjectInfo>(`/api/projects/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(payload) }),
   rotateProjectKey: (id: string) =>
     req<ProjectInfo>(`/api/projects/${encodeURIComponent(id)}/rotate-key`, { method: 'POST' }),
-
-  deleteProject: (id: string) =>
-    req<void>(`/api/projects/${encodeURIComponent(id)}`, { method: 'DELETE' }),
-
+  deleteProject: (id: string) => req<void>(`/api/projects/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   getSourceMaps: (projectId?: string) => req<SourceMapArtifact[]>(`/api/sourcemaps${qs({ projectId })}`),
 
+  // Alerts
   getAlerts: (projectId?: string) => req<AlertRule[]>(`/api/alerts${qs({ projectId })}`),
-
   saveAlert: (rule: Partial<AlertRule>) =>
-    req<AlertRule>('/api/alerts', {
-      method: 'POST',
-      body: JSON.stringify(rule)
-    }),
-
-  toggleAlert: (id: string) =>
-    req<AlertRule>(`/api/alerts/${encodeURIComponent(id)}/toggle`, { method: 'PATCH' }),
-
-  deleteAlert: (id: string) =>
-    req<void>(`/api/alerts/${encodeURIComponent(id)}`, { method: 'DELETE' }),
-
+    req<AlertRule>('/api/alerts', { method: 'POST', body: JSON.stringify(rule) }),
+  toggleAlert: (id: string) => req<AlertRule>(`/api/alerts/${encodeURIComponent(id)}/toggle`, { method: 'PATCH' }),
+  deleteAlert: (id: string) => req<void>(`/api/alerts/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   testAlert: (id: string) =>
     req<{ success: boolean; statusCode: number; message: string }>(`/api/alerts/${encodeURIComponent(id)}/test`, {
       method: 'POST'
     }),
 
-  getStorageInfo: () => req<StorageSystemInfo>('/api/system/storage'),
-
   simulateDemoTraffic: (projectId?: string, count = 36) =>
-    req<{ simulated: number; projectId: string }>(`/api/demo/simulate${qs({ projectId, count })}`, {
-      method: 'POST'
-    })
+    req<{ simulated: number; projectId: string }>(`/api/demo/simulate${qs({ projectId, count })}`, { method: 'POST' })
 };
 
 export function formatRelativeTime(iso?: string): string {
@@ -339,4 +389,11 @@ export function formatTimestamp(iso?: string): string {
   const d = new Date(iso);
   const pad = (n: number, len = 2) => String(n).padStart(len, '0');
   return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}.${pad(d.getMilliseconds(), 3)}`;
+}
+
+export function formatDateTime(iso?: string): string {
+  if (!iso) return '-';
+  const d = new Date(iso);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }

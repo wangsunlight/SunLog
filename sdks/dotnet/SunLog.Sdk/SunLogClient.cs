@@ -24,12 +24,13 @@ public sealed class SunLogClient : IAsyncDisposable, IDisposable
     private readonly SunLogClientOptions _options;
     private readonly HttpClient _httpClient;
     private readonly ConcurrentQueue<SunLogPayload> _queue = new();
-    private readonly SemaphoreSlim _signal = new(0, int.MaxValue);
+    private readonly SemaphoreSlim _signal = new(0, 1);
     private readonly SemaphoreSlim _sendLock = new(1, 1);
     private readonly CancellationTokenSource _cts = new();
     private readonly Task _workerTask;
     private readonly Uri _ingestUri;
 
+    private int _disposed;
     private int _currentQueued;
     private long _enqueuedCount;
     private long _sentCount;
@@ -187,6 +188,7 @@ public sealed class SunLogClient : IAsyncDisposable, IDisposable
         }
 
         var activity = Activity.Current;
+        var isW3c = activity is { IdFormat: ActivityIdFormat.W3C };
         return new SunLogPayload
         {
             Timestamp = DateTimeOffset.UtcNow,
@@ -195,8 +197,8 @@ public sealed class SunLogClient : IAsyncDisposable, IDisposable
             ServiceName = _options.ServiceName,
             Environment = _options.Environment,
             Release = _options.Release,
-            TraceId = activity?.TraceId.ToString(),
-            SpanId = activity?.SpanId.ToString(),
+            TraceId = isW3c ? activity!.TraceId.ToString() : null,
+            SpanId = isW3c ? activity!.SpanId.ToString() : null,
             DurationMs = durationMs,
             UserId = userId,
             UserEmail = userEmail,
@@ -216,6 +218,9 @@ public sealed class SunLogClient : IAsyncDisposable, IDisposable
 
     private void Enqueue(SunLogPayload payload)
     {
+        if (Volatile.Read(ref _disposed) != 0)
+            return;
+
         var cap = Math.Max(100, _options.QueueCapacity);
         if (Volatile.Read(ref _currentQueued) >= cap && _queue.TryDequeue(out _))
         {
@@ -227,8 +232,12 @@ public sealed class SunLogClient : IAsyncDisposable, IDisposable
         var count = Interlocked.Increment(ref _currentQueued);
         Interlocked.Increment(ref _enqueuedCount);
 
-        if (count == 1 || count >= _options.BatchSize)
-            _signal.Release();
+        if ((count == 1 || count % Math.Max(1, _options.BatchSize) == 0) && _signal.CurrentCount == 0)
+        {
+            try { _signal.Release(); }
+            catch (SemaphoreFullException) { }
+            catch (ObjectDisposedException) { }
+        }
     }
 
     private async Task WorkerLoopAsync(CancellationToken ct)
@@ -261,9 +270,9 @@ public sealed class SunLogClient : IAsyncDisposable, IDisposable
         }
     }
 
-    private async Task SendBatchCoreAsync(List<SunLogPayload> batch, CancellationToken ct)
+    private async Task SendBatchCoreAsync(List<SunLogPayload> batch, CancellationToken ct, int? maxRetriesOverride = null)
     {
-        var jsonBytes = JsonSerializer.SerializeToUtf8Bytes(batch, JsonOptions);
+        var jsonBytes = SerializeBatchSafe(batch);
         byte[] bodyBytes = jsonBytes;
         var isGzip = false;
 
@@ -278,7 +287,7 @@ public sealed class SunLogClient : IAsyncDisposable, IDisposable
             isGzip = true;
         }
 
-        var retries = Math.Clamp(_options.MaxRetries, 0, 5);
+        var retries = Math.Clamp(maxRetriesOverride ?? _options.MaxRetries, 0, 5);
         for (var attempt = 0; attempt <= retries; attempt++)
         {
             try
@@ -299,6 +308,14 @@ public sealed class SunLogClient : IAsyncDisposable, IDisposable
                     Interlocked.Add(ref _sentCount, batch.Count);
                     return;
                 }
+
+                // Do not retry non-transient 4xx client errors (except 408 Request Timeout & 429 Too Many Requests)
+                var code = (int)resp.StatusCode;
+                if (code >= 400 && code < 500 && code != 408 && code != 429)
+                {
+                    Interlocked.Add(ref _droppedCount, batch.Count);
+                    return;
+                }
             }
             catch when (!ct.IsCancellationRequested)
             {
@@ -312,7 +329,71 @@ public sealed class SunLogClient : IAsyncDisposable, IDisposable
         Interlocked.Add(ref _droppedCount, batch.Count);
     }
 
-    private bool IsLevelEnabled(string level) => LevelRank(level) >= LevelRank(_options.MinimumLevel);
+    private static byte[] SerializeBatchSafe(List<SunLogPayload> batch)
+    {
+        try
+        {
+            return JsonSerializer.SerializeToUtf8Bytes(batch, JsonOptions);
+        }
+        catch
+        {
+            var sanitized = new List<SunLogPayload>(batch.Count);
+            foreach (var item in batch)
+            {
+                try
+                {
+                    _ = JsonSerializer.SerializeToUtf8Bytes(item, JsonOptions);
+                    sanitized.Add(item);
+                }
+                catch
+                {
+                    var safeProps = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase);
+                    if (item.Properties is not null)
+                    {
+                        foreach (var kv in item.Properties)
+                        {
+                            try
+                            {
+                                _ = JsonSerializer.SerializeToUtf8Bytes(kv.Value, JsonOptions);
+                                safeProps[kv.Key] = kv.Value;
+                            }
+                            catch
+                            {
+                                safeProps[kv.Key] = kv.Value?.ToString();
+                            }
+                        }
+                    }
+
+                    sanitized.Add(new SunLogPayload
+                    {
+                        Id = item.Id,
+                        Timestamp = item.Timestamp,
+                        Level = item.Level,
+                        EventType = item.EventType,
+                        ServiceName = item.ServiceName,
+                        Environment = item.Environment,
+                        Release = item.Release,
+                        TraceId = item.TraceId,
+                        SpanId = item.SpanId,
+                        DurationMs = item.DurationMs,
+                        UserId = item.UserId,
+                        UserEmail = item.UserEmail,
+                        Message = item.Message,
+                        ExceptionType = item.ExceptionType,
+                        StackTrace = item.StackTrace,
+                        Breadcrumbs = item.Breadcrumbs,
+                        Http = item.Http,
+                        Tags = item.Tags,
+                        Properties = safeProps
+                    });
+                }
+            }
+
+            return JsonSerializer.SerializeToUtf8Bytes(sanitized, JsonOptions);
+        }
+    }
+
+    public bool IsLevelEnabled(string level) => LevelRank(level) >= LevelRank(_options.MinimumLevel);
 
     private static int LevelRank(string? level) => (level ?? "info").ToLowerInvariant() switch
     {
@@ -325,20 +406,30 @@ public sealed class SunLogClient : IAsyncDisposable, IDisposable
         _ => 2
     };
 
-    private static string NormalizeLevel(string level) => level.ToLowerInvariant() switch
+    private static string NormalizeLevel(string level) => (level ?? "info").Trim().ToLowerInvariant() switch
     {
-        "verbose" => "trace",
-        "information" => "info",
-        "warn" => "warning",
-        "critical" => "fatal",
-        var other => other
+        "trace" or "verbose" => "trace",
+        "debug" => "debug",
+        "info" or "information" => "info",
+        "warn" or "warning" => "warning",
+        "error" => "error",
+        "fatal" or "critical" => "fatal",
+        _ => "info"
     };
 
     public async ValueTask DisposeAsync()
     {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            return;
+
         await _cts.CancelAsync();
         try { await _workerTask; } catch { }
-        try { await FlushAsync(CancellationToken.None); } catch { }
+        try
+        {
+            using var shutdownCts = new CancellationTokenSource(TimeSpan.FromSeconds(4));
+            await FlushInternalAsync(shutdownCts.Token, maxRetriesOverride: 0);
+        }
+        catch { }
         _cts.Dispose();
         _signal.Dispose();
         _sendLock.Dispose();

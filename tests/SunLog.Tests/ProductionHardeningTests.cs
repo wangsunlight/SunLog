@@ -33,7 +33,7 @@ public sealed class ProductionHardeningTests : IAsyncLifetime
             builder.UseSetting("SunLog:Storage:Provider", "sqlite");
             builder.UseSetting("SunLog:Storage:ConnectionString", $"Data Source={dbPath};Cache=Shared");
             builder.UseSetting("SunLog:Pipeline:WalDirectory", walDir);
-            builder.UseSetting("SunLog:Security:AdminPassword", "SuperAdmin#2026");
+            builder.UseSetting("SunLog:Security:InitialAdminPassword", "SuperAdmin#2026");
             builder.UseSetting("SunLog:Security:RequireApiKey", "true");
             builder.UseSetting("SunLog:Security:SourceMapDirectory", mapDir);
         });
@@ -73,10 +73,10 @@ public sealed class ProductionHardeningTests : IAsyncLifetime
         }
 
         // 4. Admin login succeeds and unlocks console APIs
-        var badLogin = await _http.PostAsJsonAsync("/api/auth/login", new { password = "wrong" });
+        var badLogin = await _http.PostAsJsonAsync("/api/auth/login", new { username = "admin", password = "wrong" });
         Assert.Equal(HttpStatusCode.Unauthorized, badLogin.StatusCode);
 
-        var okLogin = await _http.PostAsJsonAsync("/api/auth/login", new { password = "SuperAdmin#2026" });
+        var okLogin = await _http.PostAsJsonAsync("/api/auth/login", new { username = "admin", password = "SuperAdmin#2026" });
         Assert.Equal(HttpStatusCode.OK, okLogin.StatusCode);
         var loginDoc = JsonDocument.Parse(await okLogin.Content.ReadAsStringAsync());
         var token = loginDoc.RootElement.GetProperty("token").GetString();

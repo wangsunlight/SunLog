@@ -32,6 +32,7 @@ public sealed class ServerAndSdkE2ETests : IAsyncLifetime
             builder.UseSetting("SunLog:Storage:ConnectionString", $"Data Source={dbPath};Cache=Shared");
             builder.UseSetting("SunLog:Pipeline:WalDirectory", walDir);
             builder.UseSetting("SunLog:Pipeline:FlushIntervalMs", "100");
+            builder.UseSetting("SunLog:Security:DisableAuth", "true");
         });
 
         _http = _factory.CreateClient();

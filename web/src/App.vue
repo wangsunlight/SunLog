@@ -1,79 +1,129 @@
 <script setup lang="ts">
-import { defineAsyncComponent, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
+import { Toaster, toast } from 'vue-sonner';
 import {
-  LayoutDashboard,
+  ConfigProvider,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuPortal,
+  DropdownMenuRoot,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger
+} from 'reka-ui';
+import {
+  Activity,
+  Bell,
   Bug,
-  TerminalSquare,
+  ChevronDown,
   FolderKanban,
-  SlidersHorizontal,
-  Sparkles,
+  KeyRound,
   Loader2,
-  Sun,
+  LogOut,
+  Menu,
   Moon,
-  Search,
   PanelLeftClose,
   PanelLeftOpen,
-  Menu,
+  Plug,
+  Sun,
+  Terminal,
+  Users,
   X,
-  Radio,
-  Lock,
-  LogOut
+  Zap
 } from 'lucide-vue-next';
-import { api, type ProjectInfo } from '@/api';
-import { useToast } from '@/composables/useToast';
+import { api, isUnauthorizedError, setUnauthorizedHandler, type ProjectInfo, type UserProfile } from '@/api';
 import { useTheme } from '@/composables/useTheme';
-import type { CommandAction } from '@/components/CommandPalette.vue';
+import { pushModalEscape } from '@/lib/modalStack';
+import LoginView from '@/views/LoginView.vue';
+import UiButton from '@/components/ui/UiButton.vue';
+import UiBadge from '@/components/ui/UiBadge.vue';
+import UiSelect from '@/components/ui/UiSelect.vue';
+import UiDialog from '@/components/ui/UiDialog.vue';
+import UiInput from '@/components/ui/UiInput.vue';
+import McpTokenDialog from '@/components/McpTokenDialog.vue';
 
 const OverviewView = defineAsyncComponent(() => import('@/views/OverviewView.vue'));
 const IssuesView = defineAsyncComponent(() => import('@/views/IssuesView.vue'));
 const LogsView = defineAsyncComponent(() => import('@/views/LogsView.vue'));
 const ProjectsView = defineAsyncComponent(() => import('@/views/ProjectsView.vue'));
-const SettingsView = defineAsyncComponent(() => import('@/views/SettingsView.vue'));
-const CommandPalette = defineAsyncComponent(() => import('@/components/CommandPalette.vue'));
+const AlertsView = defineAsyncComponent(() => import('@/views/AlertsView.vue'));
+const UsersView = defineAsyncComponent(() => import('@/views/UsersView.vue'));
 
-type NavKey = 'overview' | 'issues' | 'logs' | 'projects' | 'settings';
-const validTabs = new Set<NavKey>(['overview', 'issues', 'logs', 'projects', 'settings']);
+type NavKey = 'overview' | 'issues' | 'logs' | 'projects' | 'alerts' | 'users';
+const validTabs = new Set<NavKey>(['overview', 'issues', 'logs', 'projects', 'alerts', 'users']);
 
-const toast = useToast();
 const { theme, toggleTheme } = useTheme();
 
-// Optional admin auth state
+// Auth & current user
 const authChecked = ref(false);
-const authRequired = ref(false);
-const authenticated = ref(true);
-const loginPassword = ref('');
-const loginError = ref('');
-const loggingIn = ref(false);
+const authenticated = ref(false);
+const currentUser = ref<UserProfile | null>(null);
+let sessionExpiredNotified = false;
 
+const isAdmin = computed(() => currentUser.value?.role === 'admin');
+const canWrite = computed(() => currentUser.value?.role === 'admin' || currentUser.value?.role === 'developer');
+const canSimulate = computed(() => canWrite.value && (isAdmin.value || projects.value.length > 0));
+
+// Layout & navigation
+const collapsed = ref(false);
+const mobileNavOpen = ref(false);
 const activeTab = ref<NavKey>('overview');
-const sidebarCollapsed = ref(false);
-const mobileDrawerOpen = ref(false);
-const commandOpen = ref(false);
-
 const projects = ref<ProjectInfo[]>([]);
 const selectedProjectId = ref<string>('');
 const selectedIssueId = ref<string>('');
 const selectedTraceId = ref<string>('');
 const initialLogMinLevel = ref<string>('');
-const initialLogSearch = ref<string>('');
 const refreshTrigger = ref(0);
 const simulating = ref(false);
 
-const navItems: { key: NavKey; label: string; icon: unknown }[] = [
-  { key: 'overview', label: '总览仪表盘', icon: LayoutDashboard },
-  { key: 'issues', label: '异常聚合中心', icon: Bug },
-  { key: 'logs', label: '日志与实时流', icon: TerminalSquare },
-  { key: 'projects', label: '项目与接入向导', icon: FolderKanban },
-  { key: 'settings', label: '告警与存储引擎', icon: SlidersHorizontal }
-];
+// Change password & MCP personal token modals
+const pwdModalOpen = ref(false);
+const pwdSubmitting = ref(false);
+const pwdForm = reactive({ oldPassword: '', newPassword: '', confirmPassword: '' });
+const mcpModalOpen = ref(false);
+let releaseMobileNavEsc: (() => void) | null = null;
 
-const pageTitles: Record<NavKey, { title: string; subtitle: string }> = {
-  overview: { title: '总览仪表盘', subtitle: '全栈日志吞吐、异常热点分布与多引擎实时遥测' },
-  issues: { title: '异常聚合中心', subtitle: '智能堆栈指纹去重、SourceMap 源码还原、批量分诊与 Trace 瀑布' },
-  logs: { title: '日志检索与实时流', subtitle: 'FTS5 全文检索、分页导出与毫秒级 SSE Live Tail 终端' },
-  projects: { title: '项目管理与接入向导', subtitle: 'API Key 轮换管理、多语言 SDK 与 MCP 协议接入向导' },
-  settings: { title: '告警与存储引擎', subtitle: '可视化数据流拓扑、五大数据库一键部署与多通道告警开关' }
+const navItems = computed(() => {
+  const base: { key: NavKey; label: string; icon: typeof Activity }[] = [
+    { key: 'overview', label: '总览仪表盘', icon: Activity },
+    { key: 'issues', label: '异常聚合', icon: Bug },
+    { key: 'logs', label: '日志中心', icon: Terminal },
+    { key: 'projects', label: '项目管理', icon: FolderKanban },
+    { key: 'alerts', label: '告警规则', icon: Bell }
+  ];
+  if (isAdmin.value) {
+    base.push({ key: 'users', label: '用户与权限', icon: Users });
+  }
+  return base;
+});
+
+const projectOptions = computed(() => {
+  if (!isAdmin.value && projects.value.length === 0) {
+    return [{ label: '暂未分配项目', value: '' }];
+  }
+  if (!isAdmin.value && projects.value.length === 1) {
+    return [{ label: projects.value[0].name, value: projects.value[0].id }];
+  }
+  const allLabel = isAdmin.value ? '全部项目（全局视图）' : `全部已授权项目 (${projects.value.length})`;
+  return [
+    { label: allLabel, value: '' },
+    ...projects.value.map((p) => ({ label: p.name, value: p.id }))
+  ];
+});
+
+const roleMeta: Record<string, { text: string; variant: 'blue' | 'cyan' | 'muted' }> = {
+  admin: { text: '超级管理员', variant: 'blue' },
+  developer: { text: '研发成员', variant: 'cyan' },
+  viewer: { text: '只读成员', variant: 'muted' }
 };
+
+function enforceTabAccess() {
+  if (!currentUser.value) return;
+  if (activeTab.value === 'users' && !isAdmin.value) {
+    activeTab.value = 'overview';
+    syncUrl(true);
+  }
+}
 
 function readStateFromUrl() {
   if (typeof window === 'undefined') return;
@@ -84,6 +134,7 @@ function readStateFromUrl() {
   selectedIssueId.value = sp.get('issueId') ?? '';
   selectedTraceId.value = sp.get('traceId') ?? '';
   initialLogMinLevel.value = sp.get('minLevel') ?? '';
+  if (authenticated.value) enforceTabAccess();
 }
 
 function syncUrl(replace = false) {
@@ -94,89 +145,133 @@ function syncUrl(replace = false) {
   if (activeTab.value === 'issues' && selectedIssueId.value) sp.set('issueId', selectedIssueId.value);
   if (activeTab.value === 'logs' && selectedTraceId.value) sp.set('traceId', selectedTraceId.value);
   if (activeTab.value === 'logs' && initialLogMinLevel.value) sp.set('minLevel', initialLogMinLevel.value);
-
-  const query = sp.toString();
-  const nextUrl = `${window.location.pathname}${query ? `?${query}` : ''}`;
-  if (nextUrl === `${window.location.pathname}${window.location.search}`) return;
-  if (replace) window.history.replaceState(null, '', nextUrl);
-  else window.history.pushState(null, '', nextUrl);
-}
-
-async function checkAuthAndBoot() {
-  try {
-    const st = await api.getAuthStatus();
-    authRequired.value = st.authRequired;
-    authenticated.value = st.authenticated;
-  } catch {
-    authRequired.value = false;
-    authenticated.value = true;
-  } finally {
-    authChecked.value = true;
-  }
-
-  if (authenticated.value) {
-    await loadProjects();
-  }
-}
-
-async function submitLogin() {
-  if (!loginPassword.value) {
-    loginError.value = '请输入管理员密码';
-    return;
-  }
-  loggingIn.value = true;
-  loginError.value = '';
-  try {
-    await api.login(loginPassword.value);
-    authenticated.value = true;
-    loginPassword.value = '';
-    toast.success('管理员身份验证通过');
-    await loadProjects();
-  } catch {
-    loginError.value = '密码错误，请重试';
-  } finally {
-    loggingIn.value = false;
-  }
-}
-
-async function handleLogout() {
-  await api.logout();
-  authenticated.value = false;
-  toast.info('已退出管理员会话');
+  const q = sp.toString();
+  const next = `${window.location.pathname}${q ? `?${q}` : ''}`;
+  if (next === `${window.location.pathname}${window.location.search}`) return;
+  if (replace) window.history.replaceState(null, '', next);
+  else window.history.pushState(null, '', next);
 }
 
 async function loadProjects() {
   try {
     projects.value = await api.getProjects();
+    if (selectedProjectId.value && !projects.value.some((p) => p.id === selectedProjectId.value)) {
+      selectedProjectId.value = '';
+    }
+    if (!isAdmin.value && projects.value.length === 1 && !selectedProjectId.value) {
+      selectedProjectId.value = projects.value[0].id;
+    }
   } catch {
-    // Ignore transient error
+    projects.value = [];
+  }
+}
+
+async function checkAuth() {
+  try {
+    const st = await api.getAuthStatus();
+    currentUser.value = st.user ?? null;
+    if (st.authenticated) {
+      enforceTabAccess();
+      await loadProjects();
+      authenticated.value = true;
+      sessionExpiredNotified = false;
+    } else {
+      authenticated.value = false;
+    }
+  } catch {
+    authenticated.value = false;
+    currentUser.value = null;
+  } finally {
+    authChecked.value = true;
+  }
+}
+
+async function onLoggedIn(user: UserProfile) {
+  currentUser.value = user;
+  sessionExpiredNotified = false;
+  enforceTabAccess();
+  // Load & validate authorized projects BEFORE mounting workspace views (prevents stale ?projectId 403 storm)
+  await loadProjects();
+  authenticated.value = true;
+  toast.success(`欢迎回来，${user.displayName || user.username}`);
+}
+
+async function handleLogout() {
+  try {
+    await api.logout();
+  } catch {
+    // Clear local state regardless of network failure
+  } finally {
+    authenticated.value = false;
+    currentUser.value = null;
+    projects.value = [];
+    selectedProjectId.value = '';
+    selectedIssueId.value = '';
+    selectedTraceId.value = '';
+    initialLogMinLevel.value = '';
+    activeTab.value = 'overview';
+    mobileNavOpen.value = false;
+    pwdModalOpen.value = false;
+    mcpModalOpen.value = false;
+    syncUrl(true);
+    toast.info('已安全退出登录');
+  }
+}
+
+async function submitChangePassword() {
+  if (pwdSubmitting.value) return;
+  if (!pwdForm.oldPassword || !pwdForm.newPassword) {
+    toast.warning('请填写当前密码与新密码');
+    return;
+  }
+  if (pwdForm.newPassword.length < 6) {
+    toast.warning('新密码长度不能少于 6 位');
+    return;
+  }
+  if (pwdForm.newPassword !== pwdForm.confirmPassword) {
+    toast.warning('两次输入的新密码不一致');
+    return;
+  }
+  pwdSubmitting.value = true;
+  try {
+    await api.changePassword(pwdForm.oldPassword, pwdForm.newPassword);
+    toast.success('密码修改成功，历史设备会话已自动失效');
+    pwdModalOpen.value = false;
+  } catch (err) {
+    if (!isUnauthorizedError(err)) {
+      toast.error(err instanceof Error ? err.message : '修改密码失败');
+    }
+  } finally {
+    pwdSubmitting.value = false;
   }
 }
 
 async function simulateTraffic() {
-  if (simulating.value) return;
+  if (simulating.value || !canSimulate.value) return;
   simulating.value = true;
   try {
     const res = await api.simulateDemoTraffic(selectedProjectId.value || undefined, 36);
     refreshTrigger.value++;
-    toast.success(`已注入 ${res.simulated} 条全栈仿真日志与异常（含 PII 脱敏与 Trace 链路）`);
+    toast.success(`已注入 ${res.simulated} 条生产级仿真日志与异常样本`);
   } catch (err) {
-    toast.error(`模拟流量失败: ${err instanceof Error ? err.message : String(err)}`);
+    if (!isUnauthorizedError(err)) {
+      toast.error(`模拟流量失败: ${err instanceof Error ? err.message : String(err)}`);
+    }
   } finally {
     simulating.value = false;
   }
 }
 
-function navigateTo(tab: NavKey) {
-  activeTab.value = tab;
-  mobileDrawerOpen.value = false;
+function selectNav(key: NavKey) {
+  if (key === 'users' && !isAdmin.value) return;
+  activeTab.value = key;
+  mobileNavOpen.value = false;
   syncUrl(false);
 }
 
 function openIssue(issueId: string) {
   selectedIssueId.value = issueId;
   activeTab.value = 'issues';
-  mobileDrawerOpen.value = false;
   syncUrl(false);
 }
 
@@ -188,342 +283,331 @@ function handleIssueSelected(issueId: string) {
 function jumpTrace(traceId: string) {
   selectedTraceId.value = traceId;
   initialLogMinLevel.value = '';
-  initialLogSearch.value = '';
   activeTab.value = 'logs';
-  mobileDrawerOpen.value = false;
   syncUrl(false);
 }
 
 function jumpLogs(minLevel?: string) {
   selectedTraceId.value = '';
-  initialLogSearch.value = '';
   initialLogMinLevel.value = minLevel ?? '';
   activeTab.value = 'logs';
-  mobileDrawerOpen.value = false;
   syncUrl(false);
 }
 
-function handleCommand(action: CommandAction) {
-  if (action.type === 'nav') {
-    navigateTo(action.target);
-  } else if (action.type === 'simulate') {
-    simulateTraffic();
-  } else if (action.type === 'toggle-theme') {
-    toggleTheme();
-  } else if (action.type === 'log-search') {
-    initialLogSearch.value = action.query;
-    selectedTraceId.value = '';
-    initialLogMinLevel.value = '';
-    navigateTo('logs');
-  }
+function clearLogUrlFilters() {
+  selectedTraceId.value = '';
+  initialLogMinLevel.value = '';
+  syncUrl(true);
 }
 
-function onGlobalKeydown(e: KeyboardEvent) {
-  if (!authenticated.value) return;
-  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
-    e.preventDefault();
-    commandOpen.value = !commandOpen.value;
+function handleSelfProfileUpdated(updated: UserProfile) {
+  if (currentUser.value && currentUser.value.id === updated.id) {
+    currentUser.value = updated;
   }
 }
 
 watch(selectedProjectId, () => syncUrl(true));
+watch([isAdmin, activeTab], enforceTabAccess);
+watch(pwdModalOpen, (open) => {
+  if (!open) {
+    pwdForm.oldPassword = '';
+    pwdForm.newPassword = '';
+    pwdForm.confirmPassword = '';
+  }
+});
+watch(mobileNavOpen, (open) => {
+  if (open) {
+    releaseMobileNavEsc?.();
+    releaseMobileNavEsc = pushModalEscape(() => {
+      mobileNavOpen.value = false;
+    });
+  } else {
+    releaseMobileNavEsc?.();
+    releaseMobileNavEsc = null;
+  }
+});
 
 onMounted(() => {
+  setUnauthorizedHandler(() => {
+    const wasAuth = authenticated.value;
+    authenticated.value = false;
+    currentUser.value = null;
+    if (wasAuth && !sessionExpiredNotified) {
+      sessionExpiredNotified = true;
+      toast.warning('登录会话已过期或已被管理员吊销，请重新登录');
+    }
+  });
   readStateFromUrl();
-  checkAuthAndBoot();
-  window.addEventListener('keydown', onGlobalKeydown);
+  checkAuth();
   window.addEventListener('popstate', readStateFromUrl);
 });
 
 onBeforeUnmount(() => {
-  window.removeEventListener('keydown', onGlobalKeydown);
+  releaseMobileNavEsc?.();
   window.removeEventListener('popstate', readStateFromUrl);
 });
 </script>
 
 <template>
-  <!-- Optional Admin Auth Gate (only shown when SUNLOG_ADMIN_PASSWORD is configured) -->
-  <div
-    v-if="authChecked && authRequired && !authenticated"
-    class="flex min-h-screen items-center justify-center p-4"
-    style="background: var(--bg-canvas); color: var(--text-primary)"
-  >
-    <form
-      class="sun-panel sun-enter w-full max-w-sm space-y-5 p-6"
-      @submit.prevent="submitLogin"
-    >
-      <div class="flex items-center gap-3">
-        <div
-          class="flex h-10 w-10 items-center justify-center rounded-xl border"
-          style="background: var(--brand-soft); border-color: var(--brand-border); color: var(--brand-primary)"
-        >
-          <Lock class="h-5 w-5" aria-hidden="true" />
-        </div>
-        <div>
-          <h1 class="text-base font-bold" style="color: var(--text-primary)">SunLog 管理控制台</h1>
-          <p class="text-xs" style="color: var(--text-muted)">已启用生产鉴权门禁，请输入管理员密码</p>
-        </div>
-      </div>
+  <ConfigProvider :scroll-body="false">
+  <Toaster :theme="theme" position="top-center" rich-colors />
 
-      <div class="space-y-1.5">
-        <label for="admin-pwd" class="block text-xs font-medium" style="color: var(--text-secondary)">管理员密码</label>
-        <input
-          id="admin-pwd"
-          v-model="loginPassword"
-          type="password"
-          autocomplete="current-password"
-          placeholder="输入 SUNLOG_ADMIN_PASSWORD"
-          class="sun-input w-full px-3 py-2.5 text-sm"
-        />
-        <p v-if="loginError" class="text-xs font-medium" style="color: var(--status-error)">{{ loginError }}</p>
-      </div>
-
-      <button type="submit" class="sun-btn-primary w-full py-2.5 text-sm" :disabled="loggingIn">
-        {{ loggingIn ? '正在验证…' : '登录控制台' }}
-      </button>
-    </form>
+  <!-- Initial Auth Check Spinner -->
+  <div v-if="!authChecked" class="flex min-h-screen flex-col items-center justify-center gap-3 bg-background">
+    <Loader2 class="h-6 w-6 animate-spin text-primary" />
+    <span class="text-xs text-muted-foreground">正在初始化 SunLog…</span>
   </div>
 
-  <!-- Main SunLog Workbench -->
-  <div v-else class="flex min-h-screen" style="background: var(--bg-canvas); color: var(--text-primary)">
-    <!-- Mobile Drawer Scrim -->
-    <div
-      v-if="mobileDrawerOpen"
-      class="fixed inset-0 z-40 lg:hidden"
-      style="background: var(--bg-scrim); backdrop-filter: blur(4px)"
-      @click="mobileDrawerOpen = false"
-    />
+  <!-- Unauthenticated Login Page -->
+  <LoginView v-else-if="!authenticated" @logged-in="onLoggedIn" />
 
-    <!-- Desktop Collapsible Sidebar + Mobile Slide-Out Drawer -->
+  <!-- Main shadcn-vue Enterprise Shell -->
+  <div v-else class="flex min-h-screen w-full bg-background text-foreground">
+    <!-- Desktop Left Navigation Rail (hidden below md) -->
     <aside
-      class="fixed inset-y-0 left-0 z-50 flex flex-col border-r transition-all duration-200 lg:sticky lg:top-0 lg:h-screen lg:translate-x-0"
-      :class="[
-        mobileDrawerOpen ? 'translate-x-0' : '-translate-x-full',
-        sidebarCollapsed ? 'lg:w-[74px]' : 'w-64 lg:w-60'
-      ]"
-      style="background: var(--bg-sidebar); border-color: var(--border-subtle)"
-      aria-label="主导航侧边栏"
+      class="sticky top-0 hidden h-screen shrink-0 flex-col border-r border-sidebar-border bg-sidebar transition-[width] duration-200 md:flex"
+      :class="collapsed ? 'w-[64px]' : 'w-[224px]'"
     >
       <!-- Brand Header -->
-      <div
-        class="flex h-14 items-center justify-between gap-2 border-b px-4"
-        style="border-color: var(--border-subtle)"
-      >
-        <div class="flex min-w-0 items-center gap-2.5">
-          <div
-            class="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border"
-            style="background: var(--brand-soft); border-color: var(--brand-border)"
-          >
-            <svg viewBox="0 0 24 24" class="h-4 w-4" aria-hidden="true">
-              <circle cx="12" cy="12" r="7" fill="none" stroke="var(--brand-primary)" stroke-width="2.4" />
-              <circle cx="12" cy="12" r="2.8" fill="var(--status-live)" />
-            </svg>
-          </div>
-          <div v-if="!sidebarCollapsed" class="min-w-0">
-            <div class="flex items-center gap-1.5">
-              <span class="font-mono text-sm font-bold tracking-tight" style="color: var(--text-primary)">SunLog</span>
-              <span
-                class="rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold"
-                style="background: var(--brand-soft); color: var(--brand-primary)"
-              >
-                v1.0
-              </span>
-            </div>
-            <div class="truncate text-[10px]" style="color: var(--text-subtle)">Observability Platform</div>
-          </div>
+      <div class="flex h-14 items-center gap-2.5 border-b border-sidebar-border px-3.5">
+        <div class="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-primary/20 bg-primary/10">
+          <svg viewBox="0 0 24 24" class="h-4 w-4" aria-hidden="true">
+            <circle cx="12" cy="12" r="7" fill="none" stroke="var(--primary)" stroke-width="2.4" />
+            <circle cx="12" cy="12" r="2.8" fill="#10b981" />
+          </svg>
         </div>
-
-        <button
-          type="button"
-          class="hidden h-7 w-7 items-center justify-center rounded-lg transition lg:inline-flex"
-          style="color: var(--text-muted)"
-          :aria-label="sidebarCollapsed ? '展开导航栏' : '折叠导航栏'"
-          @click="sidebarCollapsed = !sidebarCollapsed"
-        >
-          <PanelLeftOpen v-if="sidebarCollapsed" class="h-4 w-4" aria-hidden="true" />
-          <PanelLeftClose v-else class="h-4 w-4" aria-hidden="true" />
-        </button>
-
-        <button
-          type="button"
-          class="inline-flex h-8 w-8 items-center justify-center rounded-lg lg:hidden"
-          style="color: var(--text-muted)"
-          aria-label="关闭菜单"
-          @click="mobileDrawerOpen = false"
-        >
-          <X class="h-4 w-4" aria-hidden="true" />
-        </button>
+        <div v-if="!collapsed" class="min-w-0 flex-1">
+          <div class="flex items-center gap-1.5">
+            <span class="font-mono text-sm font-bold tracking-tight text-foreground">SunLog</span>
+            <UiBadge variant="blue" class="px-1.5 py-0 text-[10px]">v1.0</UiBadge>
+          </div>
+          <div class="truncate text-[11px] text-muted-foreground">日志与异常追踪平台</div>
+        </div>
       </div>
 
-      <!-- Project Scope Selector -->
-      <div v-if="!sidebarCollapsed" class="px-3.5 pt-3.5 pb-1.5">
-        <label
-          for="global-project-select"
-          class="mb-1.5 block px-1 text-[10px] font-semibold uppercase tracking-wider"
-          style="color: var(--text-subtle)"
-        >
-          项目作用域
-        </label>
-        <select
-          id="global-project-select"
-          v-model="selectedProjectId"
-          class="sun-input w-full px-2.5 py-2 text-xs font-medium"
-        >
-          <option value="">全部项目（全局视图）</option>
-          <option v-for="p in projects" :key="p.id" :value="p.id">
-            {{ p.name }}
-          </option>
-        </select>
-      </div>
-
-      <!-- Navigation List -->
-      <nav class="flex-1 space-y-1 px-2.5 py-3" aria-label="功能导航">
+      <!-- Navigation Links -->
+      <nav class="flex-1 space-y-1 overflow-y-auto p-2.5" aria-label="主导航">
         <button
           v-for="item in navItems"
           :key="item.key"
           type="button"
-          class="group flex w-full items-center gap-2.5 rounded-xl px-3 py-2.5 text-xs font-medium transition"
-          :class="sidebarCollapsed ? 'justify-center px-0' : ''"
-          :style="
+          :title="collapsed ? item.label : undefined"
+          class="group flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-[13px] font-medium transition-colors"
+          :class="[
+            collapsed ? 'justify-center px-0' : '',
             activeTab === item.key
-              ? { background: 'var(--brand-soft)', color: 'var(--brand-primary)', boxShadow: 'inset 0 0 0 1px var(--brand-border)' }
-              : { color: 'var(--text-secondary)' }
-          "
-          :title="sidebarCollapsed ? item.label : undefined"
-          :aria-current="activeTab === item.key ? 'page' : undefined"
-          @click="navigateTo(item.key)"
+              ? 'bg-primary/10 text-primary dark:bg-primary/15 dark:text-blue-400'
+              : 'text-sidebar-foreground hover:bg-sidebar-accent hover:text-sidebar-accent-foreground'
+          ]"
+          @click="selectNav(item.key)"
         >
-          <component :is="item.icon" class="h-4 w-4 shrink-0" aria-hidden="true" />
-          <span v-if="!sidebarCollapsed" class="truncate">{{ item.label }}</span>
+          <component
+            :is="item.icon"
+            class="h-4 w-4 shrink-0"
+            :class="activeTab === item.key ? 'text-primary dark:text-blue-400' : 'text-muted-foreground group-hover:text-foreground'"
+          />
+          <span v-if="!collapsed" class="truncate">{{ item.label }}</span>
         </button>
       </nav>
 
-      <!-- Live Telemetry & MCP Status Footer -->
-      <div
-        v-if="!sidebarCollapsed"
-        class="border-t p-3.5 text-[11px] space-y-2"
-        style="border-color: var(--border-subtle)"
-      >
-        <div class="sun-inset flex items-center justify-between px-2.5 py-2">
-          <div class="flex items-center gap-1.5">
-            <span class="relative flex h-2 w-2" aria-hidden="true">
-              <span
-                class="absolute inline-flex h-full w-full animate-ping rounded-full opacity-75"
-                style="background: var(--status-live)"
-              />
-              <span
-                class="relative inline-flex h-2 w-2 rounded-full"
-                style="background: var(--status-live)"
-              />
-            </span>
-            <span class="font-medium" style="color: var(--text-secondary)">MCP 服务</span>
-          </div>
-          <span class="font-mono font-semibold" style="color: var(--status-live)">/mcp</span>
-        </div>
-        <div class="flex items-center justify-between px-1" style="color: var(--text-subtle)">
-          <span>协议兼容</span>
-          <span class="font-mono">SDK · OTLP · CLEF</span>
-        </div>
+      <!-- Bottom Collapse Trigger -->
+      <div class="border-t border-sidebar-border p-2.5">
         <button
-          v-if="authRequired"
           type="button"
-          class="sun-btn-secondary flex w-full items-center justify-center gap-1.5 py-1.5 text-[11px]"
-          @click="handleLogout"
+          class="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs text-muted-foreground transition-colors hover:bg-sidebar-accent hover:text-foreground"
+          :class="collapsed ? 'justify-center px-0' : ''"
+          :aria-label="collapsed ? '展开侧边栏' : '折叠侧边栏'"
+          @click="collapsed = !collapsed"
         >
-          <LogOut class="h-3 w-3" aria-hidden="true" />
-          退出管理员登录
+          <PanelLeftOpen v-if="collapsed" class="h-4 w-4 shrink-0" />
+          <PanelLeftClose v-else class="h-4 w-4 shrink-0" />
+          <span v-if="!collapsed">收起导航</span>
         </button>
       </div>
     </aside>
 
-    <!-- Main Workspace Column -->
-    <div class="flex min-w-0 flex-1 flex-col">
-      <!-- Sticky Frosted Glass Top Bar -->
-      <header
-        class="sticky top-0 z-30 flex h-14 items-center justify-between gap-3 border-b px-4 backdrop-blur-md sm:px-6"
-        style="background: var(--bg-glass); border-color: var(--border-subtle)"
-      >
-        <div class="flex min-w-0 items-center gap-3">
-          <button
-            type="button"
-            class="sun-btn-secondary inline-flex h-9 w-9 shrink-0 items-center justify-center lg:hidden"
-            aria-label="打开导航菜单"
-            @click="mobileDrawerOpen = true"
-          >
-            <Menu class="h-4 w-4" aria-hidden="true" />
-          </button>
+    <!-- Mobile Slide-Over Navigation Drawer (< md) -->
+    <Teleport to="body">
+      <Transition name="sun-fade">
+        <div
+          v-if="mobileNavOpen"
+          class="fixed inset-0 z-[1040] bg-black/45 md:hidden"
+          aria-hidden="true"
+          @click="mobileNavOpen = false"
+        />
+      </Transition>
+      <Transition name="sun-drawer-left">
+        <div
+          v-if="mobileNavOpen"
+          role="dialog"
+          aria-modal="true"
+          aria-label="移动端导航"
+          class="fixed inset-y-0 left-0 z-[1050] flex h-full w-[256px] flex-col border-r border-sidebar-border bg-sidebar shadow-xl [contain:layout_style_paint] focus:outline-none md:hidden"
+        >
+          <div class="flex h-14 items-center justify-between border-b border-sidebar-border px-4">
+            <div class="flex items-center gap-2">
+              <div class="flex h-7 w-7 items-center justify-center rounded-lg border border-primary/20 bg-primary/10">
+                <svg viewBox="0 0 24 24" class="h-4 w-4" aria-hidden="true">
+                  <circle cx="12" cy="12" r="7" fill="none" stroke="var(--primary)" stroke-width="2.4" />
+                  <circle cx="12" cy="12" r="2.8" fill="#10b981" />
+                </svg>
+              </div>
+              <span class="font-mono text-sm font-bold text-foreground">SunLog</span>
+            </div>
+            <button
+              type="button"
+              aria-label="Close"
+              class="flex h-7 w-7 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground"
+              @click="mobileNavOpen = false"
+            >
+              <X class="pointer-events-none h-4 w-4" />
+            </button>
+          </div>
 
-          <div class="min-w-0">
-            <h1 class="truncate text-sm font-bold sm:text-base" style="color: var(--text-primary)">
-              {{ pageTitles[activeTab].title }}
-            </h1>
-            <p class="hidden truncate text-[11px] md:block" style="color: var(--text-muted)">
-              {{ pageTitles[activeTab].subtitle }}
-            </p>
+          <nav class="flex-1 space-y-1 overflow-y-auto overscroll-contain p-3" aria-label="移动端导航">
+            <button
+              v-for="item in navItems"
+              :key="item.key"
+              type="button"
+              class="flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-[13px] font-medium transition-colors"
+              :class="
+                activeTab === item.key
+                  ? 'bg-primary/10 text-primary dark:bg-primary/15 dark:text-blue-400'
+                  : 'text-sidebar-foreground hover:bg-sidebar-accent hover:text-sidebar-accent-foreground'
+              "
+              @click="selectNav(item.key)"
+            >
+              <component :is="item.icon" class="h-4 w-4 shrink-0" />
+              <span>{{ item.label }}</span>
+            </button>
+          </nav>
+        </div>
+      </Transition>
+    </Teleport>
+
+    <!-- Main Right Column -->
+    <div class="flex min-w-0 flex-1 flex-col">
+      <!-- Sticky Top Bar -->
+      <header class="sticky top-0 z-30 flex h-14 items-center justify-between gap-2 border-b border-border bg-card px-3.5 sm:px-5">
+        <div class="flex min-w-0 items-center gap-2">
+          <UiButton
+            variant="ghost"
+            size="icon"
+            class="md:hidden"
+            aria-label="打开导航菜单"
+            @click="mobileNavOpen = true"
+          >
+            <Menu class="h-4 w-4" />
+          </UiButton>
+
+          <div class="w-[155px] sm:w-[220px]">
+            <UiSelect
+              v-model="selectedProjectId"
+              :options="projectOptions"
+              :disabled="!isAdmin && projects.length <= 1"
+              aria-label="选择项目作用域"
+              placeholder="选择项目作用域"
+            />
           </div>
         </div>
 
-        <div class="flex shrink-0 items-center gap-2">
-          <!-- Command Palette Trigger -->
-          <button
-            type="button"
-            class="sun-btn-secondary hidden h-9 items-center gap-2 px-3 text-xs sm:inline-flex"
-            aria-label="打开全局命令面板"
-            @click="commandOpen = true"
-          >
-            <Search class="h-3.5 w-3.5" style="color: var(--text-muted)" aria-hidden="true" />
-            <span style="color: var(--text-muted)">命令 / 全文查日志</span>
-            <kbd
-              class="rounded border px-1.5 py-0.5 font-mono text-[10px]"
-              style="background: var(--bg-inset); border-color: var(--border-subtle); color: var(--text-subtle)"
-            >
-              Ctrl K
-            </kbd>
-          </button>
-
-          <!-- Live Tail Quick Jump -->
-          <button
-            type="button"
-            class="sun-btn-secondary hidden h-9 items-center gap-1.5 px-2.5 text-xs xl:inline-flex"
-            aria-label="前往实时日志流"
-            @click="navigateTo('logs')"
-          >
-            <Radio class="h-3.5 w-3.5" style="color: var(--status-live)" aria-hidden="true" />
-            <span>Live Tail</span>
-          </button>
-
-          <!-- Light / Dark Theme Switcher -->
-          <button
-            type="button"
-            class="sun-btn-secondary inline-flex h-9 w-9 items-center justify-center"
-            :aria-label="theme === 'dark' ? '切换为明亮日间模式' : '切换为深邃暗夜模式'"
-            :title="theme === 'dark' ? '切换为明亮模式' : '切换为暗夜模式'"
-            @click="toggleTheme"
-          >
-            <Sun v-if="theme === 'dark'" class="h-4 w-4" style="color: var(--brand-primary)" aria-hidden="true" />
-            <Moon v-else class="h-4 w-4" style="color: var(--text-secondary)" aria-hidden="true" />
-          </button>
-
-          <!-- Primary Action -->
-          <button
-            type="button"
-            class="sun-btn-primary inline-flex h-9 items-center gap-1.5 px-3.5 text-xs shadow-sm"
-            :disabled="simulating"
+        <div class="flex shrink-0 items-center gap-1.5 sm:gap-2">
+          <UiButton
+            v-if="canSimulate"
+            size="sm"
+            :loading="simulating"
             @click="simulateTraffic"
           >
-            <Loader2 v-if="simulating" class="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-            <Sparkles v-else class="h-3.5 w-3.5" aria-hidden="true" />
-            <span>模拟生产流量</span>
-          </button>
+            <Zap class="h-3.5 w-3.5" />
+            <span class="hidden sm:inline">模拟生产流量</span>
+            <span class="sm:hidden">模拟</span>
+          </UiButton>
+
+          <UiButton
+            variant="outline"
+            size="icon"
+            :title="theme === 'light' ? '切换为暗夜模式' : '切换为明亮模式'"
+            :aria-label="theme === 'light' ? '切换为暗夜模式' : '切换为明亮模式'"
+            @click="toggleTheme"
+          >
+            <Moon v-if="theme === 'light'" class="h-4 w-4" />
+            <Sun v-else class="h-4 w-4" />
+          </UiButton>
+
+          <!-- User Profile Dropdown (Reka UI) -->
+          <DropdownMenuRoot>
+            <DropdownMenuTrigger as-child>
+              <button
+                type="button"
+                aria-label="个人账号菜单"
+                class="flex h-8 items-center gap-2 rounded-lg border border-transparent px-1.5 text-xs transition-colors hover:border-border hover:bg-accent sm:px-2"
+              >
+                <span class="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-primary text-[11px] font-semibold text-primary-foreground">
+                  {{ (currentUser?.displayName || currentUser?.username || 'U').slice(0, 1).toUpperCase() }}
+                </span>
+                <span class="hidden max-w-[96px] truncate font-medium text-foreground sm:inline">
+                  {{ currentUser?.displayName || currentUser?.username }}
+                </span>
+                <UiBadge
+                  v-if="currentUser"
+                  :variant="roleMeta[currentUser.role]?.variant || 'muted'"
+                  class="hidden lg:inline-flex"
+                >
+                  {{ roleMeta[currentUser.role]?.text }}
+                </UiBadge>
+                <ChevronDown class="h-3.5 w-3.5 text-muted-foreground" />
+              </button>
+            </DropdownMenuTrigger>
+
+            <DropdownMenuPortal>
+              <DropdownMenuContent
+                align="end"
+                :side-offset="6"
+                class="sun-popover-in z-[1200] min-w-[196px] rounded-xl border border-border bg-popover p-1.5 text-popover-foreground shadow-lg"
+              >
+                <DropdownMenuLabel class="px-2.5 py-1.5">
+                  <div class="text-xs font-semibold text-foreground">
+                    {{ currentUser?.displayName || currentUser?.username }}
+                  </div>
+                  <div class="font-mono text-[11px] font-normal text-muted-foreground">
+                    @{{ currentUser?.username }}
+                  </div>
+                </DropdownMenuLabel>
+                <DropdownMenuSeparator class="my-1 h-px bg-border" />
+                <DropdownMenuItem
+                  class="flex cursor-pointer items-center gap-2 rounded-md px-2.5 py-1.5 text-xs outline-none transition-colors hover:bg-accent focus:bg-accent"
+                  @select="mcpModalOpen = true"
+                >
+                  <Plug class="h-3.5 w-3.5 text-muted-foreground" />
+                  MCP 个人凭证
+                </DropdownMenuItem>
+                <DropdownMenuItem
+                  class="flex cursor-pointer items-center gap-2 rounded-md px-2.5 py-1.5 text-xs outline-none transition-colors hover:bg-accent focus:bg-accent"
+                  @select="pwdModalOpen = true"
+                >
+                  <KeyRound class="h-3.5 w-3.5 text-muted-foreground" />
+                  修改登录密码
+                </DropdownMenuItem>
+                <DropdownMenuItem
+                  class="flex cursor-pointer items-center gap-2 rounded-md px-2.5 py-1.5 text-xs text-destructive outline-none transition-colors hover:bg-destructive/10 focus:bg-destructive/10"
+                  @select="handleLogout"
+                >
+                  <LogOut class="h-3.5 w-3.5" />
+                  退出登录
+                </DropdownMenuItem>
+              </DropdownMenuContent>
+            </DropdownMenuPortal>
+          </DropdownMenuRoot>
         </div>
       </header>
 
-      <!-- Main Viewport -->
-      <main class="mx-auto w-full max-w-[1600px] flex-1 p-4 sm:p-6">
+      <!-- Workspace Canvas -->
+      <main class="mx-auto w-full max-w-[1560px] flex-1 p-4 sm:p-5">
         <OverviewView
           v-if="activeTab === 'overview'"
           :project-id="selectedProjectId"
           :refresh-trigger="refreshTrigger"
+          :can-write="canSimulate"
           @open-issue="openIssue"
           @jump-logs="jumpLogs"
           @simulate="simulateTraffic"
@@ -533,6 +617,7 @@ onBeforeUnmount(() => {
           :project-id="selectedProjectId"
           :initial-issue-id="selectedIssueId"
           :refresh-trigger="refreshTrigger"
+          :can-write="canWrite"
           @issue-selected="handleIssueSelected"
           @jump-trace="jumpTrace"
         />
@@ -541,46 +626,59 @@ onBeforeUnmount(() => {
           :project-id="selectedProjectId"
           :initial-trace-id="selectedTraceId"
           :initial-min-level="initialLogMinLevel"
-          :initial-search="initialLogSearch"
           :refresh-trigger="refreshTrigger"
+          @clear-url-filters="clearLogUrlFilters"
         />
         <ProjectsView
           v-else-if="activeTab === 'projects'"
+          :is-admin="isAdmin"
           @projects-changed="loadProjects"
         />
-        <SettingsView v-else />
+        <AlertsView
+          v-else-if="activeTab === 'alerts'"
+          :projects="projects"
+          :selected-project-id="selectedProjectId"
+          :is-admin="isAdmin"
+          :can-write="canWrite"
+        />
+        <UsersView
+          v-else-if="activeTab === 'users' && isAdmin"
+          :projects="projects"
+          :current-user-id="currentUser?.id || ''"
+          @self-updated="handleSelfProfileUpdated"
+        />
       </main>
     </div>
-
-    <!-- Global Command Palette -->
-    <CommandPalette
-      :open="commandOpen"
-      :is-dark="theme === 'dark'"
-      @close="commandOpen = false"
-      @execute="handleCommand"
-    />
-
-    <!-- Accessible Live Toast Region -->
-    <div
-      class="pointer-events-none fixed right-4 bottom-4 z-50 flex flex-col gap-2"
-      role="status"
-      aria-live="polite"
-      aria-atomic="true"
-    >
-      <div
-        v-for="t in toast.toasts.value"
-        :key="t.id"
-        class="sun-enter pointer-events-auto max-w-sm rounded-xl border px-4 py-2.5 text-xs font-medium backdrop-blur-md"
-        :style="
-          t.type === 'error'
-            ? { background: 'var(--bg-surface)', borderColor: 'var(--status-error-border)', color: 'var(--status-error)', boxShadow: 'var(--shadow-overlay)' }
-            : t.type === 'success'
-              ? { background: 'var(--bg-surface)', borderColor: 'var(--status-live-border)', color: 'var(--status-live)', boxShadow: 'var(--shadow-overlay)' }
-              : { background: 'var(--bg-surface)', borderColor: 'var(--brand-border)', color: 'var(--brand-primary)', boxShadow: 'var(--shadow-overlay)' }
-        "
-      >
-        {{ t.message }}
-      </div>
-    </div>
   </div>
+
+  <!-- Change Password Dialog -->
+  <UiDialog
+    v-model:open="pwdModalOpen"
+    title="修改登录密码"
+    description="修改当前账号密码后立即生效，新密码不少于 6 位。"
+    max-width="max-w-md"
+  >
+    <form id="change-pwd-form" class="space-y-3.5" @submit.prevent="submitChangePassword">
+      <div class="space-y-1.5">
+        <label class="text-xs font-medium text-foreground">当前密码 <span class="text-destructive">*</span></label>
+        <UiInput v-model="pwdForm.oldPassword" type="password" placeholder="请输入当前密码" autocomplete="current-password" />
+      </div>
+      <div class="space-y-1.5">
+        <label class="text-xs font-medium text-foreground">新密码（至少 6 位） <span class="text-destructive">*</span></label>
+        <UiInput v-model="pwdForm.newPassword" type="password" placeholder="请输入新密码" autocomplete="new-password" />
+      </div>
+      <div class="space-y-1.5">
+        <label class="text-xs font-medium text-foreground">确认新密码 <span class="text-destructive">*</span></label>
+        <UiInput v-model="pwdForm.confirmPassword" type="password" placeholder="请再次输入新密码" autocomplete="new-password" />
+      </div>
+    </form>
+    <template #footer>
+      <UiButton variant="outline" size="sm" @click="pwdModalOpen = false">取消</UiButton>
+      <UiButton type="submit" form="change-pwd-form" size="sm" :loading="pwdSubmitting">确认修改</UiButton>
+    </template>
+  </UiDialog>
+
+  <!-- Per-User Personal MCP Credential Dialog -->
+  <McpTokenDialog v-model:open="mcpModalOpen" :user="currentUser" />
+  </ConfigProvider>
 </template>

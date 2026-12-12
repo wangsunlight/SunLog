@@ -107,7 +107,8 @@ public sealed partial class PiiScrubber
 
     private static object? ScrubObjectRecursive(object? value, int depth)
     {
-        if (value is null || depth > 8) return value;
+        if (value is null) return null;
+        if (depth > 8) return value is string s ? ScrubText(s) : "[TRUNCATED]";
 
         switch (value)
         {
@@ -159,7 +160,7 @@ public sealed partial class PiiScrubber
 
     private static object? ScrubJsonElement(JsonElement el, int depth)
     {
-        if (depth > 8) return el.ToString();
+        if (depth > 8) return "[TRUNCATED]";
 
         return el.ValueKind switch
         {
@@ -168,13 +169,20 @@ public sealed partial class PiiScrubber
             JsonValueKind.True => true,
             JsonValueKind.False => false,
             JsonValueKind.Null or JsonValueKind.Undefined => null,
-            JsonValueKind.Object => el.EnumerateObject().ToDictionary(
-                p => p.Name,
-                p => IsSensitiveKey(p.Name) ? (object?)"[REDACTED]" : ScrubJsonElement(p.Value, depth + 1),
-                StringComparer.OrdinalIgnoreCase),
+            JsonValueKind.Object => ScrubJsonObject(el, depth + 1),
             JsonValueKind.Array => el.EnumerateArray().Select(item => ScrubJsonElement(item, depth + 1)).ToList(),
             _ => ScrubText(el.GetRawText())
         };
+    }
+
+    private static Dictionary<string, object?> ScrubJsonObject(JsonElement el, int nextDepth)
+    {
+        var dict = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase);
+        foreach (var p in el.EnumerateObject())
+        {
+            dict[p.Name] = IsSensitiveKey(p.Name) ? "[REDACTED]" : ScrubJsonElement(p.Value, nextDepth);
+        }
+        return dict;
     }
 
     public static string ScrubText(string? input)
@@ -201,7 +209,9 @@ public sealed partial class PiiScrubber
         || key.Contains("apikey", StringComparison.OrdinalIgnoreCase)
         || key.Contains("api_key", StringComparison.OrdinalIgnoreCase)
         || key.Contains("authorization", StringComparison.OrdinalIgnoreCase)
-        || key.Contains("privatekey", StringComparison.OrdinalIgnoreCase);
+        || key.Contains("privatekey", StringComparison.OrdinalIgnoreCase)
+        || key.Contains("private_key", StringComparison.OrdinalIgnoreCase)
+        || key.Contains("client_secret", StringComparison.OrdinalIgnoreCase);
 
     [GeneratedRegex(@"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----", RegexOptions.Compiled)]
     private static partial Regex PemPrivateKeyRegex();
@@ -212,7 +222,7 @@ public sealed partial class PiiScrubber
     [GeneratedRegex(@"Basic\s+[A-Za-z0-9+/]{12,}={0,2}", RegexOptions.IgnoreCase | RegexOptions.Compiled)]
     private static partial Regex BasicAuthRegex();
 
-    [GeneratedRegex(@"\b(?:sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9\-_]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|sl_[A-Za-z0-9_]{20,})\b", RegexOptions.Compiled)]
+    [GeneratedRegex(@"\b(?:sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9\-_]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|sl_[A-Za-z0-9_\-]{20,})\b", RegexOptions.Compiled)]
     private static partial Regex ApiKeyRegex();
 
     [GeneratedRegex(@"\beyJ[A-Za-z0-9\-_]{10,}\.eyJ[A-Za-z0-9\-_]{10,}\.[A-Za-z0-9\-_]{10,}\b", RegexOptions.Compiled)]

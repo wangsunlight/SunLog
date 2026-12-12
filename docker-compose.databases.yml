@@ -30,6 +30,7 @@ services:
   sunlog-postgres:
     build: .
     profiles: ["postgres"]
+    restart: unless-stopped
     depends_on:
       postgres:
         condition: service_healthy
@@ -38,6 +39,9 @@ services:
     environment:
       SUNLOG_STORAGE_PROVIDER: postgres
       SUNLOG_STORAGE_CONNECTION: "Host=postgres;Port=5432;Database=sunlog;Username=sunlog;Password=sunlog_change_me"
+      SUNLOG_ADMIN_PASSWORD: "${SUNLOG_ADMIN_PASSWORD:-admin123}"
+      SUNLOG_TOKEN_SECRET: "${SUNLOG_TOKEN_SECRET:-}"
+      SUNLOG_REQUIRE_API_KEY: "${SUNLOG_REQUIRE_API_KEY:-false}"
     volumes:
       - sunlog_wal:/app/data
 
@@ -64,6 +68,7 @@ services:
   sunlog-mysql:
     build: .
     profiles: ["mysql"]
+    restart: unless-stopped
     depends_on:
       mysql:
         condition: service_healthy
@@ -72,6 +77,9 @@ services:
     environment:
       SUNLOG_STORAGE_PROVIDER: mysql
       SUNLOG_STORAGE_CONNECTION: "Server=mysql;Port=3306;Database=sunlog;Uid=sunlog;Pwd=sunlog_change_me;"
+      SUNLOG_ADMIN_PASSWORD: "${SUNLOG_ADMIN_PASSWORD:-admin123}"
+      SUNLOG_TOKEN_SECRET: "${SUNLOG_TOKEN_SECRET:-}"
+      SUNLOG_REQUIRE_API_KEY: "${SUNLOG_REQUIRE_API_KEY:-false}"
     volumes:
       - sunlog_wal:/app/data
 
@@ -88,15 +96,21 @@ services:
       CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: 1
     volumes:
       - ch_data:/var/lib/clickhouse
+    healthcheck:
+      test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://localhost:8123/ping || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
 
   sunlog-clickhouse:
     build: .
     profiles: ["clickhouse"]
+    restart: unless-stopped
     depends_on:
       postgres:
         condition: service_healthy
       clickhouse:
-        condition: service_started
+        condition: service_healthy
     ports:
       - "5100:5100"
     environment:
@@ -105,6 +119,9 @@ services:
       SUNLOG_EVENT_PROVIDER: clickhouse
       SUNLOG_EVENT_CONNECTION: "Host=clickhouse;Port=8123;Database=sunlog;Username=default;Password="
       SUNLOG_CLICKHOUSE_DATABASE: sunlog
+      SUNLOG_ADMIN_PASSWORD: "${SUNLOG_ADMIN_PASSWORD:-admin123}"
+      SUNLOG_TOKEN_SECRET: "${SUNLOG_TOKEN_SECRET:-}"
+      SUNLOG_REQUIRE_API_KEY: "${SUNLOG_REQUIRE_API_KEY:-false}"
     volumes:
       - sunlog_wal:/app/data
 
@@ -118,15 +135,25 @@ services:
     ports:
       - "8030:8030"
       - "9030:9030"
+    volumes:
+      - doris_fe_meta:/opt/apache-doris/fe/doris-meta
+      - doris_be_storage:/opt/apache-doris/be/storage
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:8030/api/bootstrap | grep -q '\"msg\":\"OK\"' || exit 1"]
+      interval: 10s
+      timeout: 5s
+      start_period: 30s
+      retries: 20
 
   sunlog-doris:
     build: .
     profiles: ["doris"]
+    restart: unless-stopped
     depends_on:
       mysql:
         condition: service_healthy
       doris:
-        condition: service_started
+        condition: service_healthy
     ports:
       - "5100:5100"
     environment:
@@ -138,6 +165,9 @@ services:
       SUNLOG_DORIS_DATABASE: sunlog
       SUNLOG_DORIS_USER: root
       SUNLOG_DORIS_PASSWORD: ""
+      SUNLOG_ADMIN_PASSWORD: "${SUNLOG_ADMIN_PASSWORD:-admin123}"
+      SUNLOG_TOKEN_SECRET: "${SUNLOG_TOKEN_SECRET:-}"
+      SUNLOG_REQUIRE_API_KEY: "${SUNLOG_REQUIRE_API_KEY:-false}"
     volumes:
       - sunlog_wal:/app/data
 
@@ -145,4 +175,6 @@ volumes:
   pg_data:
   mysql_data:
   ch_data:
+  doris_fe_meta:
+  doris_be_storage:
   sunlog_wal:

@@ -16,7 +16,8 @@
 
 相比传统自建部署动辄需要 Elasticsearch + Redis + Kafka + 8GB 内存的重型方案，**SunLog** 将 ASP.NET Core 后端与 Vue 3 中文控制台打包为**单一轻量级容器**，从个人/中小团队零配置 SQLite 起步，业务增长后无需改写任何业务代码即可平滑扩展至亿级 OLAP 数仓：
 
-- **单容器一键部署**：内置 Vue 3 + Tailwind + ECharts 暗色工业级中文控制台，`docker compose up -d` 10 秒可用。
+- **单容器一键部署**：内置 Vue 3 + **shadcn-vue**（Reka UI + Tailwind CSS v4）+ ECharts 现代开发者风格控制台（默认清爽浅色 + Linear 暗夜极客主题一键秒切），内置直观的 **原始日志终端流 Tab** 与结构化表格双视图，`docker compose up -d` 10 秒可用。
+- **完整用户体系与项目级 RBAC 权限隔离**：默认开启认证鉴权（首次启动自动初始化 `admin / admin123`），采用 PBKDF2-SHA256 加盐哈希与 HMAC-SHA256 会话签名，支持 **超级管理员 / 研发成员 / 只读成员** 三级角色与细粒度项目访问授权（全面覆盖控制台接口与 `/mcp`）。
 - **五大数据库插件化存储（支持单库与混合 OLAP 模式）**：
   - **SQLite 3**（默认零配置）：WAL 并发模式 + FTS5 全文检索。
   - **MySQL 8+**：InnoDB + `FULLTEXT KEY` + 批量多行极速写入。
@@ -41,13 +42,13 @@ cd SunLog
 docker compose up -d
 ```
 
-浏览器访问 **`http://localhost:5100`**，点击右上角 **「模拟生产流量」** 即可立刻体验：
-1. 24 小时 ECharts 异常尖峰趋势图
+浏览器访问 **`http://localhost:5100`**，使用默认管理员账号 **`admin` / `admin123`** 登录，点击右上角 **「模拟生产流量」** 即可立刻体验：
+1. 24 小时 ECharts 异常尖峰趋势图与服务热点排行
 2. `.NET` 后端超时、空引用与 `Vue 3` 前端报错自动聚合与去重
-3. 跨前后端分布式 `TraceId` 链路联动与用户行为面包屑回放
-4. 全字段深度 PII 敏感凭据脱敏与 FTS5 Trigram 毫秒级全文检索
+3. 直观的等宽 **原始日志 Tab**（高亮搜索、内联堆栈、实时流、右侧抽屉详情）与跨前后端 `TraceId` 链路联动
+4. 独立项目管理、告警规则、用户角色与项目级权限隔离
 
-> **默认示例项目 API Key**：`sl_demo_default_key_sunlog`
+> **默认管理员账号**：`admin` / `admin123`（可通过 `SUNLOG_ADMIN_PASSWORD` 覆盖） · **默认示例项目 API Key**：`sl_demo_default_key_sunlog`
 
 ---
 
@@ -118,11 +119,16 @@ app.mount('#app');
   "mcpServers": {
     "sunlog": {
       "url": "http://localhost:5100/mcp",
-      "transport": "streamable-http"
+      "transport": "streamable-http",
+      "headers": {
+        "Authorization": "Bearer sl_mcp_<你的个人MCP凭证>"
+      }
     }
   }
 }
 ```
+
+> 每位登录用户均可在控制台右上角账号菜单中点击 **「MCP 个人凭证」**（或调用 `POST /api/auth/mcp-token`）创建、轮换或吊销专属的 `sl_mcp_...` 凭证；个人凭证仅限调用 `/mcp` 接口并自动继承所属账号的角色与项目级 RBAC 权限隔离。
 
 内置 5 个高频工具：`list_issues`、`get_issue_detail`、`search_logs`、`get_trace_timeline`、`resolve_issue`。
 
@@ -166,7 +172,7 @@ dotnet run --project src/SunLog.Server
 
 ## 🔒 生产安全基线与前端 SourceMap 源码还原
 
-- **可选管理门禁**：配置环境变量 `SUNLOG_ADMIN_PASSWORD` 即可自动启用控制台登录门禁与 `/api/*`、`/mcp` 的 HMAC-SHA256 鉴权（留空则保持零配置开箱即用）。
+- **默认启用的用户认证与 RBAC 鉴权**：首次启动自动创建超级管理员 `admin`（默认密码 `admin123`，可通过环境变量 `SUNLOG_ADMIN_PASSWORD` 覆盖，并配置 `SUNLOG_TOKEN_SECRET` 固定签名密钥）；支持管理员后台统一创建成员账号、分配角色（超级管理员 / 研发成员 / 只读成员）及细粒度项目访问权限，严格保护所有 `/api/*` 与 `/mcp` 接口（仅本地隔离测试可按需设置 `SUNLOG_DISABLE_AUTH=true`）。
 - **强制 API Key 与限流保护**：配置 `SUNLOG_REQUIRE_API_KEY=true` 禁止匿名上报；内置按 Key / IP 维度的摄取限流与载荷上限保护（超限返回 `429` / `413`），畸形 JSON 返回规范 `400`。
 - **SourceMap v3 源码还原**：CI 构建后调用 `POST /api/v1/sourcemaps?release=1.0.0&fileName=app.js.map` 上传 `.map`，前端压缩报错自动还原至原始 `.vue`/`.ts` 文件路径、精准行号与上下文代码片段。
 

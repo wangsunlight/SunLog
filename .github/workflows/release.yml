@@ -58,22 +58,34 @@ jobs:
           dotnet pack sdks/dotnet/SunLog.Sdk.AspNetCore/SunLog.Sdk.AspNetCore.csproj -c Release -p:PackageVersion=$VERSION -o ./artifacts
 
       - name: Publish to NuGet (when NUGET_API_KEY is configured)
-        if: ${{ secrets.NUGET_API_KEY != '' }}
-        run: dotnet nuget push "./artifacts/*.nupkg" --api-key "${{ secrets.NUGET_API_KEY }}" --source https://api.nuget.org/v3/index.json --skip-duplicate
+        env:
+          NUGET_API_KEY: ${{ secrets.NUGET_API_KEY }}
+        run: |
+          if [ -n "$NUGET_API_KEY" ]; then
+            dotnet nuget push "./artifacts/*.nupkg" --api-key "$NUGET_API_KEY" --source https://api.nuget.org/v3/index.json --skip-duplicate
+          else
+            echo "NUGET_API_KEY not configured; skipping NuGet publish."
+          fi
 
       - name: Build & Pack @sunlog/browser
         working-directory: sdks/web/sunlog-browser
         run: |
-          npm install --no-audit --no-fund
+          VERSION="${GITHUB_REF_NAME#v}"
+          npm version "$VERSION" --no-git-tag-version --allow-same-version
+          npm ci --no-audit --no-fund || npm install --no-audit --no-fund
           npm run build
           npm pack --pack-destination ../../../artifacts
 
       - name: Publish to npm (when NPM_TOKEN is configured)
-        if: ${{ secrets.NPM_TOKEN != '' }}
         working-directory: sdks/web/sunlog-browser
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: npm publish --access public
+        run: |
+          if [ -n "$NODE_AUTH_TOKEN" ]; then
+            npm publish --access public
+          else
+            echo "NPM_TOKEN not configured; skipping npm publish."
+          fi
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2

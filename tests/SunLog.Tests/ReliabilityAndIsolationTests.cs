@@ -1,4 +1,5 @@
 using System.Net;
+using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Text;
 using System.Text.Json;
@@ -260,6 +261,10 @@ public sealed class ReliabilityAndIsolationTests
         try
         {
             using var http = factory.CreateClient();
+            var loginResp = await http.PostAsJsonAsync("/api/auth/login", new { username = "admin", password = "admin123" });
+            Assert.Equal(HttpStatusCode.OK, loginResp.StatusCode);
+            var loginJson = JsonDocument.Parse(await loginResp.Content.ReadAsStringAsync());
+            http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", loginJson.RootElement.GetProperty("token").GetString());
 
             // Create two isolated projects
             var pA = await (await http.PostAsJsonAsync("/api/projects", new { name = "ProjA", platform = "dotnet", retentionDays = 30 }))

@@ -18,19 +18,21 @@ COPY src/ src/
 COPY sdks/dotnet/ sdks/dotnet/
 COPY samples/ samples/
 COPY tests/ tests/
+RUN rm -rf ./src/SunLog.Server/wwwroot
 COPY --from=web-build /src/src/SunLog.Server/wwwroot ./src/SunLog.Server/wwwroot
 
 RUN dotnet restore src/SunLog.Server/SunLog.Server.csproj
 RUN dotnet publish src/SunLog.Server/SunLog.Server.csproj -c Release -o /app/publish --no-restore
 
 # =============================================================================
-# Stage 3: Minimal Alpine Runtime Image
+# Stage 3: Minimal Non-Root Alpine Runtime Image
 # =============================================================================
 FROM mcr.microsoft.com/dotnet/aspnet:10.0-alpine AS runtime
 WORKDIR /app
 
 RUN apk add --no-cache icu-libs curl \
-    && mkdir -p /app/data/wal
+    && mkdir -p /app/data/wal /app/data/sourcemaps \
+    && chown -R $APP_UID:$APP_UID /app/data
 
 ENV DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=false \
     ASPNETCORE_URLS=http://0.0.0.0:5100 \
@@ -41,6 +43,8 @@ COPY --from=dotnet-build /app/publish ./
 
 VOLUME ["/app/data"]
 EXPOSE 5100
+
+USER $APP_UID
 
 HEALTHCHECK --interval=15s --timeout=3s --start-period=10s --retries=3 \
   CMD curl -fsS http://localhost:5100/health || exit 1

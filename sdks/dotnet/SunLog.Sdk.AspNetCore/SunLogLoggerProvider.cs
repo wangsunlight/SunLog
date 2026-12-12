@@ -23,7 +23,8 @@ public sealed class SunLogLoggerProvider : ILoggerProvider
     {
         public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
 
-        public bool IsEnabled(LogLevel logLevel) => logLevel != LogLevel.None;
+        public bool IsEnabled(LogLevel logLevel)
+            => logLevel != LogLevel.None && client.IsLevelEnabled(MapLevel(logLevel));
 
         public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
         {
@@ -33,17 +34,11 @@ public sealed class SunLogLoggerProvider : ILoggerProvider
             if (category.StartsWith("System.Net.Http.HttpClient", StringComparison.Ordinal))
                 return;
 
-            var level = logLevel switch
-            {
-                LogLevel.Trace => "trace",
-                LogLevel.Debug => "debug",
-                LogLevel.Information => "info",
-                LogLevel.Warning => "warning",
-                LogLevel.Error => "error",
-                LogLevel.Critical => "fatal",
-                _ => "info"
-            };
+            // Avoid duplicate logging when SunLogExceptionMiddleware already captured this unhandled exception
+            if (exception is not null && exception.Data.Contains("SunLog.Captured"))
+                return;
 
+            var level = MapLevel(logLevel);
             var props = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase)
             {
                 ["loggerCategory"] = category
@@ -55,12 +50,31 @@ public sealed class SunLogLoggerProvider : ILoggerProvider
                 foreach (var kv in kvs)
                 {
                     if (kv.Key != "{OriginalFormat}")
-                        props[kv.Key] = kv.Value;
+                        props[kv.Key] = SanitizeStateValue(kv.Value);
                 }
             }
 
             var message = formatter(state, exception);
             client.Log(level, message, properties: props, exception: exception);
         }
+
+        private static string MapLevel(LogLevel logLevel) => logLevel switch
+        {
+            LogLevel.Trace => "trace",
+            LogLevel.Debug => "debug",
+            LogLevel.Information => "info",
+            LogLevel.Warning => "warning",
+            LogLevel.Error => "error",
+            LogLevel.Critical => "fatal",
+            _ => "info"
+        };
+
+        private static object? SanitizeStateValue(object? value) => value switch
+        {
+            null => null,
+            string or bool or byte or sbyte or short or ushort or int or uint or long or ulong or float or double or decimal or Guid or DateTime or DateTimeOffset => value,
+            Enum e => e.ToString(),
+            _ => value.ToString()
+        };
     }
 }

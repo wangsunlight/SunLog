@@ -16,7 +16,8 @@
 
 Exceptionless and Sentry are powerful, yet heavy to self-host (requiring Elasticsearch, Redis, Kafka, and 8GB+ RAM). **SunLog** delivers the full error-tracking and structured logging experience inside **one single lightweight .NET 10 + Vue 3 container** that starts with zero dependencies on SQLite and scales seamlessly to PostgreSQL, MySQL, ClickHouse, or Apache Doris:
 
-- **Single-Container One-Click Deploy**: Embedded Vue 3 + Tailwind + ECharts UI served directly by ASP.NET Core — `docker compose up -d` and go.
+- **Single-Container One-Click Deploy**: Embedded Vue 3 + **shadcn-vue** (Reka UI + Tailwind CSS v4) + ECharts modern developer UI (Crisp Light default + Linear Obsidian Dark instant toggle) featuring a monospace **Raw Logs** terminal stream tab (`tail -f` style) + structured table, served directly by ASP.NET Core — `docker compose up -d` and go.
+- **Built-in User System & Project-Scoped RBAC**: Enabled by default with seeded `admin` / `admin123` account, PBKDF2-SHA256 salted password hashing, HMAC-SHA256 sessions, 3 roles (`Admin` / `Developer` / `Viewer`), and fine-grained per-project access control across Console APIs and `/mcp`.
 - **5 Pluggable Storage Engines (Single & Hybrid OLAP)**:
   - **SQLite 3** (Default, WAL + FTS5 full-text search)
   - **MySQL 8+** (InnoDB + FULLTEXT + batched multi-row inserts)
@@ -41,9 +42,9 @@ cd SunLog
 docker compose up -d
 ```
 
-Open **`http://localhost:5100`** and click **「模拟生产流量」** to explore live charts, smart issue grouping, trace correlation, PII scrubbing, and FTS5 log search immediately.
+Open **`http://localhost:5100`**, sign in with **`admin` / `admin123`** (please change on first login), and click **「模拟生产流量」** to explore live charts, smart issue grouping, the monospace **Raw Logs** stream, trace correlation, PII scrubbing, and RBAC user management immediately.
 
-> **Default Demo Project API Key**: `sl_demo_default_key_sunlog`
+> **Default Demo Project API Key**: `sl_demo_default_key_sunlog` · **Default Admin**: `admin` / `admin123` (override via `SUNLOG_ADMIN_PASSWORD`)
 
 ---
 
@@ -116,11 +117,16 @@ Connect Cursor, Claude Code, or Antigravity directly to your self-hosted SunLog 
   "mcpServers": {
     "sunlog": {
       "url": "http://localhost:5100/mcp",
-      "transport": "streamable-http"
+      "transport": "streamable-http",
+      "headers": {
+        "Authorization": "Bearer sl_mcp_<your-personal-mcp-token>"
+      }
     }
   }
 }
 ```
+
+> Every SunLog user can create, rotate, and revoke their own personal MCP credential (`sl_mcp_...`) from the top-right account menu (**MCP 个人凭证** → `POST /api/auth/mcp-token`). Personal MCP tokens are strictly confined to `/mcp` and automatically inherit the owning user's RBAC role and project-level access scope.
 
 Available MCP tools: `list_issues`, `get_issue_detail`, `search_logs`, `get_trace_timeline`, `resolve_issue`.
 
@@ -164,7 +170,7 @@ Measured locally via `dotnet run --project benchmarks/SunLog.Bench -c Release --
 
 ## 🔒 Production Security & Frontend SourceMap Symbolication
 
-- **Optional Admin Auth Gate**: Set `SUNLOG_ADMIN_PASSWORD=<secret>` to lock the Web Console, management APIs, and `/mcp` behind stateless HMAC-SHA256 authentication (leave empty for zero-config local open mode).
+- **Built-in User System & RBAC (Enabled by Default)**: Seeds `admin` / `admin123` (override via `SUNLOG_ADMIN_PASSWORD`) on first boot; supports `Admin`, `Developer`, and `Viewer` roles with per-project access control across all console APIs and `/mcp` (Admin-only user provisioning, PBKDF2-SHA256 password hashing, HMAC-SHA256 stateless tokens with `SUNLOG_TOKEN_SECRET`; set `SUNLOG_DISABLE_AUTH=true` only for isolated local dev if desired).
 - **Strict API Key Mode & Rate Limiting**: Set `SUNLOG_REQUIRE_API_KEY=true` to reject anonymous ingestion; built-in per-key/IP rate limiting protects server queues (`429 Too Many Requests`).
 - **Frontend SourceMap v3 Symbolication**: Upload `.js.map` files during CI (`POST /api/v1/sourcemaps?release=1.0.0&fileName=app.js.map`) to automatically map minified JS frames back to original `.vue`/`.ts` files, line numbers, and source snippets.
 

@@ -16,11 +16,10 @@ public static class SunLogAspNetCoreExtensions
         var options = new SunLogClientOptions();
         configure(options);
 
-        var client = new SunLogClient(options);
         builder.Services.AddSingleton(options);
-        builder.Services.AddSingleton(client);
+        builder.Services.AddSingleton(sp => new SunLogClient(sp.GetRequiredService<SunLogClientOptions>()));
         builder.Services.AddHostedService<SunLogFlushHostedService>();
-        builder.Logging.AddProvider(new SunLogLoggerProvider(client));
+        builder.Services.AddSingleton<ILoggerProvider, SunLogLoggerProvider>();
 
         return builder;
     }

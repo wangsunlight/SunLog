@@ -1,282 +1,252 @@
 @import "tailwindcss";
 
+@custom-variant dark (&:is(.dark *));
+
 /* ============================================================================
-   SunLog Design System Tokens (UI/UX Pro Max · Dual Theme Parity · WCAG AA)
-   Density: 8/10 Dense Observability Dashboard | Fonts: Fira Sans + Fira Code
+   SunLog × shadcn-vue (New York) Design System — Tailwind CSS v4
+   Default: Crisp Enterprise Light (Vercel Zinc + Cobalt Blue)
+   Toggle:  Linear Obsidian Dark (.dark) — 100% pure CSS variable instant switch
    ============================================================================ */
-:root,
-[data-theme="dark"] {
-  color-scheme: dark;
+:root {
+  color-scheme: light;
+  --radius: 0.5rem;
 
-  /* Core Surfaces */
-  --bg-canvas: #080c14;
-  --bg-sidebar: #0b111d;
-  --bg-surface: #111827;
-  --bg-surface-elevated: #172033;
-  --bg-surface-hover: #1c263b;
-  --bg-inset: #0a0f1a;
-  --bg-glass: rgba(11, 17, 29, 0.82);
-  --bg-scrim: rgba(2, 6, 23, 0.72);
+  --background: #fafafa;
+  --foreground: #09090b;
+  --card: #ffffff;
+  --card-foreground: #09090b;
+  --popover: #ffffff;
+  --popover-foreground: #09090b;
+  --primary: #2563eb;
+  --primary-foreground: #ffffff;
+  --secondary: #f4f4f5;
+  --secondary-foreground: #18181b;
+  --muted: #f4f4f5;
+  --muted-foreground: #71717a;
+  --accent: #f4f4f5;
+  --accent-foreground: #18181b;
+  --destructive: #ef4444;
+  --destructive-foreground: #ffffff;
+  --border: #e4e4e7;
+  --input: #e4e4e7;
+  --ring: #2563eb;
 
-  /* Typography & Contrast (>= 4.5:1 WCAG AA verified) */
-  --text-primary: #f8fafc;
-  --text-secondary: #cbd5e1;
-  --text-muted: #94a3b8;
-  --text-subtle: #64748b;
+  --sidebar: #ffffff;
+  --sidebar-foreground: #3f3f46;
+  --sidebar-border: #e4e4e7;
+  --sidebar-accent: #f4f4f5;
+  --sidebar-accent-foreground: #09090b;
 
-  /* Borders & Hairlines */
-  --border-subtle: rgba(148, 163, 184, 0.14);
-  --border-default: rgba(148, 163, 184, 0.22);
-  --border-strong: rgba(148, 163, 184, 0.34);
-
-  /* Brand & Semantic Tokens */
-  --brand-primary: #f59e0b;
-  --brand-primary-hover: #fbbf24;
-  --brand-on-primary: #090d16;
-  --brand-soft: rgba(245, 158, 11, 0.14);
-  --brand-border: rgba(245, 158, 11, 0.35);
-
-  --status-live: #22c55e;
-  --status-live-soft: rgba(34, 197, 94, 0.14);
-  --status-live-border: rgba(34, 197, 94, 0.34);
-
-  --status-error: #fb7185;
-  --status-error-solid: #f43f5e;
-  --status-error-soft: rgba(244, 63, 94, 0.14);
-  --status-error-border: rgba(244, 63, 94, 0.34);
-
-  --status-warn: #fbbf24;
-  --status-warn-soft: rgba(245, 158, 11, 0.14);
-  --status-warn-border: rgba(245, 158, 11, 0.34);
-
-  --status-info: #38bdf8;
-  --status-info-soft: rgba(56, 189, 248, 0.14);
-  --status-info-border: rgba(56, 189, 248, 0.32);
-
-  --status-regressed: #c084fc;
-  --status-regressed-soft: rgba(168, 85, 247, 0.16);
-  --status-regressed-border: rgba(168, 85, 247, 0.36);
-
-  /* Focus Ring & Shadows */
-  --focus-ring: #fbbf24;
-  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.28), 0 8px 24px -12px rgba(0, 0, 0, 0.55);
-  --shadow-overlay: 0 24px 48px -12px rgba(0, 0, 0, 0.72);
-  --chart-grid: rgba(148, 163, 184, 0.1);
-  --chart-axis: #94a3b8;
-  --chart-tooltip-bg: #172033;
-
-  /* Spacing & Typography */
-  --font-sans: "Fira Sans", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
-  --font-mono: "Fira Code", "JetBrains Mono", "Cascadia Code", ui-monospace, SFMono-Regular, Consolas, monospace;
+  /* Raw log terminal surface (high-readability slate obsidian in both themes) */
+  --terminal: #090d16;
+  --terminal-header: #111827;
+  --terminal-border: #1e293b;
 }
 
-[data-theme="light"] {
-  color-scheme: light;
+.dark {
+  color-scheme: dark;
 
-  --bg-canvas: #f3f6fa;
-  --bg-sidebar: #ffffff;
-  --bg-surface: #ffffff;
-  --bg-surface-elevated: #f8fafc;
-  --bg-surface-hover: #f1f5f9;
-  --bg-inset: #f1f5f9;
-  --bg-glass: rgba(255, 255, 255, 0.88);
-  --bg-scrim: rgba(15, 23, 42, 0.45);
+  --background: #09090b;
+  --foreground: #fafafa;
+  --card: #111114;
+  --card-foreground: #fafafa;
+  --popover: #111114;
+  --popover-foreground: #fafafa;
+  --primary: #3b82f6;
+  --primary-foreground: #ffffff;
+  --secondary: #1c1c21;
+  --secondary-foreground: #fafafa;
+  --muted: #18181b;
+  --muted-foreground: #a1a1aa;
+  --accent: #1c1c21;
+  --accent-foreground: #fafafa;
+  --destructive: #ef4444;
+  --destructive-foreground: #ffffff;
+  --border: #27272a;
+  --input: #27272a;
+  --ring: #3b82f6;
 
-  --text-primary: #0f172a;
-  --text-secondary: #334155;
-  --text-muted: #475569;
-  --text-subtle: #64748b;
+  --sidebar: #0c0c0f;
+  --sidebar-foreground: #a1a1aa;
+  --sidebar-border: #222227;
+  --sidebar-accent: #18181d;
+  --sidebar-accent-foreground: #fafafa;
 
-  --border-subtle: rgba(15, 23, 42, 0.08);
-  --border-default: rgba(15, 23, 42, 0.14);
-  --border-strong: rgba(15, 23, 42, 0.24);
+  --terminal: #060910;
+  --terminal-header: #0d1320;
+  --terminal-border: #1f2937;
+}
 
-  --brand-primary: #d97706;
-  --brand-primary-hover: #b45309;
-  --brand-on-primary: #ffffff;
-  --brand-soft: rgba(217, 119, 6, 0.11);
-  --brand-border: rgba(217, 119, 6, 0.34);
-
-  --status-live: #15803d;
-  --status-live-soft: rgba(22, 163, 74, 0.11);
-  --status-live-border: rgba(22, 163, 74, 0.32);
-
-  --status-error: #be123c;
-  --status-error-solid: #e11d48;
-  --status-error-soft: rgba(225, 29, 72, 0.1);
-  --status-error-border: rgba(225, 29, 72, 0.3);
-
-  --status-warn: #b45309;
-  --status-warn-soft: rgba(217, 119, 6, 0.11);
-  --status-warn-border: rgba(217, 119, 6, 0.32);
-
-  --status-info: #0369a1;
-  --status-info-soft: rgba(2, 132, 199, 0.1);
-  --status-info-border: rgba(2, 132, 199, 0.28);
-
-  --status-regressed: #7e22ce;
-  --status-regressed-soft: rgba(147, 51, 234, 0.11);
-  --status-regressed-border: rgba(147, 51, 234, 0.3);
-
-  --focus-ring: #d97706;
-  --shadow-card: 0 1px 2px rgba(15, 23, 42, 0.05), 0 6px 18px -10px rgba(15, 23, 42, 0.12);
-  --shadow-overlay: 0 20px 44px -12px rgba(15, 23, 42, 0.24);
-  --chart-grid: rgba(15, 23, 42, 0.08);
-  --chart-axis: #475569;
-  --chart-tooltip-bg: #ffffff;
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --color-sidebar: var(--sidebar);
+  --color-sidebar-foreground: var(--sidebar-foreground);
+  --color-sidebar-border: var(--sidebar-border);
+  --color-sidebar-accent: var(--sidebar-accent);
+  --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) + 4px);
+  --font-sans: "Fira Sans", -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+  --font-mono: "Fira Code", "JetBrains Mono", ui-monospace, SFMono-Regular, Consolas, monospace;
 }
 
 @layer base {
+  * {
+    border-color: var(--border);
+  }
   html,
-  body {
+  body,
+  #app {
+    width: 100%;
+    max-width: 100%;
+    min-height: 100%;
+    margin: 0;
+    padding: 0;
     font-family: var(--font-sans);
-    background-color: var(--bg-canvas);
-    color: var(--text-primary);
+    background-color: var(--background);
+    color: var(--foreground);
     overflow-x: hidden;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
   }
-
-  code,
-  pre,
-  .font-mono {
-    font-family: var(--font-mono);
-  }
-
   button:not(:disabled),
-  a[href],
-  select:not(:disabled),
-  [role="button"] {
+  [role="button"]:not([aria-disabled="true"]) {
     cursor: pointer;
   }
-
-  button:disabled {
-    cursor: not-allowed;
-  }
-
-  /* WCAG 2.2 Focus Visible Indicator */
-  :is(button, a, input, select, textarea, [tabindex]):focus-visible {
-    outline: 2px solid var(--focus-ring);
-    outline-offset: 2px;
-  }
-
-  ::-webkit-scrollbar {
-    width: 7px;
-    height: 7px;
-  }
-  ::-webkit-scrollbar-track {
-    background: transparent;
-  }
-  ::-webkit-scrollbar-thumb {
-    background: var(--border-default);
-    border-radius: 999px;
-  }
-  ::-webkit-scrollbar-thumb:hover {
-    background: var(--border-strong);
-  }
-}
-
-/* ============================================================================
-   Reusable Semantic Surfaces & Controls
-   ============================================================================ */
-.sun-panel {
-  background: var(--bg-surface);
-  border: 1px solid var(--border-subtle);
-  border-radius: 14px;
-  box-shadow: var(--shadow-card);
-  transition: border-color 180ms ease, background-color 180ms ease;
-}
-
-.sun-panel-interactive:hover {
-  border-color: var(--border-default);
-}
-
-.sun-inset {
-  background: var(--bg-inset);
-  border: 1px solid var(--border-subtle);
-  border-radius: 10px;
-}
-
-.sun-input {
-  background: var(--bg-inset);
-  border: 1px solid var(--border-default);
-  border-radius: 9px;
-  color: var(--text-primary);
-  transition: border-color 160ms ease, box-shadow 160ms ease, background-color 160ms ease;
-}
-
-.sun-input::placeholder {
-  color: var(--text-subtle);
-}
-
-.sun-input:focus {
-  border-color: var(--brand-primary);
-  box-shadow: 0 0 0 3px var(--brand-soft);
-  outline: none;
-}
-
-.sun-btn-primary {
-  background: var(--brand-primary);
-  color: var(--brand-on-primary);
-  border-radius: 9px;
-  font-weight: 600;
-  transition: background-color 160ms ease, opacity 160ms ease, box-shadow 160ms ease;
-}
-
-.sun-btn-primary:hover:not(:disabled) {
-  background: var(--brand-primary-hover);
-}
-
-.sun-btn-secondary {
-  background: var(--bg-surface-elevated);
-  color: var(--text-primary);
-  border: 1px solid var(--border-default);
-  border-radius: 9px;
-  font-weight: 500;
-  transition: background-color 160ms ease, border-color 160ms ease, color 160ms ease;
-}
-
-.sun-btn-secondary:hover:not(:disabled) {
-  background: var(--bg-surface-hover);
-  border-color: var(--border-strong);
-}
-
-.sun-segmented {
-  background: var(--bg-inset);
-  border: 1px solid var(--border-subtle);
-  border-radius: 10px;
-  padding: 3px;
-}
-
-.sun-badge {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  white-space: nowrap;
-  border-radius: 6px;
-  border: 1px solid transparent;
-  padding: 2px 7px;
-  font-size: 11px;
-  font-weight: 600;
-  line-height: 1.35;
 }
 
 .tabular-nums {
   font-variant-numeric: tabular-nums;
 }
 
-/* Subtle Bento Entrance Motion (respects prefers-reduced-motion) */
-@keyframes sunFadeSlideUp {
+/* Slim custom scrollbar */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(113, 113, 122, 0.28);
+  border-radius: 999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(113, 113, 122, 0.48);
+}
+
+/* Raw Log Terminal Surface */
+.sun-raw-terminal {
+  background: var(--terminal);
+  color: #e2e8f0;
+  border-radius: 10px;
+  border: 1px solid var(--terminal-border);
+  overflow: hidden;
+  contain: layout style;
+}
+
+.sun-raw-row {
+  border-bottom: 1px solid rgba(148, 163, 184, 0.08);
+  transition: background-color 100ms ease;
+  cursor: pointer;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 32px;
+}
+
+.sun-raw-row:hover {
+  background: rgba(59, 130, 246, 0.1);
+}
+
+.sun-highlight {
+  background: rgba(250, 204, 21, 0.34);
+  color: #fef08a;
+  border-radius: 3px;
+  padding: 0 2px;
+}
+
+/* Pure GPU compositor-only animations (opacity + transform only, zero filter/blur repaints) */
+.sun-fade-enter-active,
+.sun-fade-leave-active {
+  transition: opacity 130ms ease-out;
+  will-change: opacity;
+}
+.sun-fade-enter-from,
+.sun-fade-leave-to {
+  opacity: 0;
+}
+
+.sun-dialog-enter-active {
+  transition: opacity 140ms cubic-bezier(0.16, 1, 0.3, 1), transform 140ms cubic-bezier(0.16, 1, 0.3, 1);
+  will-change: opacity, transform;
+}
+.sun-dialog-leave-active {
+  transition: opacity 100ms ease-in, transform 100ms ease-in;
+  will-change: opacity, transform;
+}
+.sun-dialog-enter-from,
+.sun-dialog-leave-to {
+  opacity: 0;
+  transform: translate3d(0, 6px, 0) scale(0.97);
+}
+
+.sun-sheet-enter-active {
+  transition: transform 170ms cubic-bezier(0.16, 1, 0.3, 1);
+  will-change: transform;
+}
+.sun-sheet-leave-active {
+  transition: transform 130ms ease-in;
+  will-change: transform;
+}
+.sun-sheet-enter-from,
+.sun-sheet-leave-to {
+  transform: translate3d(100%, 0, 0);
+}
+
+.sun-drawer-left-enter-active {
+  transition: transform 170ms cubic-bezier(0.16, 1, 0.3, 1);
+  will-change: transform;
+}
+.sun-drawer-left-leave-active {
+  transition: transform 130ms ease-in;
+  will-change: transform;
+}
+.sun-drawer-left-enter-from,
+.sun-drawer-left-leave-to {
+  transform: translate3d(-100%, 0, 0);
+}
+
+@keyframes sun-popover-enter {
   from {
     opacity: 0;
-    transform: translateY(8px);
+    transform: translate3d(0, -3px, 0) scale(0.98);
   }
   to {
     opacity: 1;
-    transform: translateY(0);
+    transform: translate3d(0, 0, 0) scale(1);
   }
 }
-
-.sun-enter {
-  animation: sunFadeSlideUp 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
+.sun-popover-in[data-state="open"] {
+  animation: sun-popover-enter 100ms cubic-bezier(0.16, 1, 0.3, 1);
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -284,8 +254,6 @@
   *::before,
   *::after {
     animation-duration: 0.01ms !important;
-    animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
-    scroll-behavior: auto !important;
   }
 }

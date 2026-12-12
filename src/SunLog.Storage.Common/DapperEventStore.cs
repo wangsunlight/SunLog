@@ -1,0 +1,203 @@
+using System.Data.Common;
+using Dapper;
+using SunLog.Core.Models;
+using SunLog.Core.Storage;
+
+namespace SunLog.Storage.Common;
+
+/// <summary>Shared parameterized queries over SunLog's five event schemas.</summary>
+public abstract class DapperEventStore : ISunLogEventStore
+{
+    protected DapperEventStore(string providerName)
+    {
+        ProviderName = providerName;
+        DapperConfiguration.Initialize();
+    }
+
+    public string ProviderName { get; }
+    protected virtual string EventTable => "sunlog_events";
+    protected abstract DbConnection CreateConnection();
+    public abstract Task InitializeAsync(CancellationToken ct = default);
+    public virtual Task WriteBatchAsync(IReadOnlyList<LogEvent> events, CancellationToken ct = default)
+        => WriteBatchIdempotentAsync(events, ct);
+    public abstract Task<HashSet<string>> WriteBatchIdempotentAsync(IReadOnlyList<LogEvent> events, CancellationToken ct = default);
+
+    protected async Task<DbConnection> OpenAsync(CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        var db = CreateConnection();
+        try
+        {
+            await db.OpenAsync(ct);
+            if (ProviderName == "sqlite")
+                await db.ExecuteAsync(Command("PRAGMA busy_timeout=5000", ct));
+            return db;
+        }
+        catch
+        {
+            await db.DisposeAsync();
+            throw;
+        }
+    }
+
+    protected static CommandDefinition Command(string sql, CancellationToken ct, object? args = null, DbTransaction? tx = null)
+        => new(sql, args, transaction: tx, cancellationToken: ct);
+
+    // SQLite keeps the full ISO timestamp. Other drivers use Unix milliseconds.
+    // ClickHouse stores nullable strings as empty values.
+    private string EventColumns
+    {
+        get
+        {
+            var time = ProviderName == "sqlite" ? "timestamp_iso" : "timestamp_ms";
+            string Optional(string name) => ProviderName == "clickhouse" ? $"nullIf({name}, '') AS {name.Replace("_", "")}" : name;
+            return $"""
+                id, {time} AS EventTime, project_id, level, event_type, service_name, environment,
+                release_version AS ReleaseName, stack_hash, {Optional("trace_id")}, {Optional("span_id")}, duration_ms,
+                {Optional("user_id")}, {Optional("user_email")}, message, {Optional("exception_type")}, {Optional("stack_trace")},
+                stack_frames_json AS StackFrames, breadcrumbs_json AS Breadcrumbs, http_json AS Http,
+                tags_json AS Tags, properties_json AS Properties
+                """;
+        }
+    }
+
+    private SqlFilter Filter() => new(ProviderName == "clickhouse");
+
+    public async Task<LogEvent?> GetEventAsync(string eventId, CancellationToken ct = default)
+    {
+        var f = Filter();
+        f.Add($"id = {f.Bind("id", eventId)}");
+        await using var db = await OpenAsync(ct);
+        return await db.QueryFirstOrDefaultAsync<LogEvent>(Command(
+            $"SELECT {EventColumns} FROM {EventTable}{f.Where} LIMIT 1", ct, f.Parameters));
+    }
+
+    public async Task<PagedResult<LogEvent>> QueryEventsAsync(EventQuery q, CancellationToken ct = default)
+    {
+        var page = Math.Max(1, q.Page);
+        var size = Math.Clamp(q.PageSize, 1, 200);
+        if (q.AllowedProjectIds is { Count: 0 }) return new([], 0, page, size);
+
+        var f = Filter();
+        f.Projects(q.ProjectId, q.AllowedProjectIds);
+        if (q.MinLevel is { } min) f.Add($"level >= {f.Bind("minLevel", (int)min)}");
+        if (q.ExactLevel is { } level) f.Add($"level = {f.Bind("level", (int)level)}");
+        if (q.EventType is { } type) f.Add($"event_type = {f.Bind("eventType", (int)type)}");
+        f.Equal("service_name", q.ServiceName);
+        f.Equal("environment", q.Environment);
+        f.Equal("stack_hash", q.StackHash);
+        f.Equal("trace_id", q.TraceId);
+        if (q.FromUtc is { } from) f.Add($"timestamp_ms >= {f.Bind("startMs", from.ToUnixTimeMilliseconds())}");
+        if (q.ToUtc is { } to) f.Add($"timestamp_ms <= {f.Bind("endMs", to.ToUnixTimeMilliseconds())}");
+        if (!string.IsNullOrWhiteSpace(q.Search)) AddSearch(f, q.Search.Trim());
+
+        await using var db = await OpenAsync(ct);
+        return await ReadPageAsync<LogEvent>(db, EventColumns, EventTable, f, "timestamp_ms DESC, id DESC", page, size, ct);
+    }
+
+    private void AddSearch(SqlFilter f, string term)
+    {
+        switch (ProviderName)
+        {
+            case "sqlite":
+                var tokens = term.Split([' ', '\t', '\r', '\n'], StringSplitOptions.RemoveEmptyEntries);
+                if (tokens.Length > 0 && tokens.All(t => t.Length >= 3))
+                {
+                    var expression = string.Join(" AND ", tokens.Select(t => "\"" + t.Replace("\"", "\"\"") + "\""));
+                    f.Add("id IN (SELECT event_id FROM sunlog_events_fts WHERE sunlog_events_fts MATCH @fts)");
+                    f.Parameters.Add("fts", expression);
+                }
+                else
+                {
+                    f.Add("(message LIKE @q OR exception_type LIKE @q OR service_name LIKE @q OR trace_id LIKE @q OR tags_json LIKE @q)");
+                    f.Parameters.Add("q", $"%{term}%");
+                }
+                break;
+            case "clickhouse":
+                var p = f.Bind("q", term);
+                f.Add($"(positionCaseInsensitive(message, {p}) > 0 OR positionCaseInsensitive(exception_type, {p}) > 0 OR positionCaseInsensitive(service_name, {p}) > 0 OR positionCaseInsensitive(trace_id, {p}) > 0)");
+                break;
+            case "doris":
+                f.Add("(message MATCH_ANY @term OR exception_type LIKE @q OR service_name LIKE @q OR trace_id LIKE @q)");
+                f.Parameters.Add("term", term);
+                f.Parameters.Add("q", $"%{term}%");
+                break;
+            default:
+                var op = ProviderName == "postgres" ? "ILIKE" : "LIKE";
+                f.Add($"(message {op} @q OR exception_type {op} @q OR service_name {op} @q OR trace_id {op} @q)");
+                f.Parameters.Add("q", $"%{term}%");
+                break;
+        }
+    }
+
+    private protected static async Task<PagedResult<T>> ReadPageAsync<T>(DbConnection db, string columns, string table,
+        SqlFilter filter, string order, int page, int size, CancellationToken ct)
+    {
+        var source = $"FROM {table}{filter.Where}";
+        var total = await db.ExecuteScalarAsync<long>(Command($"SELECT COUNT(*) {source}", ct, filter.Parameters));
+        var offset = (long)(page - 1) * size;
+        if (offset >= total) return new([], total, page, size);
+        var sql = $"SELECT {columns} {source} ORDER BY {order} LIMIT {filter.Bind("pageSize", size)} OFFSET {filter.Bind("skipRows", offset)}";
+        var items = await db.QueryAsync<T>(Command(sql, ct, filter.Parameters));
+        return new(items.AsList(), total, page, size);
+    }
+
+    public async Task<List<HistogramBucket>> GetHistogramAsync(HistogramQuery q, CancellationToken ct = default)
+    {
+        if (q.AllowedProjectIds is { Count: 0 }) return [];
+        var interval = Math.Max(1, q.BucketMinutes) * 60_000L;
+        var from = q.FromUtc.ToUnixTimeMilliseconds();
+        var to = q.ToUtc.ToUnixTimeMilliseconds();
+        var f = Filter();
+        f.Projects(q.ProjectId, q.AllowedProjectIds);
+        f.Add($"timestamp_ms >= {f.Bind("startMs", from)}");
+        f.Add($"timestamp_ms <= {f.Bind("endMs", to)}");
+        var bucket = f.Bind("bucketMs", interval);
+        var division = ProviderName switch
+        {
+            "mysql" => $"timestamp_ms DIV {bucket}",
+            "clickhouse" => $"intDiv(timestamp_ms, {bucket})",
+            "doris" => $"CAST(FLOOR(timestamp_ms / {bucket}) AS BIGINT)",
+            _ => $"timestamp_ms / {bucket}"
+        };
+        var counts = ProviderName == "clickhouse"
+            ? "count(), countIf(level >= 4), countIf(level = 3)"
+            : "COUNT(*), SUM(CASE WHEN level >= 4 THEN 1 ELSE 0 END), SUM(CASE WHEN level = 3 THEN 1 ELSE 0 END)";
+        var sql = $"SELECT ({division}) * {bucket} AS bucket_start, {counts} FROM {EventTable}{f.Where} GROUP BY bucket_start";
+        await using var db = await OpenAsync(ct);
+        var rows = await db.QueryAsync<(long Start, long Total, long Errors, long Warnings)>(Command(sql, ct, f.Parameters));
+        var lookup = rows.ToDictionary(r => r.Start);
+        var result = new List<HistogramBucket>();
+        for (var ms = from / interval * interval; ms <= to; ms += interval)
+        {
+            var r = lookup.GetValueOrDefault(ms);
+            result.Add(new(DateTimeOffset.FromUnixTimeMilliseconds(ms), r.Total, r.Errors, r.Warnings));
+        }
+        return result;
+    }
+
+    public Task<(long Total24h, long Errors24h, long Users24h)> GetRecentMetricsAsync(
+        string? projectId, int hours = 24, CancellationToken ct = default)
+        => MetricsAsync(projectId, null, hours, ct);
+
+    public Task<(long Total24h, long Errors24h, long Users24h)> GetRecentMetricsForProjectsAsync(
+        IReadOnlyCollection<string> projectIds, int hours = 24, CancellationToken ct = default)
+        => MetricsAsync(null, projectIds, hours, ct);
+
+    private async Task<(long, long, long)> MetricsAsync(string? projectId, IReadOnlyCollection<string>? scope, int hours, CancellationToken ct)
+    {
+        if (scope is { Count: 0 }) return default;
+        var f = Filter();
+        f.Projects(projectId, scope);
+        var now = DateTimeOffset.UtcNow;
+        f.Add($"timestamp_ms >= {f.Bind("cutoff", now.AddHours(-Math.Max(1, hours)).ToUnixTimeMilliseconds())}");
+        f.Add($"timestamp_ms <= {f.Bind("endMs", now.ToUnixTimeMilliseconds())}");
+        var counts = ProviderName == "clickhouse"
+            ? "count(), countIf(level >= 4), uniqExactIf(user_id, user_id != '')"
+            : "COUNT(*), COALESCE(SUM(CASE WHEN level >= 4 THEN 1 ELSE 0 END), 0), COUNT(DISTINCT NULLIF(user_id, ''))";
+        await using var db = await OpenAsync(ct);
+        return await db.QuerySingleAsync<(long, long, long)>(Command($"SELECT {counts} FROM {EventTable}{f.Where}", ct, f.Parameters));
+    }
+
+    public abstract Task<long> PurgeOlderThanAsync(DateTimeOffset cutoffUtc, string? projectId = null, CancellationToken ct = default);
+}
