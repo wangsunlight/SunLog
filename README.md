@@ -84,6 +84,8 @@ app.UseSunLog(); // Captures unhandled exceptions, HTTP context, TraceId, breadc
 app.Run();
 ```
 
+.NET SDK counters: `SentCount` counts events in successful HTTP requests; it does not confirm server queue admission. `AdmittedCount` and `NotAdmittedCount` reflect the server's acknowledgment, and `UnconfirmedAdmissionCount` counts events sent successfully without a usable acknowledgment. Admission does not guarantee persistence.
+
 ### Vue 3 / Browser (`@sunlog/browser`)
 
 ```ts

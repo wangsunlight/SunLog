@@ -38,10 +38,25 @@ public sealed class SunLogClient : IAsyncDisposable, IDisposable
     private long _enqueuedCount;
     private long _sentCount;
     private long _droppedCount;
+    private long _admittedCount;
+    private long _notAdmittedCount;
+    private long _unconfirmedAdmissionCount;
 
     public long EnqueuedCount => Volatile.Read(ref _enqueuedCount);
+
+    /// <summary>Events sent in requests that received an HTTP success status.</summary>
     public long SentCount => Volatile.Read(ref _sentCount);
+
     public long DroppedCount => Volatile.Read(ref _droppedCount);
+
+    /// <summary>Events the server confirmed entering its queue, not necessarily persisted.</summary>
+    public long AdmittedCount => Volatile.Read(ref _admittedCount);
+
+    /// <summary>Events the server confirmed it did not enqueue in successful HTTP requests.</summary>
+    public long NotAdmittedCount => Volatile.Read(ref _notAdmittedCount);
+
+    /// <summary>Events sent successfully over HTTP without a usable admission receipt.</summary>
+    public long UnconfirmedAdmissionCount => Volatile.Read(ref _unconfirmedAdmissionCount);
 
     public SunLogClient(SunLogClientOptions options)
     {
@@ -316,6 +331,9 @@ public sealed class SunLogClient : IAsyncDisposable, IDisposable
                 using var resp = await _httpClient.SendAsync(req, ct);
                 if (resp.IsSuccessStatusCode)
                 {
+                    // A 2xx alone does not tell us how many events entered the server queue.
+                    // Never replay a successful POST based on aggregate or missing receipt counts.
+                    await RecordAdmissionAsync(resp.Content, validCount);
                     Interlocked.Add(ref _sentCount, validCount);
                     return;
                 }
@@ -338,6 +356,42 @@ public sealed class SunLogClient : IAsyncDisposable, IDisposable
         }
 
         Interlocked.Add(ref _droppedCount, validCount);
+    }
+
+    private async Task RecordAdmissionAsync(HttpContent content, int sentCount)
+    {
+        try
+        {
+            // SendAsync has already buffered this response. A missing or invalid receipt
+            // must not be treated as a failed send and trigger another POST.
+            using var stream = await content.ReadAsStreamAsync();
+            using var receipt = await JsonDocument.ParseAsync(stream);
+            var root = receipt.RootElement;
+            if (root.ValueKind == JsonValueKind.Object
+                && TryReadCount(root, "received", out var received)
+                && received == sentCount
+                && TryReadCount(root, "accepted", out var accepted)
+                && accepted >= 0 && accepted <= received)
+            {
+                Interlocked.Add(ref _admittedCount, accepted);
+                Interlocked.Add(ref _notAdmittedCount, received - accepted);
+                return;
+            }
+        }
+        catch (Exception ex) when (ex is JsonException or IOException or HttpRequestException)
+        {
+            // Legacy servers and proxies may give us no usable receipt.
+        }
+
+        Interlocked.Add(ref _unconfirmedAdmissionCount, sentCount);
+    }
+
+    private static bool TryReadCount(JsonElement root, string name, out int count)
+    {
+        count = 0;
+        return root.TryGetProperty(name, out var value)
+            && value.ValueKind == JsonValueKind.Number
+            && value.TryGetInt32(out count);
     }
 
     private static (byte[]? JsonBytes, int ValidCount, int DroppedCount) SerializeBatchSafe(List<SunLogPayload> batch)

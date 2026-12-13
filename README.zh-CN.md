@@ -88,6 +88,8 @@ app.UseSunLog(); // 自动捕获未处理异常、ILogger 日志、HTTP 上下�
 app.Run();
 ```
 
+.NET SDK 的 `SentCount` 统计收到 HTTP 成功响应的日志数。`AdmittedCount` 和 `NotAdmittedCount` 分别统计服务端确认入队和未入队的日志数；成功发送但没有有效回执的日志记为 `UnconfirmedAdmissionCount`。入队不代表已落盘。
+
 ### 2. Vue 3 / 浏览器前端（`@sunlog/browser`）
 
 ```ts
