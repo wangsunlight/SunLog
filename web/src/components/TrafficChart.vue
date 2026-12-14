@@ -37,6 +37,7 @@ function renderChart() {
 
   const isDark = theme.value === 'dark';
   const axisColor = isDark ? '#a1a1aa' : '#71717a';
+  const axisLabel = { color: axisColor, fontSize: 11, fontFamily: 'monospace' };
   const gridColor = isDark ? 'rgba(161,161,170,0.12)' : '#f4f4f5';
   const tooltipBg = isDark ? '#111114' : '#ffffff';
   const tooltipBorder = isDark ? '#27272a' : '#e4e4e7';
@@ -173,14 +174,14 @@ function renderChart() {
         data: labels,
         boundaryGap: !isArea,
         axisLine: { lineStyle: { color: gridColor } },
-        axisLabel: { color: axisColor, fontSize: 11, fontFamily: 'Fira Code, monospace' },
+        axisLabel,
         axisTick: { show: false }
       },
       yAxis: {
         type: 'value',
         minInterval: 1,
         splitLine: { lineStyle: { color: gridColor, type: 'dashed' } },
-        axisLabel: { color: axisColor, fontSize: 11, fontFamily: 'Fira Code, monospace' }
+        axisLabel
       },
       series
     },
