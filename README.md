@@ -137,8 +137,6 @@ docker run -d --name sunlog \
   ghcr.io/wangsunlight/sunlog:latest
 ```
 
-> On Linux hosts, ensure the mounted folder is writable by the non-root container user (UID `1654`): `mkdir -p ./sunlog-data && chown -R 1654:1654 ./sunlog-data`.
-
 Open **`http://localhost:5100`** and sign in with **`admin` / `admin123`** (or your configured `SUNLOG_ADMIN_PASSWORD`). Copy your project API key from **Projects** and start shipping logs via `.NET SDK`, `@sunlog/browser`, OTLP, or CLEF.
 
 > **Docker Hub**: [`wsunlight55/sunlog`](https://hub.docker.com/r/wsunlight55/sunlog) · **GHCR**: [`ghcr.io/wangsunlight/sunlog`](https://github.com/wangsunlight/SunLog/pkgs/container/sunlog) · **Default Demo Project Key**: `sl_demo_default_key_sunlog`

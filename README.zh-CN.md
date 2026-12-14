@@ -137,8 +137,6 @@ docker run -d --name sunlog \
   ghcr.io/wangsunlight/sunlog:latest
 ```
 
-> Linux 宿主机首次挂载本地目录请先授权给非 root 容器用户（UID `1654`）：`mkdir -p ./sunlog-data && chown -R 1654:1654 ./sunlog-data`（Windows / macOS Docker Desktop 直接运行即可）。
-
 浏览器访问 **`http://localhost:5100`**，使用默认管理员账号 **`admin` / `admin123`**（或你通过 `SUNLOG_ADMIN_PASSWORD` 指定的密码）登录，在 **项目管理** 中获取 API Key 后即可接入 `.NET SDK`、`@sunlog/browser`、OTLP 或 CLEF。
 
 > **Docker Hub**：[`wsunlight55/sunlog`](https://hub.docker.com/r/wsunlight55/sunlog) · **GHCR**：[`ghcr.io/wangsunlight/sunlog`](https://github.com/wangsunlight/SunLog/pkgs/container/sunlog) · **默认示例项目 API Key**：`sl_demo_default_key_sunlog`

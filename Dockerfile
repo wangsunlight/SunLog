@@ -27,9 +27,11 @@ RUN dotnet publish src/SunLog.Server/SunLog.Server.csproj -c Release -o /app/pub
 FROM mcr.microsoft.com/dotnet/aspnet:10.0-alpine AS runtime
 WORKDIR /app
 
-RUN apk add --no-cache icu-libs curl \
+RUN apk add --no-cache icu-libs curl su-exec \
     && mkdir -p /app/data/wal \
-    && chown -R $APP_UID:$APP_UID /app/data
+    && chown -R $APP_UID:$APP_UID /app/data \
+    && printf '#!/bin/sh\nset -e\nif [ "$(id -u)" = "0" ]; then\n  mkdir -p /app/data/wal\n  chown -R "${APP_UID:-1654}:${APP_UID:-1654}" /app/data\n  exec su-exec "${APP_UID:-1654}:${APP_UID:-1654}" "$@"\nfi\nexec "$@"\n' > /usr/local/bin/docker-entrypoint.sh \
+    && chmod +x /usr/local/bin/docker-entrypoint.sh
 
 ENV DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=false \
     ASPNETCORE_URLS=http://0.0.0.0:5100 \
@@ -41,9 +43,8 @@ COPY --from=dotnet-build /app/publish ./
 VOLUME ["/app/data"]
 EXPOSE 5100
 
-USER $APP_UID
-
 HEALTHCHECK --interval=15s --timeout=3s --start-period=10s --retries=3 \
   CMD curl -fsS http://localhost:5100/health || exit 1
 
-ENTRYPOINT ["dotnet", "SunLog.Server.dll"]
+ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
+CMD ["dotnet", "SunLog.Server.dll"]
