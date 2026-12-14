@@ -145,50 +145,48 @@ Open **`http://localhost:5100`** and sign in with **`admin` / `admin123`** (or y
 
 ## 🗄️ Pluggable 5-Database Storage Matrix
 
-Switch storage engines purely via environment variables on the same `wsunlight55/sunlog:latest` image with zero code changes:
+Switch storage engines purely via `SUNLOG_STORAGE_PROVIDER` on the same `wsunlight55/sunlog:latest` image with zero code changes (ClickHouse and Apache Doris automatically store lightweight metadata in embedded SQLite inside `/app/data`):
 
-| Storage Engine | Mode | Recommended Scale | Key Optimizations | Provider Env |
-| :--- | :--- | :--- | :--- | :--- |
-| **SQLite 3** *(Default)* | Single DB | ≤ 1M logs/day | WAL mode + FTS5 trigram full-text search, zero infra | `SUNLOG_STORAGE_PROVIDER=sqlite` |
-| **MySQL 8+** | Single DB | 1M – 10M/day | InnoDB + `FULLTEXT KEY` + batched multi-row inserts | `SUNLOG_STORAGE_PROVIDER=mysql` |
-| **PostgreSQL 15+** | Single DB | 1M – 30M/day | Npgsql Binary `COPY` + `JSONB` + `GIN` FTS index | `SUNLOG_STORAGE_PROVIDER=postgres` |
-| **ClickHouse** | Hybrid OLAP | 100M+ logs/day | `ReplacingMergeTree` daily partitions + scoped `FINAL` + `tokenbf_v1` + BulkCopy | `SUNLOG_EVENT_PROVIDER=clickhouse` |
-| **Apache Doris** | Hybrid OLAP | 100M+ logs/day | `UNIQUE KEY` Merge-on-Write + HTTP Stream Load + Inverted Index | `SUNLOG_EVENT_PROVIDER=doris` |
+| Storage Engine | Recommended Scale | Key Optimizations | Provider Env |
+| :--- | :--- | :--- | :--- |
+| **SQLite 3** *(Default)* | ≤ 1M logs/day | WAL mode + FTS5 trigram full-text search, zero infra | `SUNLOG_STORAGE_PROVIDER=sqlite` |
+| **MySQL 8+** | 1M – 10M/day | InnoDB + `FULLTEXT KEY` + batched multi-row inserts | `SUNLOG_STORAGE_PROVIDER=mysql` |
+| **PostgreSQL 15+** | 1M – 30M/day | Npgsql Binary `COPY` + `JSONB` + `GIN` FTS index | `SUNLOG_STORAGE_PROVIDER=postgres` |
+| **ClickHouse** | 100M+ logs/day | `ReplacingMergeTree` daily partitions + scoped `FINAL` + `tokenbf_v1` + BulkCopy | `SUNLOG_STORAGE_PROVIDER=clickhouse` |
+| **Apache Doris** | 100M+ logs/day | `UNIQUE KEY` Merge-on-Write + HTTP Stream Load + Inverted Index | `SUNLOG_STORAGE_PROVIDER=doris` |
 
 <details>
 <summary>Examples: Run <code>wsunlight55/sunlog:latest</code> with MySQL / PostgreSQL / ClickHouse / Apache Doris</summary>
 
 ```bash
-# MySQL 8+ (Single DB)
+# MySQL 8+
 docker run -d --name sunlog -p 5100:5100 -v sunlog_data:/app/data --restart unless-stopped \
   -e SUNLOG_STORAGE_PROVIDER=mysql \
   -e SUNLOG_STORAGE_CONNECTION="Server=mysql-host;Port=3306;Database=sunlog;Uid=sunlog;Pwd=your_pass;" \
   -e SUNLOG_ADMIN_PASSWORD="ChangeMe#2026" \
   wsunlight55/sunlog:latest
 
-# PostgreSQL 15+ (Single DB)
+# PostgreSQL 15+
 docker run -d --name sunlog -p 5100:5100 -v sunlog_data:/app/data --restart unless-stopped \
   -e SUNLOG_STORAGE_PROVIDER=postgres \
   -e SUNLOG_STORAGE_CONNECTION="Host=pg-host;Port=5432;Database=sunlog;Username=sunlog;Password=your_pass" \
   -e SUNLOG_ADMIN_PASSWORD="ChangeMe#2026" \
   wsunlight55/sunlog:latest
 
-# Hybrid PostgreSQL (Metadata) + ClickHouse (OLAP Events)
+# ClickHouse (metadata auto-persisted in embedded SQLite)
 docker run -d --name sunlog -p 5100:5100 -v sunlog_data:/app/data --restart unless-stopped \
-  -e SUNLOG_STORAGE_PROVIDER=postgres \
-  -e SUNLOG_STORAGE_CONNECTION="Host=pg-host;Port=5432;Database=sunlog;Username=sunlog;Password=your_pass" \
-  -e SUNLOG_EVENT_PROVIDER=clickhouse \
-  -e SUNLOG_EVENT_CONNECTION="Host=ch-host;Port=8123;Database=sunlog;Username=default;Password=your_pass" \
+  -e SUNLOG_STORAGE_PROVIDER=clickhouse \
+  -e SUNLOG_STORAGE_CONNECTION="Host=ch-host;Port=8123;Database=sunlog;Username=default;Password=your_pass" \
   -e SUNLOG_ADMIN_PASSWORD="ChangeMe#2026" \
   wsunlight55/sunlog:latest
 
-# Hybrid MySQL (Metadata) + Apache Doris (OLAP Events)
+# Apache Doris (metadata auto-persisted in embedded SQLite)
 docker run -d --name sunlog -p 5100:5100 -v sunlog_data:/app/data --restart unless-stopped \
-  -e SUNLOG_STORAGE_PROVIDER=mysql \
-  -e SUNLOG_STORAGE_CONNECTION="Server=mysql-host;Port=3306;Database=sunlog;Uid=sunlog;Pwd=your_pass;" \
-  -e SUNLOG_EVENT_PROVIDER=doris \
-  -e SUNLOG_EVENT_CONNECTION="Server=doris-fe;Port=9030;Database=sunlog;Uid=root;Pwd=your_pass;" \
+  -e SUNLOG_STORAGE_PROVIDER=doris \
+  -e SUNLOG_STORAGE_CONNECTION="Server=doris-fe;Port=9030;Database=sunlog;Uid=root;Pwd=your_pass;" \
   -e SUNLOG_DORIS_STREAM_LOAD_URL="http://doris-fe:8030" \
+  -e SUNLOG_DORIS_USER=root \
+  -e SUNLOG_DORIS_PASSWORD="your_pass" \
   -e SUNLOG_ADMIN_PASSWORD="ChangeMe#2026" \
   wsunlight55/sunlog:latest
 ```
@@ -298,10 +296,8 @@ Connect Cursor, Claude Code, or Antigravity directly to your self-hosted SunLog 
 | Environment Variable | Default | Purpose |
 | :--- | :--- | :--- |
 | `ASPNETCORE_URLS` | `http://0.0.0.0:5100` | HTTP bind URL(s) for Kestrel. |
-| `SUNLOG_STORAGE_PROVIDER` | `sqlite` | Metadata/primary store: `sqlite`, `mysql`, `postgres`. |
+| `SUNLOG_STORAGE_PROVIDER` | `sqlite` | Storage engine: `sqlite`, `mysql`, `postgres`, `clickhouse`, `doris`. |
 | `SUNLOG_STORAGE_CONNECTION` | `Data Source=data/sunlog.db;Cache=Shared` | Primary database connection string. |
-| `SUNLOG_EVENT_PROVIDER` | *(same as primary)* | Optional hybrid OLAP event store: `clickhouse` or `doris`. |
-| `SUNLOG_EVENT_CONNECTION` | *(same as primary)* | Connection string for hybrid OLAP event store. |
 | `SUNLOG_ADMIN_PASSWORD` | `admin123` | Initial seeded `admin` password on first boot. |
 | `SUNLOG_TOKEN_SECRET` | *(auto-persisted)* | Fixed HMAC-SHA256 signing secret for multi-replica deployments. |
 | `SUNLOG_REQUIRE_API_KEY` | `false` | Set `true` in production to reject anonymous ingestion without `X-SunLog-Key`. |
@@ -327,7 +323,7 @@ Measured locally via `dotnet run --project benchmarks/SunLog.Bench -c Release --
 | **Process Working Set Memory** | **84.3 MB** |
 | **SQLite Storage Footprint (10k events + FTS5)** | **7.80 MB** |
 
-> Need 100M+ logs/day? Set `SUNLOG_EVENT_PROVIDER=clickhouse` or `doris` with zero application changes.
+> Need 100M+ logs/day? Set `SUNLOG_STORAGE_PROVIDER=clickhouse` or `doris` with zero application changes.
 
 ---
 

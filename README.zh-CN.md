@@ -145,50 +145,48 @@ docker run -d --name sunlog \
 
 ## 🗄️ 五大可插拔存储引擎矩阵
 
-同一个线上镜像 `wsunlight55/sunlog:latest` 通过环境变量即可一键切换任意存储引擎，无需重新编译：
+同一个线上镜像 `wsunlight55/sunlog:latest` 只需修改 `SUNLOG_STORAGE_PROVIDER` 环境变量即可一键切换，无需重新编译（使用 ClickHouse / Apache Doris 时，少量业务元数据会自动保存在容器本地 SQLite `/app/data/sunlog-meta.db` 中）：
 
-| 存储引擎 | 部署形态 | 推荐日日志量 | 核心性能特性 | 切换环境变量 |
-| :--- | :--- | :--- | :--- | :--- |
-| **SQLite 3**（默认） | 单库一体化 | ≤ 100 万条/天 | 零外部依赖、WAL + FTS5 Trigram 全文检索 | `SUNLOG_STORAGE_PROVIDER=sqlite` |
-| **MySQL 8+** | 单库一体化 | 100 万 ~ 1000 万/天 | InnoDB + `FULLTEXT KEY` + 批量多行入库 | `SUNLOG_STORAGE_PROVIDER=mysql` |
-| **PostgreSQL 15+** | 单库一体化 | 100 万 ~ 3000 万/天 | Npgsql Binary `COPY` + `JSONB` + `GIN` 全文索引 | `SUNLOG_STORAGE_PROVIDER=postgres` |
-| **ClickHouse** | 混合 OLAP | 1 亿+ 条/天 | `ReplacingMergeTree` 按天分区 + 范围 `FINAL` + `tokenbf_v1` + BulkCopy | `SUNLOG_EVENT_PROVIDER=clickhouse` |
-| **Apache Doris** | 混合 OLAP | 1 亿+ 条/天 | `UNIQUE KEY` Merge-on-Write + HTTP Stream Load + 倒排索引 | `SUNLOG_EVENT_PROVIDER=doris` |
+| 存储引擎 | 推荐日日志量 | 核心性能特性 | 切换环境变量 |
+| :--- | :--- | :--- | :--- |
+| **SQLite 3**（默认） | ≤ 100 万条/天 | 零外部依赖、WAL + FTS5 Trigram 全文检索 | `SUNLOG_STORAGE_PROVIDER=sqlite` |
+| **MySQL 8+** | 100 万 ~ 1000 万/天 | InnoDB + `FULLTEXT KEY` + 批量多行入库 | `SUNLOG_STORAGE_PROVIDER=mysql` |
+| **PostgreSQL 15+** | 100 万 ~ 3000 万/天 | Npgsql Binary `COPY` + `JSONB` + `GIN` 全文索引 | `SUNLOG_STORAGE_PROVIDER=postgres` |
+| **ClickHouse** | 1 亿+ 条/天 | `ReplacingMergeTree` 按天分区 + 范围 `FINAL` + `tokenbf_v1` + BulkCopy | `SUNLOG_STORAGE_PROVIDER=clickhouse` |
+| **Apache Doris** | 1 亿+ 条/天 | `UNIQUE KEY` Merge-on-Write + HTTP Stream Load + 倒排索引 | `SUNLOG_STORAGE_PROVIDER=doris` |
 
 <details>
 <summary>展开查看：使用线上镜像 <code>wsunlight55/sunlog:latest</code> 连接 MySQL / PostgreSQL / ClickHouse / Apache Doris</summary>
 
 ```bash
-# MySQL 8+（单库一体化）
+# MySQL 8+
 docker run -d --name sunlog -p 5100:5100 -v sunlog_data:/app/data --restart unless-stopped \
   -e SUNLOG_STORAGE_PROVIDER=mysql \
   -e SUNLOG_STORAGE_CONNECTION="Server=mysql-host;Port=3306;Database=sunlog;Uid=sunlog;Pwd=your_pass;" \
   -e SUNLOG_ADMIN_PASSWORD="ChangeMe#2026" \
   wsunlight55/sunlog:latest
 
-# PostgreSQL 15+（单库一体化）
+# PostgreSQL 15+
 docker run -d --name sunlog -p 5100:5100 -v sunlog_data:/app/data --restart unless-stopped \
   -e SUNLOG_STORAGE_PROVIDER=postgres \
   -e SUNLOG_STORAGE_CONNECTION="Host=pg-host;Port=5432;Database=sunlog;Username=sunlog;Password=your_pass" \
   -e SUNLOG_ADMIN_PASSWORD="ChangeMe#2026" \
   wsunlight55/sunlog:latest
 
-# 混合模式：PostgreSQL（元数据）+ ClickHouse（海量 OLAP 日志）
+# ClickHouse（元数据自动存容器内置 SQLite）
 docker run -d --name sunlog -p 5100:5100 -v sunlog_data:/app/data --restart unless-stopped \
-  -e SUNLOG_STORAGE_PROVIDER=postgres \
-  -e SUNLOG_STORAGE_CONNECTION="Host=pg-host;Port=5432;Database=sunlog;Username=sunlog;Password=your_pass" \
-  -e SUNLOG_EVENT_PROVIDER=clickhouse \
-  -e SUNLOG_EVENT_CONNECTION="Host=ch-host;Port=8123;Database=sunlog;Username=default;Password=your_pass" \
+  -e SUNLOG_STORAGE_PROVIDER=clickhouse \
+  -e SUNLOG_STORAGE_CONNECTION="Host=ch-host;Port=8123;Database=sunlog;Username=default;Password=your_pass" \
   -e SUNLOG_ADMIN_PASSWORD="ChangeMe#2026" \
   wsunlight55/sunlog:latest
 
-# 混合模式：MySQL（元数据）+ Apache Doris（海量 OLAP 日志）
+# Apache Doris（元数据自动存容器内置 SQLite）
 docker run -d --name sunlog -p 5100:5100 -v sunlog_data:/app/data --restart unless-stopped \
-  -e SUNLOG_STORAGE_PROVIDER=mysql \
-  -e SUNLOG_STORAGE_CONNECTION="Server=mysql-host;Port=3306;Database=sunlog;Uid=sunlog;Pwd=your_pass;" \
-  -e SUNLOG_EVENT_PROVIDER=doris \
-  -e SUNLOG_EVENT_CONNECTION="Server=doris-fe;Port=9030;Database=sunlog;Uid=root;Pwd=your_pass;" \
+  -e SUNLOG_STORAGE_PROVIDER=doris \
+  -e SUNLOG_STORAGE_CONNECTION="Server=doris-fe;Port=9030;Database=sunlog;Uid=root;Pwd=your_pass;" \
   -e SUNLOG_DORIS_STREAM_LOAD_URL="http://doris-fe:8030" \
+  -e SUNLOG_DORIS_USER=root \
+  -e SUNLOG_DORIS_PASSWORD="your_pass" \
   -e SUNLOG_ADMIN_PASSWORD="ChangeMe#2026" \
   wsunlight55/sunlog:latest
 ```
@@ -298,10 +296,8 @@ app.mount('#app');
 | 环境变量 | 默认值 | 说明 |
 | :--- | :--- | :--- |
 | `ASPNETCORE_URLS` | `http://0.0.0.0:5100` | Kestrel 监听地址与端口。 |
-| `SUNLOG_STORAGE_PROVIDER` | `sqlite` | 元数据/主存储引擎：`sqlite`、`mysql`、`postgres`。 |
+| `SUNLOG_STORAGE_PROVIDER` | `sqlite` | 存储引擎：`sqlite`、`mysql`、`postgres`、`clickhouse`、`doris`。 |
 | `SUNLOG_STORAGE_CONNECTION` | `Data Source=data/sunlog.db;Cache=Shared` | 主存储连接字符串。 |
-| `SUNLOG_EVENT_PROVIDER` | *（同主存储）* | 可选混合 OLAP 事件库：`clickhouse` 或 `doris`。 |
-| `SUNLOG_EVENT_CONNECTION` | *（同主存储）* | 混合 OLAP 事件库连接字符串。 |
 | `SUNLOG_ADMIN_PASSWORD` | `admin123` | 首次初始化超级管理员 `admin` 的默认密码。 |
 | `SUNLOG_TOKEN_SECRET` | *（自动持久化生成）* | 多副本部署建议显式指定固定 HMAC-SHA256 签名密钥。 |
 | `SUNLOG_REQUIRE_API_KEY` | `false` | 生产环境建议设为 `true`，拒绝无 `X-SunLog-Key` 的匿名上报。 |
@@ -327,7 +323,7 @@ app.mount('#app');
 | **服务端进程常驻内存（Working Set）** | **84.3 MB** |
 | **单万条事件 + FTS5 索引磁盘占用** | **7.80 MB** |
 
-> 业务量级突破千万/亿级时，只需设置 `SUNLOG_EVENT_PROVIDER=clickhouse` 或 `doris` 即可平滑切换至列式 OLAP 数仓。
+> 业务量级突破千万/亿级时，只需设置 `SUNLOG_STORAGE_PROVIDER=clickhouse` 或 `doris` 即可平滑切换至列式 OLAP 数仓。
 
 ---
 
