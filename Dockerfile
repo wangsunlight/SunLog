@@ -33,7 +33,7 @@ RUN apk add --no-cache icu-libs curl \
 ENV DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=false \
     ASPNETCORE_URLS=http://0.0.0.0:5100 \
     SUNLOG_STORAGE_PROVIDER=sqlite \
-    SUNLOG_STORAGE_CONNECTION="Data Source=/app/data/sunlog.db;Cache=Shared"
+    SUNLOG_STORAGE_CONNECTION="Data Source=/app/data/sunlog.db"
 
 COPY --from=dotnet-build /app/publish ./
 

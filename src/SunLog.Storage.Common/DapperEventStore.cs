@@ -38,6 +38,11 @@ public abstract class DapperEventStore : ISunLogEventStore
         => WriteBatchIdempotentAsync(events, ct);
     public abstract Task<HashSet<string>> WriteBatchIdempotentAsync(IReadOnlyList<LogEvent> events, CancellationToken ct = default);
 
+    protected virtual Task ConfigureConnectionAsync(DbConnection db, CancellationToken ct)
+        => ProviderName == "sqlite"
+            ? db.ExecuteAsync(Command("PRAGMA busy_timeout=5000", ct))
+            : Task.CompletedTask;
+
     protected async Task<DbConnection> OpenAsync(CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
@@ -45,8 +50,7 @@ public abstract class DapperEventStore : ISunLogEventStore
         try
         {
             await db.OpenAsync(ct);
-            if (ProviderName == "sqlite")
-                await db.ExecuteAsync(Command("PRAGMA busy_timeout=5000", ct));
+            await ConfigureConnectionAsync(db, ct);
             return db;
         }
         catch

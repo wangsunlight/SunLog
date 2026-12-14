@@ -14,20 +14,26 @@ public abstract partial class DapperRelationalStore(string providerName)
 
     public void Dispose() => _writer?.Dispose();
 
-    // Serialize writes only for SQLite. Acquire the gate before opening a connection.
-    protected async Task<T> WriteAsync<T>(Func<DbConnection, Task<T>> work, CancellationToken ct)
+    protected async Task<T> RunSerializedAsync<T>(Func<Task<T>> work, CancellationToken ct)
     {
         if (_writer is not null) await _writer.WaitAsync(ct);
         try
         {
-            await using var db = await OpenAsync(ct);
-            return await work(db);
+            return await work();
         }
         finally
         {
             _writer?.Release();
         }
     }
+
+    // Serialize writes only for SQLite. Acquire the gate before opening a connection.
+    protected Task<T> WriteAsync<T>(Func<DbConnection, Task<T>> work, CancellationToken ct)
+        => RunSerializedAsync(async () =>
+        {
+            await using var db = await OpenAsync(ct);
+            return await work(db);
+        }, ct);
 
     protected Task<T> InTransactionAsync<T>(Func<DbConnection, DbTransaction, Task<T>> work, CancellationToken ct)
         => WriteAsync(async db =>
@@ -56,32 +62,32 @@ public abstract partial class DapperRelationalStore(string providerName)
         return $"ON CONFLICT ({key}) DO UPDATE SET " + string.Join(", ", columns.Select(c => $"{c}=excluded.{c}"));
     }
 
-    protected virtual Task ConfigureSchemaConnectionAsync(DbConnection db, CancellationToken ct)
-        => Task.CompletedTask;
+    protected async Task ApplySchemaAndSeedAsync(DbConnection db, CancellationToken ct)
+    {
+        if (ProviderName == "mysql")
+        {
+            foreach (var sql in SchemaSql.Split(';', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries))
+                await db.ExecuteAsync(Command(sql, ct));
+        }
+        else
+        {
+            await db.ExecuteAsync(Command(SchemaSql, ct));
+        }
+
+        if (await db.ExecuteScalarAsync<long>(Command("SELECT COUNT(*) FROM sunlog_projects", ct)) == 0)
+        {
+            await SaveProjectAsync(db, new ProjectInfo
+            {
+                Id = "proj-default", Name = "默认示例项目", Slug = "default",
+                Platform = "universal", ApiKey = "sl_demo_default_key_sunlog"
+            }, ct);
+        }
+    }
 
     public override Task InitializeAsync(CancellationToken ct = default)
         => WriteAsync(async db =>
         {
-            await ConfigureSchemaConnectionAsync(db, ct);
-
-            if (ProviderName == "mysql")
-            {
-                foreach (var sql in SchemaSql.Split(';', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries))
-                    await db.ExecuteAsync(Command(sql, ct));
-            }
-            else
-            {
-                await db.ExecuteAsync(Command(SchemaSql, ct));
-            }
-
-            if (await db.ExecuteScalarAsync<long>(Command("SELECT COUNT(*) FROM sunlog_projects", ct)) == 0)
-            {
-                await SaveProjectAsync(db, new ProjectInfo
-                {
-                    Id = "proj-default", Name = "默认示例项目", Slug = "default",
-                    Platform = "universal", ApiKey = "sl_demo_default_key_sunlog"
-                }, ct);
-            }
+            await ApplySchemaAndSeedAsync(db, ct);
             return true;
         }, ct);
 

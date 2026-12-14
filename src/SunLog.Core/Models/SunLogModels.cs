@@ -376,7 +376,7 @@ public sealed record SunLogStorageOptions
     public string Provider { get; init; } = "sqlite";
     /// <summary>Optional separate event OLAP store (e.g. clickhouse or doris) while metadata stays on sqlite/mysql/postgres.</summary>
     public string? EventProvider { get; init; }
-    public string ConnectionString { get; init; } = "Data Source=data/sunlog.db;Cache=Shared";
+    public string ConnectionString { get; init; } = "Data Source=data/sunlog.db";
     public string? EventConnectionString { get; init; }
     public string? DorisStreamLoadUrl { get; init; }
     public string? DorisUser { get; init; }

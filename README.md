@@ -123,7 +123,7 @@ Pull and run the pre-built multi-arch (`linux/amd64` + `linux/arm64`) image dire
 # Option 1: Docker Hub (Official)
 docker run -d --name sunlog \
   -p 5100:5100 \
-  -v ./sunlog-data:/app/data \
+  -v sunlog_data:/app/data \
   -e SUNLOG_ADMIN_PASSWORD="ChangeMe#2026" \
   --restart unless-stopped \
   wsunlight55/sunlog:latest
@@ -131,11 +131,13 @@ docker run -d --name sunlog \
 # Option 2: GitHub Container Registry (GHCR)
 docker run -d --name sunlog \
   -p 5100:5100 \
-  -v ./sunlog-data:/app/data \
+  -v sunlog_data:/app/data \
   -e SUNLOG_ADMIN_PASSWORD="ChangeMe#2026" \
   --restart unless-stopped \
   ghcr.io/wangsunlight/sunlog:latest
 ```
+
+> **Storage Tip**: Using a Docker named volume (`sunlog_data:/app/data`) guarantees native Linux `ext4` locking and full SQLite WAL performance across Windows, macOS, and Linux (copy backups anytime with `docker cp sunlog:/app/data/sunlog.db ./`). On native Linux local disks (`ext4`/`xfs`), you may optionally bind-mount `-v ./sunlog-data:/app/data`.
 
 Open **`http://localhost:5100`** and sign in with **`admin` / `admin123`** (or your configured `SUNLOG_ADMIN_PASSWORD`). Copy your project API key from **Projects** and start shipping logs via `.NET SDK`, `@sunlog/browser`, OTLP, or CLEF.
 
@@ -160,28 +162,28 @@ Switch storage engines purely via `SUNLOG_STORAGE_PROVIDER` on the same `wsunlig
 
 ```bash
 # MySQL 8+
-docker run -d --name sunlog -p 5100:5100 -v ./sunlog-data:/app/data --restart unless-stopped \
+docker run -d --name sunlog -p 5100:5100 -v sunlog_data:/app/data --restart unless-stopped \
   -e SUNLOG_STORAGE_PROVIDER=mysql \
   -e SUNLOG_STORAGE_CONNECTION="Server=mysql-host;Port=3306;Database=sunlog;Uid=sunlog;Pwd=your_pass;" \
   -e SUNLOG_ADMIN_PASSWORD="ChangeMe#2026" \
   wsunlight55/sunlog:latest
 
 # PostgreSQL 15+
-docker run -d --name sunlog -p 5100:5100 -v ./sunlog-data:/app/data --restart unless-stopped \
+docker run -d --name sunlog -p 5100:5100 -v sunlog_data:/app/data --restart unless-stopped \
   -e SUNLOG_STORAGE_PROVIDER=postgres \
   -e SUNLOG_STORAGE_CONNECTION="Host=pg-host;Port=5432;Database=sunlog;Username=sunlog;Password=your_pass" \
   -e SUNLOG_ADMIN_PASSWORD="ChangeMe#2026" \
   wsunlight55/sunlog:latest
 
 # ClickHouse (metadata auto-persisted in embedded SQLite)
-docker run -d --name sunlog -p 5100:5100 -v ./sunlog-data:/app/data --restart unless-stopped \
+docker run -d --name sunlog -p 5100:5100 -v sunlog_data:/app/data --restart unless-stopped \
   -e SUNLOG_STORAGE_PROVIDER=clickhouse \
   -e SUNLOG_STORAGE_CONNECTION="Host=ch-host;Port=8123;Database=sunlog;Username=default;Password=your_pass" \
   -e SUNLOG_ADMIN_PASSWORD="ChangeMe#2026" \
   wsunlight55/sunlog:latest
 
 # Apache Doris (Stream Load URL http://<Server>:8030, DB & credentials auto-derived from connection string; metadata auto-persisted in embedded SQLite)
-docker run -d --name sunlog -p 5100:5100 -v ./sunlog-data:/app/data --restart unless-stopped \
+docker run -d --name sunlog -p 5100:5100 -v sunlog_data:/app/data --restart unless-stopped \
   -e SUNLOG_STORAGE_PROVIDER=doris \
   -e SUNLOG_STORAGE_CONNECTION="Server=doris-fe;Port=9030;Database=sunlog;Uid=root;Pwd=your_pass;" \
   -e SUNLOG_ADMIN_PASSWORD="ChangeMe#2026" \
@@ -296,7 +298,7 @@ Connect Cursor, Claude Code, or Antigravity directly to your self-hosted SunLog 
 | :--- | :--- | :--- |
 | `ASPNETCORE_URLS` | `http://0.0.0.0:5100` | HTTP bind URL(s) for Kestrel. |
 | `SUNLOG_STORAGE_PROVIDER` | `sqlite` | Storage engine: `sqlite`, `mysql`, `postgres`, `clickhouse`, `doris`. |
-| `SUNLOG_STORAGE_CONNECTION` | `Data Source=data/sunlog.db;Cache=Shared` | Primary database connection string. |
+| `SUNLOG_STORAGE_CONNECTION` | `Data Source=data/sunlog.db` | Primary database connection string. |
 | `SUNLOG_ADMIN_PASSWORD` | `admin123` | Initial seeded `admin` password on first boot. |
 | `SUNLOG_TOKEN_SECRET` | *(auto-persisted)* | Fixed HMAC-SHA256 signing secret for multi-replica deployments. |
 | `SUNLOG_REQUIRE_API_KEY` | `false` | Set `true` in production to reject anonymous ingestion without `X-SunLog-Key`. |
@@ -337,7 +339,7 @@ cd web && npm install && npm run build && cd ..
 # 2. Build @sunlog/browser SDK
 cd sdks/web/sunlog-browser && npm install && npm run build && cd ../../..
 
-# 3. Run full solution tests (84 unit, storage, pipeline, RBAC & security tests)
+# 3. Run full solution tests (90 unit, storage, pipeline, RBAC & security tests)
 dotnet test SunLog.sln -c Release
 
 # 4. Run SunLog Server locally (http://localhost:5100)

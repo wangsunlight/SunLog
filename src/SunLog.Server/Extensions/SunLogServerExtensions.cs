@@ -3,6 +3,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Threading.RateLimiting;
 using Microsoft.AspNetCore.HttpOverrides;
+using Microsoft.Data.Sqlite;
 using SunLog.Core.Models;
 using SunLog.Core.Security;
 using SunLog.Core.Serialization;
@@ -14,6 +15,7 @@ using SunLog.Server.Middleware;
 using SunLog.Server.Security;
 using SunLog.Server.Services;
 using SunLog.Server.Storage;
+using SunLog.Storage.Sqlite;
 
 namespace SunLog.Server.Extensions;
 
@@ -188,15 +190,33 @@ public static class SunLogServerExtensions
             catch (Exception ex) when (attempt < initMaxAttempts)
             {
                 var delaySec = Math.Min(15, attempt * 2);
-                app.Logger.LogWarning(
-                    ex,
-                    "Storage initialization attempt {Attempt}/{Max} failed; retrying in {Delay}s…",
-                    attempt,
-                    initMaxAttempts,
-                    delaySec);
+                if (ex is SqliteException sqliteEx)
+                {
+                    app.Logger.LogWarning(
+                        ex,
+                        "Storage initialization attempt {Attempt}/{Max} failed (SQLite code={ErrorCode}, extended={ExtendedCode}); retrying in {Delay}s…",
+                        attempt,
+                        initMaxAttempts,
+                        sqliteEx.SqliteErrorCode,
+                        sqliteEx.SqliteExtendedErrorCode,
+                        delaySec);
+                }
+                else
+                {
+                    app.Logger.LogWarning(
+                        ex,
+                        "Storage initialization attempt {Attempt}/{Max} failed; retrying in {Delay}s…",
+                        attempt,
+                        initMaxAttempts,
+                        delaySec);
+                }
                 await Task.Delay(TimeSpan.FromSeconds(delaySec));
             }
         }
+
+        LogSqliteFallbackIfNeeded(app.Logger, metadataStore, "metadata");
+        if (!ReferenceEquals(metadataStore, eventStore))
+            LogSqliteFallbackIfNeeded(app.Logger, eventStore, "event");
 
         // Seed default administrator account & load/create persistent CSPRNG signing secret + WAL scope tag
         await metadataStore.EnsureDefaultAdminAsync(secOpts.InitialAdminPassword);
@@ -207,6 +227,21 @@ public static class SunLogServerExtensions
         {
             app.Logger.LogWarning(
                 "SunLog is running with the default initial admin password ('admin123'). Change it immediately after first login or set SUNLOG_ADMIN_PASSWORD.");
+        }
+    }
+
+    private static void LogSqliteFallbackIfNeeded(ILogger logger, object store, string role)
+    {
+        if (store is SqliteSunLogStorage { FallbackReason: not null } sqlite)
+        {
+            logger.LogWarning(
+                "SQLite {Role} store fell back from WAL to compatibility profile '{Profile}' (journal_mode={JournalMode}, vfs={Vfs}) due to: {Reason}. " +
+                "For native WAL performance and full durability in Docker on Windows/macOS/NAS, prefer a Docker named volume (-v sunlog_data:/app/data) over a host bind mount.",
+                role,
+                sqlite.ActiveProfileName,
+                sqlite.ActiveJournalMode,
+                sqlite.ActiveVfs ?? "default",
+                sqlite.FallbackReason);
         }
     }
 

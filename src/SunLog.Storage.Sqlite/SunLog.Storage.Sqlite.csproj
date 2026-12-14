@@ -3,6 +3,9 @@
     <RootNamespace>SunLog.Storage.Sqlite</RootNamespace>
   </PropertyGroup>
   <ItemGroup>
+    <InternalsVisibleTo Include="SunLog.Tests" />
+  </ItemGroup>
+  <ItemGroup>
     <PackageReference Include="Microsoft.Data.Sqlite" />
     <PackageReference Include="Dapper" />
     <ProjectReference Include="..\SunLog.Storage.Common\SunLog.Storage.Common.csproj" />

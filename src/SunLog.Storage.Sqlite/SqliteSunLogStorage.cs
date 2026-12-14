@@ -1,4 +1,5 @@
 using System.Data.Common;
+using System.Runtime.ExceptionServices;
 using System.Text.Json;
 using Dapper;
 using Microsoft.Data.Sqlite;
@@ -8,38 +9,95 @@ using SunLog.Storage.Common;
 
 namespace SunLog.Storage.Sqlite;
 
+internal sealed record SqliteRuntimeProfile(
+    string Name,
+    string? Vfs,
+    bool DisableSharedCache,
+    string JournalMode,
+    string SynchronousMode,
+    bool ResetWalBeforeOpen);
+
 /// <summary>
 /// Default SQLite storage provider (WAL + FTS5 full-text search)
 /// implementing both metadata/issue lifecycle and event/log analytics.
 /// </summary>
 public sealed class SqliteSunLogStorage : DapperRelationalStore
 {
-    private readonly string _connectionString;
+    private static readonly SqliteRuntimeProfile PrimaryWalProfile = new(
+        Name: "wal",
+        Vfs: null,
+        DisableSharedCache: true,
+        JournalMode: "WAL",
+        SynchronousMode: "NORMAL",
+        ResetWalBeforeOpen: false);
+
+    private static readonly SqliteRuntimeProfile InMemoryProfile = new(
+        Name: "memory",
+        Vfs: null,
+        DisableSharedCache: false,
+        JournalMode: "MEMORY",
+        SynchronousMode: "NORMAL",
+        ResetWalBeforeOpen: false);
+
+    private readonly string _baseConnectionString;
+    private readonly bool _isInMemory;
+    private readonly bool _hasExplicitVfs;
     private readonly string _targetFingerprint;
+    private volatile string _activeConnectionString;
+    private volatile SqliteRuntimeProfile _activeProfile;
+    private volatile string _activeJournalMode;
+    private volatile string? _fallbackReason;
+    private volatile bool _initialized;
     private string? _jsonIterator;
+
+    internal Action<SqliteRuntimeProfile>? BeforeSchemaApplyForTest { get; set; }
 
     public SqliteSunLogStorage(string connectionString) : base("sqlite")
     {
-        _connectionString = string.IsNullOrWhiteSpace(connectionString)
-            ? "Data Source=data/sunlog.db;Cache=Shared"
+        _baseConnectionString = string.IsNullOrWhiteSpace(connectionString)
+            ? "Data Source=data/sunlog.db"
             : connectionString;
+        _activeConnectionString = _baseConnectionString;
 
-        var csb = new SqliteConnectionStringBuilder(_connectionString);
-        var normalizedTarget = string.IsNullOrWhiteSpace(csb.DataSource) ||
-            string.Equals(csb.DataSource, ":memory:", StringComparison.OrdinalIgnoreCase)
-            ? _connectionString
+        var csb = new SqliteConnectionStringBuilder(_baseConnectionString);
+        _isInMemory = IsInMemoryDatabase(csb);
+        _hasExplicitVfs = !string.IsNullOrWhiteSpace(csb.Vfs)
+            || (!string.IsNullOrWhiteSpace(csb.DataSource)
+                && csb.DataSource.Contains("vfs=", StringComparison.OrdinalIgnoreCase));
+        _activeProfile = _isInMemory ? InMemoryProfile : PrimaryWalProfile;
+        _activeJournalMode = _activeProfile.JournalMode;
+
+        var normalizedTarget = _isInMemory
+            || string.IsNullOrWhiteSpace(csb.DataSource)
+            || csb.DataSource.StartsWith("file:", StringComparison.OrdinalIgnoreCase)
+            ? _baseConnectionString
             : Path.GetFullPath(csb.DataSource);
         _targetFingerprint = StorageHelpers.ComputeTargetFingerprint("sqlite", normalizedTarget);
 
-        EnsureDirectoryExists(csb);
+        if (!_isInMemory)
+            EnsureDirectoryExists(csb);
     }
 
     public override string TargetFingerprint => _targetFingerprint;
+    public string ActiveProfileName => _activeProfile.Name;
+    public string ActiveJournalMode => _activeJournalMode;
+    public string? ActiveVfs => _activeProfile.Vfs;
+    public string? FallbackReason => _fallbackReason;
+
+    private static bool IsInMemoryDatabase(SqliteConnectionStringBuilder csb)
+    {
+        if (csb.Mode == SqliteOpenMode.Memory) return true;
+        var ds = csb.DataSource;
+        if (string.IsNullOrWhiteSpace(ds)) return true;
+        return string.Equals(ds, ":memory:", StringComparison.OrdinalIgnoreCase)
+            || ds.StartsWith("file::memory:", StringComparison.OrdinalIgnoreCase)
+            || ds.Contains("mode=memory", StringComparison.OrdinalIgnoreCase);
+    }
 
     private static void EnsureDirectoryExists(SqliteConnectionStringBuilder csb)
     {
-        if (!string.IsNullOrWhiteSpace(csb.DataSource) &&
-            !string.Equals(csb.DataSource, ":memory:", StringComparison.OrdinalIgnoreCase))
+        if (!string.IsNullOrWhiteSpace(csb.DataSource)
+            && !csb.DataSource.StartsWith("file:", StringComparison.OrdinalIgnoreCase))
         {
             var dir = Path.GetDirectoryName(Path.GetFullPath(csb.DataSource));
             if (!string.IsNullOrEmpty(dir))
@@ -47,23 +105,180 @@ public sealed class SqliteSunLogStorage : DapperRelationalStore
         }
     }
 
-    protected override DbConnection CreateConnection() => new SqliteConnection(_connectionString);
-
-    protected override async Task ConfigureSchemaConnectionAsync(DbConnection db, CancellationToken ct)
+    internal static IReadOnlyList<SqliteRuntimeProfile> BuildInitializationProfiles(
+        bool isInMemory,
+        bool isWindows,
+        bool hasExplicitVfs)
     {
-        // Prefer WAL for high-concurrency throughput on native filesystems; automatically fall back
-        // to DELETE journal mode on bind mounts (e.g. Docker Desktop Windows, NFS, SMB) that reject
-        // SQLite WAL shared-memory (-shm mmap) locking with SQLITE_IOERR (Error 10).
+        if (isInMemory)
+            return [InMemoryProfile];
+
+        var profiles = new List<SqliteRuntimeProfile>
+        {
+            PrimaryWalProfile,
+            new("delete", Vfs: null, DisableSharedCache: true, JournalMode: "DELETE", SynchronousMode: "NORMAL", ResetWalBeforeOpen: true),
+            new("truncate", Vfs: null, DisableSharedCache: true, JournalMode: "TRUNCATE", SynchronousMode: "NORMAL", ResetWalBeforeOpen: true)
+        };
+
+        if (!isWindows && !hasExplicitVfs)
+        {
+            // Docker Desktop Windows (WSL2 9p/DrvFs), CIFS/SMB, and NFS bind mounts often reject
+            // both WAL -shm mmap AND POSIX fcntl() byte-range locks with SQLITE_IOERR (Error 10).
+            // SQLite's built-in unix-dotfile VFS replaces fcntl() locks with atomic mkdir() locking.
+            profiles.Add(new("unix-dotfile/delete", Vfs: "unix-dotfile", DisableSharedCache: true, JournalMode: "DELETE", SynchronousMode: "NORMAL", ResetWalBeforeOpen: true));
+            profiles.Add(new("unix-dotfile/truncate", Vfs: "unix-dotfile", DisableSharedCache: true, JournalMode: "TRUNCATE", SynchronousMode: "NORMAL", ResetWalBeforeOpen: true));
+            profiles.Add(new("unix-dotfile/memory", Vfs: "unix-dotfile", DisableSharedCache: true, JournalMode: "MEMORY", SynchronousMode: "OFF", ResetWalBeforeOpen: true));
+        }
+        else
+        {
+            profiles.Add(new("memory/nosync", Vfs: null, DisableSharedCache: true, JournalMode: "MEMORY", SynchronousMode: "OFF", ResetWalBeforeOpen: true));
+        }
+
+        return profiles;
+    }
+
+    internal static string BuildConnectionString(
+        string baseConnectionString,
+        SqliteRuntimeProfile profile,
+        bool isInMemory,
+        bool forceNoPooling = false)
+    {
+        if (!forceNoPooling && string.IsNullOrEmpty(profile.Vfs) && (!profile.DisableSharedCache || isInMemory))
+            return baseConnectionString;
+
+        var csb = new SqliteConnectionStringBuilder(baseConnectionString);
+        if (!string.IsNullOrEmpty(profile.Vfs))
+            csb.Vfs = profile.Vfs;
+        if (profile.DisableSharedCache && !isInMemory && csb.Cache == SqliteCacheMode.Shared)
+            csb.Cache = SqliteCacheMode.Default;
+        if (forceNoPooling && !isInMemory)
+            csb.Pooling = false;
+        return csb.ConnectionString;
+    }
+
+    private static bool IsCompatibilityError(SqliteException ex)
+        => ex.SqliteErrorCode is 10 or 5 or 14; // SQLITE_IOERR, SQLITE_BUSY, SQLITE_CANTOPEN
+
+    private static string FormatSqliteError(SqliteException ex)
+        => $"SQLite Error {ex.SqliteErrorCode} (extended {ex.SqliteExtendedErrorCode}): {ex.Message}";
+
+    protected override DbConnection CreateConnection() => new SqliteConnection(_activeConnectionString);
+
+    protected override Task ConfigureConnectionAsync(DbConnection db, CancellationToken ct)
+    {
+        var profile = _activeProfile;
+        var journalMode = _activeJournalMode;
+        var busyTimeout = _fallbackReason is null ? 5000 : 10000;
+        var sessionJournal = !_isInMemory
+            && (string.Equals(journalMode, "TRUNCATE", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(journalMode, "MEMORY", StringComparison.OrdinalIgnoreCase))
+            ? $"PRAGMA journal_mode={journalMode}; "
+            : string.Empty;
+        var sql = $"PRAGMA busy_timeout={busyTimeout}; {sessionJournal}PRAGMA synchronous={profile.SynchronousMode}; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-32000;";
+        return db.ExecuteAsync(Command(sql, ct));
+    }
+
+    public override Task InitializeAsync(CancellationToken ct = default)
+        => RunSerializedAsync(async () =>
+        {
+            if (_isInMemory)
+            {
+                await using var db = await OpenAsync(ct);
+                await ApplySchemaAndSeedAsync(db, ct);
+                _initialized = true;
+                return true;
+            }
+
+            var profiles = BuildInitializationProfiles(
+                isInMemory: false,
+                isWindows: OperatingSystem.IsWindows(),
+                hasExplicitVfs: _hasExplicitVfs);
+
+            IEnumerable<SqliteRuntimeProfile> orderedProfiles = _initialized
+                ? new[] { _activeProfile }.Concat(profiles.Where(p => !string.Equals(p.Name, _activeProfile.Name, StringComparison.Ordinal)))
+                : profiles;
+
+            SqliteException? firstError = null;
+            foreach (var profile in orderedProfiles)
+            {
+                ct.ThrowIfCancellationRequested();
+
+                var runtimeConnectionString = BuildConnectionString(_baseConnectionString, profile, isInMemory: false, forceNoPooling: false);
+                var probeConnectionString = BuildConnectionString(_baseConnectionString, profile, isInMemory: false, forceNoPooling: true);
+
+                try
+                {
+                    if (profile.ResetWalBeforeOpen)
+                        await TryResetWalJournalModeAsync(probeConnectionString, ct);
+
+                    await using var db = new SqliteConnection(probeConnectionString);
+                    await db.OpenAsync(ct);
+
+                    var busyTimeout = string.Equals(profile.Name, PrimaryWalProfile.Name, StringComparison.Ordinal) ? 5000 : 10000;
+                    await db.ExecuteAsync(Command($"PRAGMA busy_timeout={busyTimeout};", ct));
+
+                    // Note: on a brand-new 0-byte SQLite file, PRAGMA journal_mode=WAL succeeds in memory
+                    // without creating/mmapping -shm until the first real write transaction (SchemaSql or
+                    // the user_version write probe below), so the entire schema + write probe must run inside
+                    // this fallback loop.
+                    var actualMode = (await db.ExecuteScalarAsync<string>(Command($"PRAGMA journal_mode={profile.JournalMode};", ct)))
+                        ?.Trim()
+                        .ToUpperInvariant() ?? profile.JournalMode;
+                    await db.ExecuteAsync(Command(
+                        $"PRAGMA synchronous={profile.SynchronousMode}; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-32000;",
+                        ct));
+
+                    BeforeSchemaApplyForTest?.Invoke(profile);
+
+                    await ApplySchemaAndSeedAsync(db, ct);
+
+                    // Execute a zero-side-effect write transaction to verify locking, journal/WAL commit,
+                    // and fsync even on container restarts where all tables already exist.
+                    var userVersion = await db.ExecuteScalarAsync<long>(Command("PRAGMA user_version;", ct));
+                    await db.ExecuteAsync(Command($"PRAGMA user_version = {userVersion};", ct));
+
+                    var previousConn = _activeConnectionString;
+                    _activeConnectionString = runtimeConnectionString;
+                    _activeProfile = profile;
+                    _activeJournalMode = actualMode;
+                    if (firstError is not null)
+                        _fallbackReason = FormatSqliteError(firstError);
+                    else if (string.Equals(profile.Name, PrimaryWalProfile.Name, StringComparison.Ordinal))
+                        _fallbackReason = null;
+                    _initialized = true;
+
+                    if (!string.Equals(previousConn, runtimeConnectionString, StringComparison.Ordinal))
+                        SqliteConnection.ClearPool(new SqliteConnection(previousConn));
+
+                    return true;
+                }
+                catch (SqliteException ex) when (IsCompatibilityError(ex))
+                {
+                    firstError ??= ex;
+                }
+            }
+
+            ExceptionDispatchInfo.Throw(firstError!);
+            return false;
+        }, ct);
+
+    private static async Task TryResetWalJournalModeAsync(string probeConnectionString, CancellationToken ct)
+    {
         try
         {
-            await db.ExecuteAsync(Command("PRAGMA journal_mode=WAL;", ct));
+            await using var db = new SqliteConnection(probeConnectionString);
+            await db.OpenAsync(ct);
+            // Under EXCLUSIVE locking mode, SQLite accesses a WAL database using a heap wal-index
+            // instead of mmapping -shm, allowing clean checkpoint & transition back to DELETE mode.
+            await db.ExecuteAsync(Command(
+                "PRAGMA busy_timeout=5000; PRAGMA locking_mode=EXCLUSIVE; PRAGMA journal_mode=DELETE; PRAGMA locking_mode=NORMAL;",
+                ct));
         }
-        catch (SqliteException ex) when (ex.SqliteErrorCode is 10 or 5 or 14)
+        catch (SqliteException ex) when (IsCompatibilityError(ex))
         {
-            await db.ExecuteAsync(Command("PRAGMA journal_mode=DELETE;", ct));
+            // Best-effort: if the current VFS itself rejects locking (e.g. fcntl unsupported on 9p/SMB),
+            // a subsequent VFS fallback profile (unix-dotfile) will perform the transition cleanly.
         }
-
-        await db.ExecuteAsync(Command("PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-32000;", ct));
     }
 
     protected override string SchemaSql => """
