@@ -137,14 +137,6 @@ docker run -d --name sunlog \
   ghcr.io/wangsunlight/sunlog:latest
 ```
 
-Or deploy with Docker Compose:
-
-```bash
-git clone https://github.com/wangsunlight/SunLog.git
-cd SunLog
-docker compose up -d
-```
-
 Open **`http://localhost:5100`** and sign in with **`admin` / `admin123`** (or your configured `SUNLOG_ADMIN_PASSWORD`). Copy your project API key from **Projects** and start shipping logs via `.NET SDK`, `@sunlog/browser`, OTLP, or CLEF.
 
 > **Docker Hub**: [`wsunlight55/sunlog`](https://hub.docker.com/r/wsunlight55/sunlog) · **GHCR**: [`ghcr.io/wangsunlight/sunlog`](https://github.com/wangsunlight/SunLog/pkgs/container/sunlog) · **Default Demo Project Key**: `sl_demo_default_key_sunlog`
@@ -153,15 +145,55 @@ Open **`http://localhost:5100`** and sign in with **`admin` / `admin123`** (or y
 
 ## 🗄️ Pluggable 5-Database Storage Matrix
 
-Switch storage engines purely via environment variables or Compose profiles (`docker-compose.databases.yml`) with zero code changes:
+Switch storage engines purely via environment variables on the same `wsunlight55/sunlog:latest` image with zero code changes:
 
-| Storage Engine | Mode | Recommended Scale | Key Optimizations | Compose Command |
+| Storage Engine | Mode | Recommended Scale | Key Optimizations | Provider Env |
 | :--- | :--- | :--- | :--- | :--- |
-| **SQLite 3** *(Default)* | Single DB | ≤ 1M logs/day | WAL mode + FTS5 trigram full-text search, zero infra | `docker compose up -d` |
-| **MySQL 8+** | Single DB | 1M – 10M/day | InnoDB + `FULLTEXT KEY` + batched multi-row inserts | `docker compose -f docker-compose.databases.yml --profile mysql up -d` |
-| **PostgreSQL 15+** | Single DB | 1M – 30M/day | Npgsql Binary `COPY` + `JSONB` + `GIN` FTS index | `docker compose -f docker-compose.databases.yml --profile postgres up -d` |
-| **ClickHouse** | Hybrid OLAP | 100M+ logs/day | `ReplacingMergeTree` daily partitions + scoped `FINAL` + `tokenbf_v1` + BulkCopy | `docker compose -f docker-compose.databases.yml --profile clickhouse up -d` |
-| **Apache Doris** | Hybrid OLAP | 100M+ logs/day | `UNIQUE KEY` Merge-on-Write + HTTP Stream Load + Inverted Index | `docker compose -f docker-compose.databases.yml --profile doris up -d` |
+| **SQLite 3** *(Default)* | Single DB | ≤ 1M logs/day | WAL mode + FTS5 trigram full-text search, zero infra | `SUNLOG_STORAGE_PROVIDER=sqlite` |
+| **MySQL 8+** | Single DB | 1M – 10M/day | InnoDB + `FULLTEXT KEY` + batched multi-row inserts | `SUNLOG_STORAGE_PROVIDER=mysql` |
+| **PostgreSQL 15+** | Single DB | 1M – 30M/day | Npgsql Binary `COPY` + `JSONB` + `GIN` FTS index | `SUNLOG_STORAGE_PROVIDER=postgres` |
+| **ClickHouse** | Hybrid OLAP | 100M+ logs/day | `ReplacingMergeTree` daily partitions + scoped `FINAL` + `tokenbf_v1` + BulkCopy | `SUNLOG_EVENT_PROVIDER=clickhouse` |
+| **Apache Doris** | Hybrid OLAP | 100M+ logs/day | `UNIQUE KEY` Merge-on-Write + HTTP Stream Load + Inverted Index | `SUNLOG_EVENT_PROVIDER=doris` |
+
+<details>
+<summary>Examples: Run <code>wsunlight55/sunlog:latest</code> with MySQL / PostgreSQL / ClickHouse / Apache Doris</summary>
+
+```bash
+# MySQL 8+ (Single DB)
+docker run -d --name sunlog -p 5100:5100 -v sunlog_data:/app/data --restart unless-stopped \
+  -e SUNLOG_STORAGE_PROVIDER=mysql \
+  -e SUNLOG_STORAGE_CONNECTION="Server=mysql-host;Port=3306;Database=sunlog;Uid=sunlog;Pwd=your_pass;" \
+  -e SUNLOG_ADMIN_PASSWORD="ChangeMe#2026" \
+  wsunlight55/sunlog:latest
+
+# PostgreSQL 15+ (Single DB)
+docker run -d --name sunlog -p 5100:5100 -v sunlog_data:/app/data --restart unless-stopped \
+  -e SUNLOG_STORAGE_PROVIDER=postgres \
+  -e SUNLOG_STORAGE_CONNECTION="Host=pg-host;Port=5432;Database=sunlog;Username=sunlog;Password=your_pass" \
+  -e SUNLOG_ADMIN_PASSWORD="ChangeMe#2026" \
+  wsunlight55/sunlog:latest
+
+# Hybrid PostgreSQL (Metadata) + ClickHouse (OLAP Events)
+docker run -d --name sunlog -p 5100:5100 -v sunlog_data:/app/data --restart unless-stopped \
+  -e SUNLOG_STORAGE_PROVIDER=postgres \
+  -e SUNLOG_STORAGE_CONNECTION="Host=pg-host;Port=5432;Database=sunlog;Username=sunlog;Password=your_pass" \
+  -e SUNLOG_EVENT_PROVIDER=clickhouse \
+  -e SUNLOG_EVENT_CONNECTION="Host=ch-host;Port=8123;Database=sunlog;Username=default;Password=your_pass" \
+  -e SUNLOG_ADMIN_PASSWORD="ChangeMe#2026" \
+  wsunlight55/sunlog:latest
+
+# Hybrid MySQL (Metadata) + Apache Doris (OLAP Events)
+docker run -d --name sunlog -p 5100:5100 -v sunlog_data:/app/data --restart unless-stopped \
+  -e SUNLOG_STORAGE_PROVIDER=mysql \
+  -e SUNLOG_STORAGE_CONNECTION="Server=mysql-host;Port=3306;Database=sunlog;Uid=sunlog;Pwd=your_pass;" \
+  -e SUNLOG_EVENT_PROVIDER=doris \
+  -e SUNLOG_EVENT_CONNECTION="Server=doris-fe;Port=9030;Database=sunlog;Uid=root;Pwd=your_pass;" \
+  -e SUNLOG_DORIS_STREAM_LOAD_URL="http://doris-fe:8030" \
+  -e SUNLOG_ADMIN_PASSWORD="ChangeMe#2026" \
+  wsunlight55/sunlog:latest
+```
+
+</details>
 
 ---
 

@@ -137,14 +137,6 @@ docker run -d --name sunlog \
   ghcr.io/wangsunlight/sunlog:latest
 ```
 
-或使用 Docker Compose 启动：
-
-```bash
-git clone https://github.com/wangsunlight/SunLog.git
-cd SunLog
-docker compose up -d
-```
-
 浏览器访问 **`http://localhost:5100`**，使用默认管理员账号 **`admin` / `admin123`**（或你通过 `SUNLOG_ADMIN_PASSWORD` 指定的密码）登录，在 **项目管理** 中获取 API Key 后即可接入 `.NET SDK`、`@sunlog/browser`、OTLP 或 CLEF。
 
 > **Docker Hub**：[`wsunlight55/sunlog`](https://hub.docker.com/r/wsunlight55/sunlog) · **GHCR**：[`ghcr.io/wangsunlight/sunlog`](https://github.com/wangsunlight/SunLog/pkgs/container/sunlog) · **默认示例项目 API Key**：`sl_demo_default_key_sunlog`
@@ -153,15 +145,55 @@ docker compose up -d
 
 ## 🗄️ 五大可插拔存储引擎矩阵
 
-通过环境变量或内置 `docker-compose.databases.yml` Profiles 一键切换，无需重新编译：
+同一个线上镜像 `wsunlight55/sunlog:latest` 通过环境变量即可一键切换任意存储引擎，无需重新编译：
 
-| 存储引擎 | 部署形态 | 推荐日日志量 | 核心性能特性 | 一键启动命令 |
+| 存储引擎 | 部署形态 | 推荐日日志量 | 核心性能特性 | 切换环境变量 |
 | :--- | :--- | :--- | :--- | :--- |
-| **SQLite 3**（默认） | 单库一体化 | ≤ 100 万条/天 | 零外部依赖、WAL + FTS5 Trigram 全文检索 | `docker compose up -d` |
-| **MySQL 8+** | 单库一体化 | 100 万 ~ 1000 万/天 | InnoDB + `FULLTEXT KEY` + 批量多行入库 | `docker compose -f docker-compose.databases.yml --profile mysql up -d` |
-| **PostgreSQL 15+** | 单库一体化 | 100 万 ~ 3000 万/天 | Npgsql Binary `COPY` + `JSONB` + `GIN` 全文索引 | `docker compose -f docker-compose.databases.yml --profile postgres up -d` |
-| **ClickHouse** | 混合 OLAP | 1 亿+ 条/天 | `ReplacingMergeTree` 按天分区 + 范围 `FINAL` + `tokenbf_v1` + BulkCopy | `docker compose -f docker-compose.databases.yml --profile clickhouse up -d` |
-| **Apache Doris** | 混合 OLAP | 1 亿+ 条/天 | `UNIQUE KEY` Merge-on-Write + HTTP Stream Load + 倒排索引 | `docker compose -f docker-compose.databases.yml --profile doris up -d` |
+| **SQLite 3**（默认） | 单库一体化 | ≤ 100 万条/天 | 零外部依赖、WAL + FTS5 Trigram 全文检索 | `SUNLOG_STORAGE_PROVIDER=sqlite` |
+| **MySQL 8+** | 单库一体化 | 100 万 ~ 1000 万/天 | InnoDB + `FULLTEXT KEY` + 批量多行入库 | `SUNLOG_STORAGE_PROVIDER=mysql` |
+| **PostgreSQL 15+** | 单库一体化 | 100 万 ~ 3000 万/天 | Npgsql Binary `COPY` + `JSONB` + `GIN` 全文索引 | `SUNLOG_STORAGE_PROVIDER=postgres` |
+| **ClickHouse** | 混合 OLAP | 1 亿+ 条/天 | `ReplacingMergeTree` 按天分区 + 范围 `FINAL` + `tokenbf_v1` + BulkCopy | `SUNLOG_EVENT_PROVIDER=clickhouse` |
+| **Apache Doris** | 混合 OLAP | 1 亿+ 条/天 | `UNIQUE KEY` Merge-on-Write + HTTP Stream Load + 倒排索引 | `SUNLOG_EVENT_PROVIDER=doris` |
+
+<details>
+<summary>展开查看：使用线上镜像 <code>wsunlight55/sunlog:latest</code> 连接 MySQL / PostgreSQL / ClickHouse / Apache Doris</summary>
+
+```bash
+# MySQL 8+（单库一体化）
+docker run -d --name sunlog -p 5100:5100 -v sunlog_data:/app/data --restart unless-stopped \
+  -e SUNLOG_STORAGE_PROVIDER=mysql \
+  -e SUNLOG_STORAGE_CONNECTION="Server=mysql-host;Port=3306;Database=sunlog;Uid=sunlog;Pwd=your_pass;" \
+  -e SUNLOG_ADMIN_PASSWORD="ChangeMe#2026" \
+  wsunlight55/sunlog:latest
+
+# PostgreSQL 15+（单库一体化）
+docker run -d --name sunlog -p 5100:5100 -v sunlog_data:/app/data --restart unless-stopped \
+  -e SUNLOG_STORAGE_PROVIDER=postgres \
+  -e SUNLOG_STORAGE_CONNECTION="Host=pg-host;Port=5432;Database=sunlog;Username=sunlog;Password=your_pass" \
+  -e SUNLOG_ADMIN_PASSWORD="ChangeMe#2026" \
+  wsunlight55/sunlog:latest
+
+# 混合模式：PostgreSQL（元数据）+ ClickHouse（海量 OLAP 日志）
+docker run -d --name sunlog -p 5100:5100 -v sunlog_data:/app/data --restart unless-stopped \
+  -e SUNLOG_STORAGE_PROVIDER=postgres \
+  -e SUNLOG_STORAGE_CONNECTION="Host=pg-host;Port=5432;Database=sunlog;Username=sunlog;Password=your_pass" \
+  -e SUNLOG_EVENT_PROVIDER=clickhouse \
+  -e SUNLOG_EVENT_CONNECTION="Host=ch-host;Port=8123;Database=sunlog;Username=default;Password=your_pass" \
+  -e SUNLOG_ADMIN_PASSWORD="ChangeMe#2026" \
+  wsunlight55/sunlog:latest
+
+# 混合模式：MySQL（元数据）+ Apache Doris（海量 OLAP 日志）
+docker run -d --name sunlog -p 5100:5100 -v sunlog_data:/app/data --restart unless-stopped \
+  -e SUNLOG_STORAGE_PROVIDER=mysql \
+  -e SUNLOG_STORAGE_CONNECTION="Server=mysql-host;Port=3306;Database=sunlog;Uid=sunlog;Pwd=your_pass;" \
+  -e SUNLOG_EVENT_PROVIDER=doris \
+  -e SUNLOG_EVENT_CONNECTION="Server=doris-fe;Port=9030;Database=sunlog;Uid=root;Pwd=your_pass;" \
+  -e SUNLOG_DORIS_STREAM_LOAD_URL="http://doris-fe:8030" \
+  -e SUNLOG_ADMIN_PASSWORD="ChangeMe#2026" \
+  wsunlight55/sunlog:latest
+```
+
+</details>
 
 ---
 
