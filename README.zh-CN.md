@@ -14,7 +14,7 @@
 [![MCP Ready](https://img.shields.io/badge/MCP-Streamable%20HTTP-2563EB)](./README.zh-CN.md#-内置-mcp-server直连开发-ide)
 [![License](https://img.shields.io/badge/License-Apache%202.0-10B981)](./LICENSE)
 
-[English README](./README.md) · [界面截图](#-控制台实机截图) · [10 秒部署](#-10-秒-docker-一键部署) · [五大存储引擎](#-五大可插拔存储引擎矩阵) · [SDK 接入](#-一分钟-sdk-与标准协议接入) · [内置 MCP](#-内置-mcp-server直连开发-ide) · [安全配置](#-生产环境变量与安全基线)
+[English README](./README.md) · [在线体验](#-在线体验) · [界面截图](#-控制台实机截图) · [10 秒部署](#-10-秒-docker-一键部署) · [五大存储引擎](#-五大可插拔存储引擎矩阵) · [SDK 接入](#-一分钟-sdk-与标准协议接入) · [内置 MCP](#-内置-mcp-server直连开发-ide) · [安全配置](#-生产环境变量与安全基线)
 
 </div>
 
@@ -23,6 +23,18 @@
 <p align="center">
   <img src="./docs/screenshots/overview-light.png" alt="SunLog 总览仪表盘（清爽浅色模式）" width="100%" />
 </p>
+
+## 🌐 在线体验
+
+无需部署，可直接访问公开示例站点体验 SunLog 控制台：
+
+| 示例站点地址 | 账号 | 密码 |
+| :--- | :--- | :--- |
+| [http://106.15.239.67:5100/](http://106.15.239.67:5100/) | `admin` | `123456` |
+
+> **提示**：公开演示环境仅供功能体验，请勿修改 `admin` 密码或上报敏感数据。
+
+---
 
 ## ✨ 为什么选择 SunLog？
 

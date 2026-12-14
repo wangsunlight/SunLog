@@ -14,7 +14,7 @@
 [![MCP Ready](https://img.shields.io/badge/MCP-Streamable%20HTTP-2563EB)](./README.md#-built-in-mcp-server-mcp)
 [![License](https://img.shields.io/badge/License-Apache%202.0-10B981)](./LICENSE)
 
-[中文文档](./README.zh-CN.md) · [Screenshots](#-console-screenshots) · [Quick Start](#-10-second-docker-quick-start) · [Storage Matrix](#-pluggable-5-database-storage-matrix) · [SDK Integration](#-1-minute-sdk--protocol-integration) · [MCP Server](#-built-in-mcp-server-mcp) · [Configuration](#-production-configuration--security)
+[中文文档](./README.zh-CN.md) · [Live Demo](#-live-demo) · [Screenshots](#-console-screenshots) · [Quick Start](#-10-second-docker-quick-start) · [Storage Matrix](#-pluggable-5-database-storage-matrix) · [SDK Integration](#-1-minute-sdk--protocol-integration) · [MCP Server](#-built-in-mcp-server-mcp) · [Configuration](#-production-configuration--security)
 
 </div>
 
@@ -23,6 +23,18 @@
 <p align="center">
   <img src="./docs/screenshots/overview-light.png" alt="SunLog Overview Dashboard (Light Theme)" width="100%" />
 </p>
+
+## 🌐 Live Demo
+
+Try SunLog online with zero setup:
+
+| Demo URL | Username | Password |
+| :--- | :--- | :--- |
+| [http://106.15.239.67:5100/](http://106.15.239.67:5100/) | `admin` | `123456` |
+
+> **Note**: Shared public demo instance — please avoid changing the `admin` password or sending sensitive data.
+
+---
 
 ## ✨ Why SunLog?
 
