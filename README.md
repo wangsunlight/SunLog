@@ -8,6 +8,9 @@
 
 [![.NET 10](https://img.shields.io/badge/.NET-10.0-512BD4?logo=dotnet)](https://dotnet.microsoft.com/)
 [![Vue 3](https://img.shields.io/badge/Vue-3.5-4FC08D?logo=vuedotjs)](https://vuejs.org/)
+[![NuGet](https://img.shields.io/nuget/v/SunLog.Sdk.AspNetCore?label=NuGet&logo=nuget&color=004880)](https://www.nuget.org/packages/SunLog.Sdk.AspNetCore)
+[![Docker Hub](https://img.shields.io/docker/v/18272903310/sunlog?sort=semver&label=Docker%20Hub&logo=docker&color=2496ED)](https://hub.docker.com/r/18272903310/sunlog)
+[![GHCR](https://img.shields.io/badge/GHCR-wangsunlight%2Fsunlog-24292F?logo=github)](https://github.com/wangsunlight/SunLog/pkgs/container/sunlog)
 [![MCP Ready](https://img.shields.io/badge/MCP-Streamable%20HTTP-2563EB)](./README.md#-built-in-mcp-server-mcp)
 [![License](https://img.shields.io/badge/License-Apache%202.0-10B981)](./LICENSE)
 
@@ -114,15 +117,37 @@ flowchart LR
 
 ## 🚀 10-Second Docker Quick Start
 
+Pull and run the pre-built multi-arch (`linux/amd64` + `linux/arm64`) image directly — no repo clone required:
+
+```bash
+# Option 1: Docker Hub (Official)
+docker run -d --name sunlog \
+  -p 5100:5100 \
+  -v sunlog_data:/app/data \
+  -e SUNLOG_ADMIN_PASSWORD="ChangeMe#2026" \
+  --restart unless-stopped \
+  18272903310/sunlog:latest
+
+# Option 2: GitHub Container Registry (GHCR)
+docker run -d --name sunlog \
+  -p 5100:5100 \
+  -v sunlog_data:/app/data \
+  -e SUNLOG_ADMIN_PASSWORD="ChangeMe#2026" \
+  --restart unless-stopped \
+  ghcr.io/wangsunlight/sunlog:latest
+```
+
+Or deploy with Docker Compose:
+
 ```bash
 git clone https://github.com/wangsunlight/SunLog.git
 cd SunLog
 docker compose up -d
 ```
 
-Open **`http://localhost:5100`** and sign in with **`admin` / `admin123`** (change immediately on first login or override with `SUNLOG_ADMIN_PASSWORD`). Copy your project API key from **Projects** and start shipping logs via `.NET SDK`, `@sunlog/browser`, OTLP, or CLEF.
+Open **`http://localhost:5100`** and sign in with **`admin` / `admin123`** (or your configured `SUNLOG_ADMIN_PASSWORD`). Copy your project API key from **Projects** and start shipping logs via `.NET SDK`, `@sunlog/browser`, OTLP, or CLEF.
 
-> **Default Admin**: `admin` / `admin123` · **Default Demo Project Key**: `sl_demo_default_key_sunlog`
+> **Docker Hub**: [`18272903310/sunlog`](https://hub.docker.com/r/18272903310/sunlog) · **GHCR**: [`ghcr.io/wangsunlight/sunlog`](https://github.com/wangsunlight/SunLog/pkgs/container/sunlog) · **Default Demo Project Key**: `sl_demo_default_key_sunlog`
 
 ---
 
@@ -142,7 +167,16 @@ Switch storage engines purely via environment variables or Compose profiles (`do
 
 ## 🔌 1-Minute SDK & Protocol Integration
 
-### 1. .NET / ASP.NET Core (`SunLog.Sdk.AspNetCore`)
+### 1. .NET / ASP.NET Core ([`SunLog.Sdk.AspNetCore`](https://www.nuget.org/packages/SunLog.Sdk.AspNetCore) · `.NET 8 / 9 / 10`)
+
+Install from official NuGet:
+
+```bash
+dotnet add package SunLog.Sdk.AspNetCore
+
+# For Console / Worker apps without ASP.NET Core:
+dotnet add package SunLog.Sdk
+```
 
 ```csharp
 using SunLog.Sdk.AspNetCore;
@@ -165,6 +199,8 @@ app.Run();
 > **SDK Counters**: `SentCount` tracks events sent in successful HTTP calls; `AdmittedCount` and `NotAdmittedCount` reflect server queue acknowledgments; `UnconfirmedAdmissionCount` counts events delivered without a usable acknowledgment; `DroppedCount` counts dropped/cancelled events. Queue admission does not guarantee storage persistence.
 
 ### 2. Vue 3 / Browser (`@sunlog/browser`)
+
+> Download the pre-built `.tgz` package from [GitHub Releases](https://github.com/wangsunlight/SunLog/releases) (or reference `sdks/web/sunlog-browser` locally).
 
 ```ts
 import { createApp } from 'vue';
@@ -274,7 +310,7 @@ cd web && npm install && npm run build && cd ..
 # 2. Build @sunlog/browser SDK
 cd sdks/web/sunlog-browser && npm install && npm run build && cd ../../..
 
-# 3. Run full solution tests (78 unit, storage, pipeline, RBAC & security tests)
+# 3. Run full solution tests (83 unit, storage, pipeline, RBAC & security tests)
 dotnet test SunLog.sln -c Release
 
 # 4. Run SunLog Server locally (http://localhost:5100)

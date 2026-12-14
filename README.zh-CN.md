@@ -8,6 +8,9 @@
 
 [![.NET 10](https://img.shields.io/badge/.NET-10.0-512BD4?logo=dotnet)](https://dotnet.microsoft.com/)
 [![Vue 3](https://img.shields.io/badge/Vue-3.5-4FC08D?logo=vuedotjs)](https://vuejs.org/)
+[![NuGet](https://img.shields.io/nuget/v/SunLog.Sdk.AspNetCore?label=NuGet&logo=nuget&color=004880)](https://www.nuget.org/packages/SunLog.Sdk.AspNetCore)
+[![Docker Hub](https://img.shields.io/docker/v/18272903310/sunlog?sort=semver&label=Docker%20Hub&logo=docker&color=2496ED)](https://hub.docker.com/r/18272903310/sunlog)
+[![GHCR](https://img.shields.io/badge/GHCR-wangsunlight%2Fsunlog-24292F?logo=github)](https://github.com/wangsunlight/SunLog/pkgs/container/sunlog)
 [![MCP Ready](https://img.shields.io/badge/MCP-Streamable%20HTTP-2563EB)](./README.zh-CN.md#-内置-mcp-server直连开发-ide)
 [![License](https://img.shields.io/badge/License-Apache%202.0-10B981)](./LICENSE)
 
@@ -114,15 +117,37 @@ flowchart LR
 
 ## 🚀 10 秒 Docker 一键部署
 
+直接拉取已构建好的多架构镜像（`linux/amd64` + `linux/arm64`），无需克隆源码：
+
+```bash
+# 方式一：Docker Hub 官方镜像
+docker run -d --name sunlog \
+  -p 5100:5100 \
+  -v sunlog_data:/app/data \
+  -e SUNLOG_ADMIN_PASSWORD="ChangeMe#2026" \
+  --restart unless-stopped \
+  18272903310/sunlog:latest
+
+# 方式二：GitHub Container Registry (GHCR)
+docker run -d --name sunlog \
+  -p 5100:5100 \
+  -v sunlog_data:/app/data \
+  -e SUNLOG_ADMIN_PASSWORD="ChangeMe#2026" \
+  --restart unless-stopped \
+  ghcr.io/wangsunlight/sunlog:latest
+```
+
+或使用 Docker Compose 启动：
+
 ```bash
 git clone https://github.com/wangsunlight/SunLog.git
 cd SunLog
 docker compose up -d
 ```
 
-浏览器访问 **`http://localhost:5100`**，使用默认管理员账号 **`admin` / `admin123`** 登录（首次登录请立即修改密码或通过 `SUNLOG_ADMIN_PASSWORD` 指定），在 **项目管理** 中获取 API Key 后接入 `.NET SDK`、`@sunlog/browser`、OTLP 或 CLEF 即可体验全套可观测能力。
+浏览器访问 **`http://localhost:5100`**，使用默认管理员账号 **`admin` / `admin123`**（或你通过 `SUNLOG_ADMIN_PASSWORD` 指定的密码）登录，在 **项目管理** 中获取 API Key 后即可接入 `.NET SDK`、`@sunlog/browser`、OTLP 或 CLEF。
 
-> **默认管理员**：`admin` / `admin123` · **默认示例项目 API Key**：`sl_demo_default_key_sunlog`
+> **Docker Hub**：[`18272903310/sunlog`](https://hub.docker.com/r/18272903310/sunlog) · **GHCR**：[`ghcr.io/wangsunlight/sunlog`](https://github.com/wangsunlight/SunLog/pkgs/container/sunlog) · **默认示例项目 API Key**：`sl_demo_default_key_sunlog`
 
 ---
 
@@ -142,7 +167,16 @@ docker compose up -d
 
 ## 🔌 一分钟 SDK 与标准协议接入
 
-### 1. .NET / ASP.NET Core（两行接入）
+### 1. .NET / ASP.NET Core（[`SunLog.Sdk.AspNetCore`](https://www.nuget.org/packages/SunLog.Sdk.AspNetCore) · 支持 `.NET 8 / 9 / 10`）
+
+从 NuGet 官方仓库安装：
+
+```bash
+dotnet add package SunLog.Sdk.AspNetCore
+
+# 若为控制台 / Worker 等非 Web 项目，仅安装核心客户端即可：
+dotnet add package SunLog.Sdk
+```
 
 ```csharp
 using SunLog.Sdk.AspNetCore;
@@ -165,6 +199,8 @@ app.Run();
 > **SDK 指标说明**：`SentCount` 统计收到 HTTP 成功响应的事件数；`AdmittedCount` / `NotAdmittedCount` 对应服务端入队回执；`UnconfirmedAdmissionCount` 统计成功发送但缺少回执的事件数；`DroppedCount` 统计丢弃或取消的事件数。服务端入队不代表已落盘。
 
 ### 2. Vue 3 / 浏览器前端（`@sunlog/browser`）
+
+> 可从 [GitHub Releases](https://github.com/wangsunlight/SunLog/releases) 下载打包好的 `.tgz` 文件本地安装，或直接引用源码目录 `sdks/web/sunlog-browser`。
 
 ```ts
 import { createApp } from 'vue';
@@ -274,7 +310,7 @@ cd web && npm install && npm run build && cd ..
 # 2. 构建前端浏览器 SDK
 cd sdks/web/sunlog-browser && npm install && npm run build && cd ../../..
 
-# 3. 运行全套单元测试、安全回归与端到端集成测试（78 项测试）
+# 3. 运行全套单元测试、安全回归与端到端集成测试（83 项测试）
 dotnet test SunLog.sln -c Release
 
 # 4. 启动服务端（默认监听 http://localhost:5100）

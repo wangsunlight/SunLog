@@ -1,11 +1,20 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
+    <TargetFramework />
+    <TargetFrameworks>net8.0;net9.0;net10.0</TargetFrameworks>
     <RootNamespace>SunLog.Sdk.AspNetCore</RootNamespace>
     <PackageId>SunLog.Sdk.AspNetCore</PackageId>
     <Description>One-line ASP.NET Core integration for SunLog (exception capture, ILogger sink, HTTP context &amp; TraceId enrichment).</Description>
+    <PackageTags>sunlog;aspnetcore;logging;error-tracking;observability;middleware;ilogger</PackageTags>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <IncludeSymbols>true</IncludeSymbols>
+    <SymbolPackageFormat>snupkg</SymbolPackageFormat>
+    <PublishRepositoryUrl>true</PublishRepositoryUrl>
+    <EmbedUntrackedSources>true</EmbedUntrackedSources>
   </PropertyGroup>
   <ItemGroup>
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
     <ProjectReference Include="..\SunLog.Sdk\SunLog.Sdk.csproj" />
+    <None Include="..\..\..\README.md" Pack="true" PackagePath="\" />
   </ItemGroup>
 </Project>

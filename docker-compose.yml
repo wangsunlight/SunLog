@@ -1,9 +1,7 @@
 services:
   sunlog:
-    build:
-      context: .
-      dockerfile: Dockerfile
-    image: ghcr.io/wangsunlight/sunlog:latest
+    image: ${SUNLOG_IMAGE:-18272903310/sunlog:latest}
+    # Or use GHCR: SUNLOG_IMAGE=ghcr.io/wangsunlight/sunlog:latest docker compose up -d
     container_name: sunlog
     restart: unless-stopped
     ports:
