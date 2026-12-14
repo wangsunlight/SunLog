@@ -49,12 +49,24 @@ public sealed class SqliteSunLogStorage : DapperRelationalStore
 
     protected override DbConnection CreateConnection() => new SqliteConnection(_connectionString);
 
-    protected override string SchemaSql => """
-        PRAGMA journal_mode=WAL;
-        PRAGMA synchronous=NORMAL;
-        PRAGMA temp_store=MEMORY;
-        PRAGMA cache_size=-32000;
+    protected override async Task ConfigureSchemaConnectionAsync(DbConnection db, CancellationToken ct)
+    {
+        // Prefer WAL for high-concurrency throughput on native filesystems; automatically fall back
+        // to DELETE journal mode on bind mounts (e.g. Docker Desktop Windows, NFS, SMB) that reject
+        // SQLite WAL shared-memory (-shm mmap) locking with SQLITE_IOERR (Error 10).
+        try
+        {
+            await db.ExecuteAsync(Command("PRAGMA journal_mode=WAL;", ct));
+        }
+        catch (SqliteException ex) when (ex.SqliteErrorCode is 10 or 5 or 14)
+        {
+            await db.ExecuteAsync(Command("PRAGMA journal_mode=DELETE;", ct));
+        }
 
+        await db.ExecuteAsync(Command("PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-32000;", ct));
+    }
+
+    protected override string SchemaSql => """
         CREATE TABLE IF NOT EXISTS sunlog_projects (
             id TEXT PRIMARY KEY,
             name TEXT NOT NULL,

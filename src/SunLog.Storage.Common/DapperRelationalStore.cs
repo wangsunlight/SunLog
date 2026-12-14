@@ -56,9 +56,14 @@ public abstract partial class DapperRelationalStore(string providerName)
         return $"ON CONFLICT ({key}) DO UPDATE SET " + string.Join(", ", columns.Select(c => $"{c}=excluded.{c}"));
     }
 
+    protected virtual Task ConfigureSchemaConnectionAsync(DbConnection db, CancellationToken ct)
+        => Task.CompletedTask;
+
     public override Task InitializeAsync(CancellationToken ct = default)
         => WriteAsync(async db =>
         {
+            await ConfigureSchemaConnectionAsync(db, ct);
+
             if (ProviderName == "mysql")
             {
                 foreach (var sql in SchemaSql.Split(';', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries))
