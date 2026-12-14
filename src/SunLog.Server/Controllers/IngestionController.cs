@@ -22,76 +22,88 @@ public sealed class IngestionController(
     SunLogIngestionPipeline pipeline) : ControllerBase
 {
     [HttpPost("/api/v1/ingest")]
-    public async Task<IActionResult> IngestNative(CancellationToken ct)
-    {
-        if (Request.ContentLength > securityOptions.MaxIngestPayloadBytes)
-            return StatusCode(StatusCodes.Status413PayloadTooLarge);
-
-        var project = await projectResolver.ResolveAsync(Request, ct);
-        if (project is null) return Unauthorized();
-
-        try
-        {
-            var body = await ProtocolDecoders.ReadRequestBodyTextAsync(Request, securityOptions.MaxIngestPayloadBytes, ct);
-            var (events, rejected) = ProtocolDecoders.DecodeNativePayloadTolerant(body, project.Id);
-            var accepted = pipeline.EnqueueBatch(events);
-            var totalRejected = rejected + (events.Count - accepted);
-            return Accepted(new { accepted, received = events.Count + rejected, rejected = totalRejected, projectId = project.Id });
-        }
-        catch (PayloadTooLargeException)
-        {
-            return StatusCode(StatusCodes.Status413PayloadTooLarge);
-        }
-        catch (Exception ex) when (ex is JsonException or InvalidDataException or FormatException)
-        {
-            return BadRequest(new { error = "无效的 SunLog 日志载荷格式", detail = ex.Message });
-        }
-    }
+    public Task<IActionResult> IngestNative(CancellationToken ct)
+        => IngestCoreAsync(
+            ProtocolDecoders.DecodeNativePayloadTolerant,
+            "无效的 SunLog 日志载荷格式",
+            onQuotaExhausted: (proj, accepted, received, rejected, quotaRejected) =>
+                StatusCode(StatusCodes.Status429TooManyRequests, new
+                {
+                    error = $"项目「{proj.Name}」今日日志配额（{proj.DailyEventQuota} 条/日）已耗尽",
+                    projectId = proj.Id,
+                    dailyQuota = proj.DailyEventQuota,
+                    accepted,
+                    received,
+                    rejected,
+                    quotaRejected
+                }),
+            onAccepted: (proj, accepted, received, rejected, quotaRejected) =>
+                Accepted(new { accepted, received, rejected, quotaRejected, projectId = proj.Id }),
+            ct);
 
     [HttpPost("/v1/logs")]
-    public async Task<IActionResult> IngestOtlpLogs(CancellationToken ct)
+    public Task<IActionResult> IngestOtlpLogs(CancellationToken ct)
     {
         if (!string.IsNullOrWhiteSpace(Request.ContentType)
             && Request.ContentType.Contains("protobuf", StringComparison.OrdinalIgnoreCase))
         {
-            return StatusCode(StatusCodes.Status415UnsupportedMediaType, new
+            return Task.FromResult<IActionResult>(StatusCode(StatusCodes.Status415UnsupportedMediaType, new
             {
                 error = "当前 OTLP /v1/logs 端点使用 JSON 编码（application/json），请设置 OTEL_EXPORTER_OTLP_PROTOCOL=http/json"
-            });
+            }));
         }
 
-        if (Request.ContentLength > securityOptions.MaxIngestPayloadBytes)
-            return StatusCode(StatusCodes.Status413PayloadTooLarge);
-
-        var project = await projectResolver.ResolveAsync(Request, ct);
-        if (project is null) return Unauthorized();
-
-        try
-        {
-            var body = await ProtocolDecoders.ReadRequestBodyTextAsync(Request, securityOptions.MaxIngestPayloadBytes, ct);
-            var (events, rejected) = ProtocolDecoders.DecodeOtlpLogsJsonTolerant(body, project.Id);
-            var accepted = pipeline.EnqueueBatch(events);
-            var totalRejected = rejected + (events.Count - accepted);
-            return Ok(new
-            {
-                partialSuccess = new { rejectedLogRecords = totalRejected },
-                accepted,
-                received = events.Count + rejected,
-                rejected = totalRejected
-            });
-        }
-        catch (PayloadTooLargeException)
-        {
-            return StatusCode(StatusCodes.Status413PayloadTooLarge);
-        }
-        catch (Exception ex) when (ex is JsonException or InvalidDataException or FormatException)
-        {
-            return BadRequest(new { error = "无效的 OTLP JSON 日志载荷", detail = ex.Message });
-        }
+        return IngestCoreAsync(
+            ProtocolDecoders.DecodeOtlpLogsJsonTolerant,
+            "无效的 OTLP JSON 日志载荷",
+            onQuotaExhausted: (proj, _, _, rejected, quotaRejected) =>
+                StatusCode(StatusCodes.Status429TooManyRequests, new
+                {
+                    error = $"项目「{proj.Name}」今日日志配额（{proj.DailyEventQuota} 条/日）已耗尽",
+                    partialSuccess = new { rejectedLogRecords = rejected },
+                    quotaRejected
+                }),
+            onAccepted: (_, accepted, received, rejected, quotaRejected) =>
+                Ok(new
+                {
+                    partialSuccess = new { rejectedLogRecords = rejected },
+                    accepted,
+                    received,
+                    rejected,
+                    quotaRejected
+                }),
+            ct);
     }
 
     [HttpPost("/api/events/raw")]
-    public async Task<IActionResult> IngestClefRaw(CancellationToken ct)
+    public Task<IActionResult> IngestClefRaw(CancellationToken ct)
+        => IngestCoreAsync(
+            ProtocolDecoders.DecodeClefLinesTolerant,
+            "无效的 CLEF 日志行格式",
+            onQuotaExhausted: (proj, _, _, _, quotaRejected) =>
+                StatusCode(StatusCodes.Status429TooManyRequests, new
+                {
+                    error = $"项目「{proj.Name}」今日日志配额（{proj.DailyEventQuota} 条/日）已耗尽",
+                    quotaRejected,
+                    projectId = proj.Id
+                }),
+            onAccepted: (proj, accepted, received, rejected, quotaRejected) =>
+                StatusCode(StatusCodes.Status201Created, new
+                {
+                    accepted,
+                    received,
+                    rejected,
+                    quotaRejected,
+                    projectId = proj.Id
+                }),
+            ct);
+
+    private async Task<IActionResult> IngestCoreAsync(
+        Func<string, string, (List<LogEvent> Events, int Rejected)> decode,
+        string invalidPayloadMessage,
+        Func<ProjectInfo, int, int, int, int, IActionResult> onQuotaExhausted,
+        Func<ProjectInfo, int, int, int, int, IActionResult> onAccepted,
+        CancellationToken ct)
     {
         if (Request.ContentLength > securityOptions.MaxIngestPayloadBytes)
             return StatusCode(StatusCodes.Status413PayloadTooLarge);
@@ -102,16 +114,15 @@ public sealed class IngestionController(
         try
         {
             var body = await ProtocolDecoders.ReadRequestBodyTextAsync(Request, securityOptions.MaxIngestPayloadBytes, ct);
-            var (events, rejected) = ProtocolDecoders.DecodeClefLinesTolerant(body, project.Id);
-            var accepted = pipeline.EnqueueBatch(events);
+            var (events, rejected) = decode(body, project.Id);
+            var (accepted, quotaRejected) = pipeline.EnqueueBatchWithQuota(events, project.DailyEventQuota);
+            var received = events.Count + rejected;
             var totalRejected = rejected + (events.Count - accepted);
-            return StatusCode(StatusCodes.Status201Created, new
-            {
-                accepted,
-                received = events.Count + rejected,
-                rejected = totalRejected,
-                projectId = project.Id
-            });
+
+            if (events.Count > 0 && accepted == 0 && quotaRejected > 0)
+                return onQuotaExhausted(project, accepted, received, totalRejected, quotaRejected);
+
+            return onAccepted(project, accepted, received, totalRejected, quotaRejected);
         }
         catch (PayloadTooLargeException)
         {
@@ -119,7 +130,7 @@ public sealed class IngestionController(
         }
         catch (Exception ex) when (ex is JsonException or InvalidDataException or FormatException)
         {
-            return BadRequest(new { error = "无效的 CLEF 日志行格式", detail = ex.Message });
+            return BadRequest(new { error = invalidPayloadMessage, detail = ex.Message });
         }
     }
 }

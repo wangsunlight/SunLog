@@ -3,7 +3,6 @@ using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Text;
 using System.Text.Json;
-using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Extensions.DependencyInjection;
 using SunLog.Core.Models;
@@ -215,7 +214,6 @@ public sealed class UserAuthAndRbacTests
             Assert.Equal(HttpStatusCode.Forbidden, (await viewerHttp.PatchAsJsonAsync($"/api/issues/{issueB.Id}/status", new { status = "fixed" })).StatusCode);
             Assert.Equal(HttpStatusCode.Forbidden, (await viewerHttp.PostAsJsonAsync("/api/issues/bulk-status", new { ids = new[] { issueB.Id }, status = "fixed" })).StatusCode);
             Assert.Equal(HttpStatusCode.Forbidden, (await viewerHttp.PostAsJsonAsync("/api/alerts", new { name = "Nope", projectId = pB.Id, webhookUrl = "https://example.invalid" })).StatusCode);
-            Assert.Equal(HttpStatusCode.NotFound, (await viewerHttp.PostAsync($"/api/demo/simulate?projectId={pB.Id}", null)).StatusCode);
             Assert.Equal(HttpStatusCode.Forbidden, (await viewerHttp.GetAsync("/api/users")).StatusCode);
 
             // MCP resolve_issue blocked for Viewer with -32003

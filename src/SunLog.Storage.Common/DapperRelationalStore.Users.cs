@@ -40,14 +40,14 @@ public abstract partial class DapperRelationalStore
         {
             var username = user.Username.Trim();
             var sql = $"""
-                INSERT INTO sunlog_users (id, username, display_name, email, password_hash, role, enabled, created_at, last_login_at)
-                VALUES (@Id, @username, @displayName, @Email, @PasswordHash, @Role, @Enabled, @created, @lastLogin)
-                {OnConflict("id", "username", "display_name", "email", "password_hash", "role", "enabled")}
+                INSERT INTO sunlog_users (id, username, display_name, email, password_hash, role, enabled, must_change_password, created_at, last_login_at)
+                VALUES (@Id, @username, @displayName, @Email, @PasswordHash, @Role, @Enabled, @MustChangePassword, @created, @lastLogin)
+                {OnConflict("id", "username", "display_name", "email", "password_hash", "role", "enabled", "must_change_password")}
                 """;
             await db.ExecuteAsync(Command(sql, ct, new
             {
                 user.Id, username, displayName = string.IsNullOrWhiteSpace(user.DisplayName) ? username : user.DisplayName.Trim(),
-                user.Email, user.PasswordHash, user.Role, user.Enabled, created = Time(user.CreatedAt), lastLogin = Time(user.LastLoginAt)
+                user.Email, user.PasswordHash, user.Role, user.Enabled, user.MustChangePassword, created = Time(user.CreatedAt), lastLogin = Time(user.LastLoginAt)
             }, tx));
             await db.ExecuteAsync(Command("DELETE FROM sunlog_user_projects WHERE user_id = @Id", ct, new { user.Id }, tx));
             var links = user.ProjectIds.Where(p => !string.IsNullOrWhiteSpace(p)).Distinct(StringComparer.OrdinalIgnoreCase)
@@ -61,6 +61,7 @@ public abstract partial class DapperRelationalStore
         => InTransactionAsync(async (db, tx) =>
         {
             var args = new { userId };
+            await db.ExecuteAsync(Command("DELETE FROM sunlog_saved_views WHERE user_id = @userId", ct, args, tx));
             await db.ExecuteAsync(Command("DELETE FROM sunlog_mcp_tokens WHERE user_id = @userId", ct, args, tx));
             await db.ExecuteAsync(Command("DELETE FROM sunlog_user_projects WHERE user_id = @userId", ct, args, tx));
             return await db.ExecuteAsync(Command("DELETE FROM sunlog_users WHERE id = @userId", ct, args, tx));

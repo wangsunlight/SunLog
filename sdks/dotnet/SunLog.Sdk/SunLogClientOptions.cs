@@ -14,6 +14,22 @@ public sealed class SunLogClientOptions
     public bool EnableGzip { get; set; } = true;
     public int MaxBreadcrumbs { get; set; } = 20;
     public int MaxRetries { get; set; } = 3;
+
+    /// <summary>
+    /// Slow HTTP request warning threshold in milliseconds (default 1500ms). Set to 0 or negative to disable.
+    /// </summary>
+    public double SlowRequestThresholdMs { get; set; } = 1500;
+
+    /// <summary>
+    /// Automatically capture HTTP 5xx responses even if an exception handler swallowed the underlying exception (default true).
+    /// </summary>
+    public bool CaptureHttp5xx { get; set; } = true;
+
+    /// <summary>
+    /// Optional hook invoked before enqueueing each event. Return null to drop the event, or return a mutated/replacement payload.
+    /// </summary>
+    public Func<SunLogPayload, SunLogPayload?>? BeforeSend { get; set; }
+
     public Dictionary<string, string> DefaultTags { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>

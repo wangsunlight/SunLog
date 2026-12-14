@@ -1,10 +1,10 @@
 using System.Text;
 using Microsoft.AspNetCore.Mvc;
 using SunLog.Core.Models;
-using SunLog.Core.Stacking;
 using SunLog.Core.Storage;
 using SunLog.Pipeline;
 using SunLog.Server.Contracts;
+using SunLog.Server.Services;
 
 namespace SunLog.Server.Controllers;
 
@@ -14,7 +14,7 @@ public sealed class ProjectsController(
     ISunLogEventStore events,
     SunLogIngestionPipeline pipeline,
     AlertEngine alertEngine,
-    SourceMapSymbolicator symbolicator,
+    IngestProjectResolver projectResolver,
     ILogger<ProjectsController> logger) : SunLogControllerBase
 {
     [HttpGet]
@@ -59,10 +59,13 @@ public sealed class ProjectsController(
             Platform = platform,
             ApiKey = $"sl_{Guid.NewGuid():N}",
             RetentionDays = Math.Clamp(req.RetentionDays ?? 30, 1, 3650),
+            DailyEventQuota = Math.Clamp(req.DailyEventQuota ?? 0, 0, 1_000_000_000),
             CreatedAt = DateTimeOffset.UtcNow
         };
 
         await meta.UpsertProjectAsync(project, ct);
+        projectResolver.InvalidateCache();
+        await RecordAuditAsync(meta, "project.create", "project", project.Id, project.Id, $"创建项目「{project.Name}」（保留 {project.RetentionDays} 天，日配额 {(project.DailyEventQuota > 0 ? $"{project.DailyEventQuota} 条" : "不限")}）", ct);
         return Created($"/api/projects/{project.Id}", project);
     }
 
@@ -86,10 +89,13 @@ public sealed class ProjectsController(
         {
             Name = nextName,
             Platform = nextPlatform,
-            RetentionDays = req.RetentionDays.HasValue ? Math.Clamp(req.RetentionDays.Value, 1, 3650) : existing.RetentionDays
+            RetentionDays = req.RetentionDays.HasValue ? Math.Clamp(req.RetentionDays.Value, 1, 3650) : existing.RetentionDays,
+            DailyEventQuota = req.DailyEventQuota.HasValue ? Math.Clamp(req.DailyEventQuota.Value, 0, 1_000_000_000) : existing.DailyEventQuota
         };
 
         await meta.UpsertProjectAsync(updated, ct);
+        projectResolver.InvalidateCache();
+        await RecordAuditAsync(meta, "project.update", "project", updated.Id, updated.Id, $"更新项目「{updated.Name}」（保留 {updated.RetentionDays} 天，日配额 {(updated.DailyEventQuota > 0 ? $"{updated.DailyEventQuota} 条" : "不限")}）", ct);
         return Ok(updated);
     }
 
@@ -103,6 +109,8 @@ public sealed class ProjectsController(
 
         var rotated = existing with { ApiKey = $"sl_{Guid.NewGuid():N}" };
         await meta.UpsertProjectAsync(rotated, ct);
+        projectResolver.InvalidateCache();
+        await RecordAuditAsync(meta, "project.rotate_key", "project", rotated.Id, rotated.Id, $"轮换了项目「{rotated.Name}」的上报 API Key", ct);
         return Ok(rotated);
     }
 
@@ -136,9 +144,64 @@ public sealed class ProjectsController(
             }
         }, ct);
 
-        await alertEngine.InvalidateProjectCooldownsAsync(id, ct);
-        symbolicator.DeleteProjectMaps(id);
+        projectResolver.InvalidateCache();
+        alertEngine.InvalidateProjectCooldowns(id);
+        await RecordAuditAsync(meta, "project.delete", "project", existing.Id, existing.Id, $"删除了项目「{existing.Name}」及全部关联日志与异常数据", ct);
         return NoContent();
+    }
+
+    [HttpPost("{id}/test-event")]
+    public async Task<IActionResult> SendTestEvent(string id, CancellationToken ct)
+    {
+        if (!CanWriteIssues) return ForbiddenJson();
+        if (!CanAccessProject(id)) return ForbiddenJson();
+
+        var project = await meta.GetProjectByIdAsync(id, ct);
+        if (project is null) return NotFound(new { error = "目标项目不存在" });
+
+        var traceId = Guid.NewGuid().ToString("N");
+        var eventId = $"{project.Id}:test-{Guid.NewGuid():N}"[..40];
+        var isFrontend = project.Platform is "web" or "vue" or "react" or "javascript";
+        var testEvent = new LogEvent
+        {
+            Id = eventId,
+            Timestamp = DateTimeOffset.UtcNow,
+            ProjectId = project.Id,
+            Level = LogEventLevel.Error,
+            EventType = isFrontend ? LogEventType.Frontend : LogEventType.Error,
+            ServiceName = $"{project.Slug}-verify",
+            Environment = "development",
+            TraceId = traceId,
+            DurationMs = 128,
+            UserId = CurrentUser.Username,
+            Message = $"[SunLog 接入连通性验证] 项目「{project.Name}」测试异常事件上报成功",
+            ExceptionType = isFrontend ? "SunLogVerificationError" : "SunLog.Sdk.VerificationException",
+            StackTrace = isFrontend
+                ? $"SunLogVerificationError: Connectivity check for {project.Slug}\n    at verifySunLogConnection (https://app.local/main.ts:12:5)"
+                : $"SunLog.Sdk.VerificationException: Connectivity check for {project.Slug}\n   at SunLog.Verification.Probe.ExecuteAsync() in Probe.cs:line 18",
+            Tags = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["source"] = "console-verify",
+                ["platform"] = project.Platform
+            },
+            Properties = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["triggeredBy"] = CurrentUser.Username,
+                ["projectName"] = project.Name
+            }
+        };
+
+        pipeline.EnqueueBatch([testEvent]);
+        await pipeline.FlushNowAsync(ct);
+
+        return Ok(new
+        {
+            ok = true,
+            eventId,
+            traceId,
+            projectId = project.Id,
+            message = "测试异常已写入 SunLog，可在日志中心与异常聚合中查看"
+        });
     }
 
     private static string SanitizeSlug(string input)

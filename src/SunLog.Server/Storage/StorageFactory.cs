@@ -44,27 +44,16 @@ public static class StorageFactory
 
         if (eventOverride is null || (string.Equals(primary, eventOverride, StringComparison.OrdinalIgnoreCase) && !hasDistinctEventConn))
         {
-            return primary switch
-            {
-                "mysql" => Pair(new MySqlSunLogStorage(options.ConnectionString)),
-                "postgres" => Pair(new PostgresSunLogStorage(options.ConnectionString)),
-                _ => Pair(new SqliteSunLogStorage(options.ConnectionString))
-            };
+            var shared = CreateRelationalStore(primary, options.ConnectionString);
+            return (shared, shared);
         }
 
         // Hybrid mode: OLTP relational metadata + OLAP / separate event store
-        var resolvedEventProvider = eventOverride ?? primary;
-        ISunLogMetadataStore metadata = primary switch
-        {
-            "mysql" => new MySqlSunLogStorage(options.ConnectionString),
-            "postgres" => new PostgresSunLogStorage(options.ConnectionString),
-            _ => new SqliteSunLogStorage(options.ConnectionString)
-        };
-
+        var metadata = CreateRelationalStore(primary, options.ConnectionString);
         var eventConn = string.IsNullOrWhiteSpace(options.EventConnectionString)
             ? options.ConnectionString
             : options.EventConnectionString;
-        var events = CreateEventStore(resolvedEventProvider, eventConn, options);
+        var events = CreateEventStore(eventOverride, eventConn, options);
         return (metadata, events);
     }
 
@@ -77,9 +66,13 @@ public static class StorageFactory
         );
     }
 
-    private static (ISunLogMetadataStore, ISunLogEventStore) Pair<T>(T store)
-        where T : ISunLogMetadataStore, ISunLogEventStore
-        => (store, store);
+    private static SunLog.Storage.Common.DapperRelationalStore CreateRelationalStore(string provider, string connectionString)
+        => provider switch
+        {
+            "mysql" => new MySqlSunLogStorage(connectionString),
+            "postgres" => new PostgresSunLogStorage(connectionString),
+            _ => new SqliteSunLogStorage(connectionString)
+        };
 
     private static ISunLogEventStore CreateEventStore(string provider, string connectionString, SunLogStorageOptions options)
     {

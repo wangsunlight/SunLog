@@ -1,12 +1,11 @@
 using System.Net;
 using System.Security.Cryptography;
 using System.Text;
-using System.Text.Json;
-using System.Text.Json.Serialization;
 using System.Threading.RateLimiting;
 using Microsoft.AspNetCore.HttpOverrides;
 using SunLog.Core.Models;
 using SunLog.Core.Security;
+using SunLog.Core.Serialization;
 using SunLog.Core.Stacking;
 using SunLog.Core.Storage;
 using SunLog.Pipeline;
@@ -34,8 +33,6 @@ public static class SunLogServerExtensions
         var pipelineOpts = configuration.GetSection("SunLog:Pipeline").Get<SunLogPipelineOptions>() ?? new SunLogPipelineOptions();
         var securityOpts = BindSecurityOptions(configuration);
 
-        var (metadataStore, eventStore) = StorageFactory.Create(storageOpts);
-
         services.AddProblemDetails();
         services.AddExceptionHandler<GlobalExceptionHandler>();
         services.AddControllers()
@@ -44,9 +41,9 @@ public static class SunLogServerExtensions
                 // Keep consistent localized { error = "..." } payloads handled explicitly in controllers
                 opt.SuppressModelStateInvalidFilter = true;
             })
-            .AddJsonOptions(opt => ConfigureJson(opt.JsonSerializerOptions));
+            .AddJsonOptions(opt => SunLogJson.Configure(opt.JsonSerializerOptions));
 
-        services.ConfigureHttpJsonOptions(opt => ConfigureJson(opt.SerializerOptions));
+        services.ConfigureHttpJsonOptions(opt => SunLogJson.Configure(opt.SerializerOptions));
 
         services.AddCors(options =>
         {
@@ -106,10 +103,12 @@ public static class SunLogServerExtensions
             options.AddPolicy(McpRateLimitPolicy, httpContext =>
             {
                 var ipKey = httpContext.Connection.RemoteIpAddress?.ToString() ?? "anonymous";
-                var authHdr = httpContext.Request.Headers["X-SunLog-Mcp-Token"].FirstOrDefault()
-                    ?? httpContext.Request.Headers.Authorization.FirstOrDefault();
-                var key = !string.IsNullOrWhiteSpace(authHdr)
-                    ? $"mcp:tok:{HashShort(authHdr.Trim())}"
+                var rawToken = httpContext.Request.Headers["X-SunLog-Mcp-Token"].FirstOrDefault()?.Trim()
+                    ?? ExtractBearerToken(httpContext.Request.Headers.Authorization.FirstOrDefault());
+                // Only partition on recognized SunLog MCP/session tokens; random attacker headers fall back to IP
+                var key = !string.IsNullOrWhiteSpace(rawToken)
+                    && (rawToken.StartsWith(UserAuthService.McpTokenPrefix, StringComparison.Ordinal) || rawToken.StartsWith("v2.", StringComparison.Ordinal))
+                    ? $"mcp:tok:{HashShort(rawToken)}"
                     : $"mcp:ip:{ipKey}";
                 return RateLimitPartition.GetSlidingWindowLimiter(key, _ => new SlidingWindowRateLimiterOptions
                 {
@@ -125,37 +124,40 @@ public static class SunLogServerExtensions
         services.AddSingleton(storageOpts);
         services.AddSingleton(pipelineOpts);
         services.AddSingleton(securityOpts);
-        services.AddSingleton(metadataStore);
-        services.AddSingleton(eventStore);
+        // Construct storage inside DI factory so ASP.NET Core disposes both stores cleanly on host shutdown
+        services.AddSingleton(sp =>
+        {
+            var (meta, ev) = StorageFactory.Create(sp.GetRequiredService<SunLogStorageOptions>());
+            return new StorageLifetimeHolder(meta, ev);
+        });
+        services.AddSingleton(sp => sp.GetRequiredService<StorageLifetimeHolder>().Metadata);
+        services.AddSingleton(sp => sp.GetRequiredService<StorageLifetimeHolder>().Events);
         services.AddSingleton<UserAuthService>();
         services.AddSingleton<IngestProjectResolver>();
-        services.AddSingleton(new SourceMapSymbolicator(securityOpts.SourceMapDirectory));
         services.AddSingleton<StackFingerprintEngine>();
-        services.AddSingleton<PiiScrubber>();
         services.AddSingleton<LiveTailHub>();
-        services.AddSingleton(_ => AlertWebhookGuard.CreateHardenedHttpClient(
-            securityOpts.AllowPrivateAlertWebhooks,
-            TimeSpan.FromSeconds(10)));
+        services.AddSingleton(_ => new AlertWebhookHttpClient(
+            AlertWebhookGuard.CreateHardenedHttpClient(
+                securityOpts.AllowPrivateAlertWebhooks,
+                TimeSpan.FromSeconds(10))));
         services.AddSingleton(sp => new AlertEngine(
             sp.GetRequiredService<ISunLogMetadataStore>(),
-            sp.GetRequiredService<HttpClient>(),
+            sp.GetRequiredService<AlertWebhookHttpClient>().Client,
             sp.GetRequiredService<ILogger<AlertEngine>>(),
-            securityOpts.AllowPrivateAlertWebhooks));
+            securityOpts.AllowPrivateAlertWebhooks,
+            securityOpts.PublicBaseUrl));
         services.AddSingleton(sp => new SunLogMcpHandler(
             sp.GetRequiredService<ISunLogMetadataStore>(),
             sp.GetRequiredService<ISunLogEventStore>(),
-            sp.GetRequiredService<SourceMapSymbolicator>(),
             sp.GetRequiredService<ILogger<SunLogMcpHandler>>()));
         services.AddSingleton(sp => new SunLogIngestionPipeline(
             sp.GetRequiredService<ISunLogMetadataStore>(),
             sp.GetRequiredService<ISunLogEventStore>(),
             sp.GetRequiredService<SunLogPipelineOptions>(),
             sp.GetRequiredService<StackFingerprintEngine>(),
-            sp.GetRequiredService<PiiScrubber>(),
             sp.GetRequiredService<LiveTailHub>(),
             sp.GetRequiredService<AlertEngine>(),
-            sp.GetRequiredService<ILogger<SunLogIngestionPipeline>>(),
-            sp.GetRequiredService<SourceMapSymbolicator>()));
+            sp.GetRequiredService<ILogger<SunLogIngestionPipeline>>()));
         services.AddHostedService(sp => sp.GetRequiredService<SunLogIngestionPipeline>());
 
         return services;
@@ -208,21 +210,7 @@ public static class SunLogServerExtensions
         }
     }
 
-    private static void ConfigureJson(JsonSerializerOptions options)
-    {
-        options.PropertyNamingPolicy = JsonNamingPolicy.CamelCase;
-        options.PropertyNameCaseInsensitive = true;
-        options.DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull;
-        options.Converters.Add(new JsonStringEnumConverter(JsonNamingPolicy.CamelCase));
-    }
-
-    private static string EnvOr(string name, string fallback)
-    {
-        var val = Environment.GetEnvironmentVariable(name);
-        return string.IsNullOrWhiteSpace(val) ? fallback : val;
-    }
-
-    private static string? EnvOrNull(string name, string? fallback)
+    private static string? EnvOr(string name, string? fallback)
     {
         var val = Environment.GetEnvironmentVariable(name);
         return string.IsNullOrWhiteSpace(val) ? fallback : val;
@@ -231,15 +219,20 @@ public static class SunLogServerExtensions
     private static string HashShort(string input)
         => Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(input)))[..16];
 
+    private static string? ExtractBearerToken(string? authHeader)
+    {
+        if (string.IsNullOrWhiteSpace(authHeader)) return null;
+        return authHeader.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase)
+            ? authHeader[7..].Trim()
+            : authHeader.Trim();
+    }
+
     private static string ResolveIngestRateLimitKey(HttpContext httpContext)
     {
-        var req = httpContext.Request;
-        var apiKey = req.Headers["X-SunLog-Key"].FirstOrDefault()
-            ?? req.Query["apiKey"].FirstOrDefault()
-            ?? req.Headers["X-Seq-ApiKey"].FirstOrDefault()
-            ?? req.Headers.Authorization.FirstOrDefault();
-        if (!string.IsNullOrWhiteSpace(apiKey))
-            return $"ingest:key:{HashShort(apiKey.Trim())}";
+        var apiKey = IngestProjectResolver.ExtractApiKey(httpContext.Request);
+        // Only partition by API key when it carries SunLog's sl_ prefix; arbitrary/invalid attacker headers fall back to IP
+        if (!string.IsNullOrWhiteSpace(apiKey) && apiKey.StartsWith("sl_", StringComparison.Ordinal))
+            return $"ingest:key:{HashShort(apiKey)}";
         return $"ingest:ip:{httpContext.Connection.RemoteIpAddress?.ToString() ?? "anonymous"}";
     }
 
@@ -248,15 +241,15 @@ public static class SunLogServerExtensions
         var opts = configuration.GetSection("SunLog:Storage").Get<SunLogStorageOptions>() ?? new SunLogStorageOptions();
         return opts with
         {
-            Provider = EnvOr("SUNLOG_STORAGE_PROVIDER", opts.Provider),
-            EventProvider = EnvOrNull("SUNLOG_EVENT_PROVIDER", opts.EventProvider),
-            ConnectionString = EnvOr("SUNLOG_STORAGE_CONNECTION", opts.ConnectionString),
-            EventConnectionString = EnvOrNull("SUNLOG_EVENT_CONNECTION", opts.EventConnectionString),
-            DorisStreamLoadUrl = EnvOrNull("SUNLOG_DORIS_STREAM_LOAD_URL", opts.DorisStreamLoadUrl),
-            DorisUser = EnvOrNull("SUNLOG_DORIS_USER", opts.DorisUser),
+            Provider = EnvOr("SUNLOG_STORAGE_PROVIDER", opts.Provider)!,
+            EventProvider = EnvOr("SUNLOG_EVENT_PROVIDER", opts.EventProvider),
+            ConnectionString = EnvOr("SUNLOG_STORAGE_CONNECTION", opts.ConnectionString)!,
+            EventConnectionString = EnvOr("SUNLOG_EVENT_CONNECTION", opts.EventConnectionString),
+            DorisStreamLoadUrl = EnvOr("SUNLOG_DORIS_STREAM_LOAD_URL", opts.DorisStreamLoadUrl),
+            DorisUser = EnvOr("SUNLOG_DORIS_USER", opts.DorisUser),
             DorisPassword = Environment.GetEnvironmentVariable("SUNLOG_DORIS_PASSWORD") ?? opts.DorisPassword,
-            DorisDatabase = EnvOrNull("SUNLOG_DORIS_DATABASE", opts.DorisDatabase),
-            ClickHouseDatabase = EnvOrNull("SUNLOG_CLICKHOUSE_DATABASE", opts.ClickHouseDatabase)
+            DorisDatabase = EnvOr("SUNLOG_DORIS_DATABASE", opts.DorisDatabase),
+            ClickHouseDatabase = EnvOr("SUNLOG_CLICKHOUSE_DATABASE", opts.ClickHouseDatabase)
         };
     }
 
@@ -265,14 +258,20 @@ public static class SunLogServerExtensions
         var opts = configuration.GetSection("SunLog:Security").Get<SunLogSecurityOptions>() ?? new SunLogSecurityOptions();
         return opts with
         {
-            InitialAdminPassword = EnvOr("SUNLOG_ADMIN_PASSWORD", opts.InitialAdminPassword),
-            TokenSecret = EnvOrNull("SUNLOG_TOKEN_SECRET", opts.TokenSecret),
+            InitialAdminPassword = EnvOr("SUNLOG_ADMIN_PASSWORD", opts.InitialAdminPassword)!,
+            TokenSecret = EnvOr("SUNLOG_TOKEN_SECRET", opts.TokenSecret),
             DisableAuth = bool.TryParse(Environment.GetEnvironmentVariable("SUNLOG_DISABLE_AUTH"), out var disAuth) ? disAuth : opts.DisableAuth,
             RequireApiKey = bool.TryParse(Environment.GetEnvironmentVariable("SUNLOG_REQUIRE_API_KEY"), out var reqKey) ? reqKey : opts.RequireApiKey,
-            AllowedOrigins = EnvOrNull("SUNLOG_CORS_ORIGINS", opts.AllowedOrigins),
-            SourceMapDirectory = EnvOr("SUNLOG_SOURCEMAP_DIR", opts.SourceMapDirectory),
+            AllowedOrigins = EnvOr("SUNLOG_CORS_ORIGINS", opts.AllowedOrigins),
             AllowPrivateAlertWebhooks = bool.TryParse(Environment.GetEnvironmentVariable("SUNLOG_ALLOW_PRIVATE_WEBHOOKS"), out var allowPriv) ? allowPriv : opts.AllowPrivateAlertWebhooks,
-            TrustedProxies = EnvOrNull("SUNLOG_TRUSTED_PROXIES", opts.TrustedProxies)
+            TrustedProxies = EnvOr("SUNLOG_TRUSTED_PROXIES", opts.TrustedProxies),
+            PublicBaseUrl = EnvOr("SUNLOG_PUBLIC_BASE_URL", opts.PublicBaseUrl),
+            MetricsToken = EnvOr("SUNLOG_METRICS_TOKEN", opts.MetricsToken),
+            AllowAnonymousMetrics = bool.TryParse(Environment.GetEnvironmentVariable("SUNLOG_ALLOW_ANONYMOUS_METRICS"), out var allowAnonMetrics) ? allowAnonMetrics : opts.AllowAnonymousMetrics,
+            MaxIngestPayloadBytes = long.TryParse(Environment.GetEnvironmentVariable("SUNLOG_MAX_INGEST_BYTES"), out var maxBytes) && maxBytes > 0 ? maxBytes : opts.MaxIngestPayloadBytes,
+            IngestRateLimitPerMinute = int.TryParse(Environment.GetEnvironmentVariable("SUNLOG_INGEST_RATE_LIMIT"), out var ingestLimit) && ingestLimit > 0 ? ingestLimit : opts.IngestRateLimitPerMinute,
+            LoginRateLimitPerMinute = int.TryParse(Environment.GetEnvironmentVariable("SUNLOG_LOGIN_RATE_LIMIT"), out var loginLimit) && loginLimit > 0 ? loginLimit : opts.LoginRateLimitPerMinute,
+            MaxLiveTailSubscribers = int.TryParse(Environment.GetEnvironmentVariable("SUNLOG_MAX_LIVE_TAIL_SUBSCRIBERS"), out var maxTail) && maxTail > 0 ? maxTail : opts.MaxLiveTailSubscribers
         };
     }
 

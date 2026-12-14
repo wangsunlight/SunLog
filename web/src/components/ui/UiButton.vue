@@ -12,14 +12,11 @@ const buttonVariants = cva(
         default: 'bg-primary text-primary-foreground shadow-xs hover:bg-primary/90',
         destructive: 'bg-destructive text-destructive-foreground shadow-xs hover:bg-destructive/90',
         outline: 'border border-input bg-card text-foreground shadow-2xs hover:bg-accent hover:text-accent-foreground',
-        secondary: 'bg-secondary text-secondary-foreground hover:bg-secondary/80',
-        ghost: 'text-foreground hover:bg-accent hover:text-accent-foreground',
-        link: 'text-primary underline-offset-4 hover:underline'
+        ghost: 'text-foreground hover:bg-accent hover:text-accent-foreground'
       },
       size: {
         xs: 'h-7 rounded px-2 text-[11px]',
         sm: 'h-8 rounded-md px-2.5 text-xs',
-        default: 'h-9 px-3.5 py-2 text-[13px]',
         lg: 'h-10 rounded-md px-5 text-sm',
         icon: 'h-8 w-8 p-0',
         'icon-sm': 'h-7 w-7 p-0'
@@ -27,7 +24,7 @@ const buttonVariants = cva(
     },
     defaultVariants: {
       variant: 'default',
-      size: 'default'
+      size: 'sm'
     }
   }
 );
@@ -45,7 +42,7 @@ const props = withDefaults(
   }>(),
   {
     variant: 'default',
-    size: 'default',
+    size: 'sm',
     type: 'button',
     disabled: false,
     loading: false

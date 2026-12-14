@@ -15,6 +15,7 @@ public abstract class DapperEventStore : ISunLogEventStore
     }
 
     public string ProviderName { get; }
+    public virtual string TargetFingerprint => ProviderName;
     protected virtual string EventTable => "sunlog_events";
     protected virtual string EventQuerySource => EventTable;
     protected abstract DbConnection CreateConnection();
@@ -100,8 +101,12 @@ public abstract class DapperEventStore : ISunLogEventStore
         if (q.EventType is { } type) f.Add($"event_type = {f.Bind("eventType", (int)type)}");
         f.Equal("service_name", q.ServiceName);
         f.Equal("environment", q.Environment);
+        f.Equal("user_id", q.UserId);
+        f.Equal("release_version", q.Release);
         f.Equal("stack_hash", q.StackHash);
         f.Equal("trace_id", q.TraceId);
+        if (q.MinDurationMs is { } minDur && minDur > 0)
+            f.Add($"duration_ms >= {f.Bind("minDur", minDur)}");
         if (q.FromUtc is { } from) f.Add($"timestamp_ms >= {f.Bind("startMs", from.ToUnixTimeMilliseconds())}");
         if (q.ToUtc is { } to) f.Add($"timestamp_ms <= {f.Bind("endMs", to.ToUnixTimeMilliseconds())}");
         if (q.CursorTimestampMs is { } cMs && !string.IsNullOrWhiteSpace(q.CursorEventId))
@@ -114,7 +119,7 @@ public abstract class DapperEventStore : ISunLogEventStore
         if (!string.IsNullOrWhiteSpace(q.Search)) AddSearch(f, q.Search.Trim());
 
         await using var db = await OpenAsync(ct);
-        return await ReadPageAsync<LogEvent>(db, EventColumns, EventQuerySource, f, "timestamp_ms DESC, id DESC", page, size, ct);
+        return await ReadPageAsync<LogEvent>(db, EventColumns, EventQuerySource, f, "timestamp_ms DESC, id DESC", page, size, ct, q.IncludeTotalCount);
     }
 
     /// <summary>
@@ -215,25 +220,41 @@ public abstract class DapperEventStore : ISunLogEventStore
     }
 
     private protected static async Task<PagedResult<T>> ReadPageAsync<T>(DbConnection db, string columns, string table,
-        SqlFilter filter, string order, int page, int size, CancellationToken ct)
+        SqlFilter filter, string order, int page, int size, CancellationToken ct, bool includeTotalCount = true)
     {
         var source = $"FROM {table}{filter.Where}";
-        var total = await db.ExecuteScalarAsync<long>(Command($"SELECT COUNT(*) {source}", ct, filter.Parameters));
+        long total = 0;
         var offset = (long)(page - 1) * size;
-        if (offset >= total) return new([], total, page, size);
+        if (includeTotalCount)
+        {
+            total = await db.ExecuteScalarAsync<long>(Command($"SELECT COUNT(*) {source}", ct, filter.Parameters));
+            if (offset >= total) return new([], total, page, size);
+        }
         var sql = $"SELECT {columns} {source} ORDER BY {order} LIMIT {filter.Bind("pageSize", size)} OFFSET {filter.Bind("skipRows", offset)}";
-        var items = await db.QueryAsync<T>(Command(sql, ct, filter.Parameters));
-        return new(items.AsList(), total, page, size);
+        var items = (await db.QueryAsync<T>(Command(sql, ct, filter.Parameters))).AsList();
+        return new(items, includeTotalCount ? total : items.Count, page, size);
     }
+
+    private const int MaxHistogramBuckets = 720;
 
     public async Task<List<HistogramBucket>> GetHistogramAsync(HistogramQuery q, CancellationToken ct = default)
     {
         if (q.AllowedProjectIds is { Count: 0 }) return [];
-        var interval = Math.Max(1, q.BucketMinutes) * 60_000L;
         var from = q.FromUtc.ToUnixTimeMilliseconds();
         var to = q.ToUtc.ToUnixTimeMilliseconds();
+        if (to < from) return [];
+
+        var interval = Math.Max(1, q.BucketMinutes) * 60_000L;
+        var spanMs = to - from;
+        if (spanMs / interval >= MaxHistogramBuckets)
+        {
+            var minMinutes = (long)Math.Ceiling(spanMs / (double)(MaxHistogramBuckets * 60_000L));
+            interval = Math.Max(1L, minMinutes) * 60_000L;
+        }
         var f = Filter();
         f.Projects(q.ProjectId, q.AllowedProjectIds);
+        f.Equal("environment", q.Environment);
+        f.Equal("stack_hash", q.StackHash);
         f.Add($"timestamp_ms >= {f.Bind("startMs", from)}");
         f.Add($"timestamp_ms <= {f.Bind("endMs", to)}");
         var bucket = f.Bind("bucketMs", interval);
@@ -260,27 +281,142 @@ public abstract class DapperEventStore : ISunLogEventStore
         return result;
     }
 
-    public Task<(long Total24h, long Errors24h, long Users24h)> GetRecentMetricsAsync(
-        string? projectId, int hours = 24, CancellationToken ct = default)
-        => MetricsAsync(projectId, null, hours, ct);
-
-    public Task<(long Total24h, long Errors24h, long Users24h)> GetRecentMetricsForProjectsAsync(
-        IReadOnlyCollection<string> projectIds, int hours = 24, CancellationToken ct = default)
-        => MetricsAsync(null, projectIds, hours, ct);
-
-    private async Task<(long, long, long)> MetricsAsync(string? projectId, IReadOnlyCollection<string>? scope, int hours, CancellationToken ct)
+    public async Task<(long Total, long Errors, long Users)> GetMetricsInRangeAsync(
+        string? projectId,
+        IReadOnlyCollection<string>? allowedProjectIds,
+        DateTimeOffset fromUtc,
+        DateTimeOffset toUtc,
+        string? environment = null,
+        CancellationToken ct = default)
     {
-        if (scope is { Count: 0 }) return default;
+        if (allowedProjectIds is { Count: 0 }) return default;
         var f = Filter();
-        f.Projects(projectId, scope);
-        var now = DateTimeOffset.UtcNow;
-        f.Add($"timestamp_ms >= {f.Bind("cutoff", now.AddHours(-Math.Max(1, hours)).ToUnixTimeMilliseconds())}");
-        f.Add($"timestamp_ms <= {f.Bind("endMs", now.ToUnixTimeMilliseconds())}");
+        f.Projects(projectId, allowedProjectIds);
+        f.Equal("environment", environment);
+        f.Add($"timestamp_ms >= {f.Bind("cutoff", fromUtc.ToUnixTimeMilliseconds())}");
+        f.Add($"timestamp_ms <= {f.Bind("endMs", toUtc.ToUnixTimeMilliseconds())}");
         var counts = ProviderName == "clickhouse"
             ? "count(), countIf(level >= 4), uniqExactIf(user_id, user_id != '')"
             : "COUNT(*), COALESCE(SUM(CASE WHEN level >= 4 THEN 1 ELSE 0 END), 0), COUNT(DISTINCT NULLIF(user_id, ''))";
         await using var db = await OpenAsync(ct);
         return await db.QuerySingleAsync<(long, long, long)>(Command($"SELECT {counts} FROM {EventQuerySource}{f.Where}", ct, f.Parameters));
+    }
+
+    public async Task<List<ServiceHotspotItem>> GetServiceHotspotsAsync(
+        string? projectId,
+        IReadOnlyCollection<string>? allowedProjectIds,
+        DateTimeOffset fromUtc,
+        DateTimeOffset toUtc,
+        string? environment = null,
+        int limit = 10,
+        CancellationToken ct = default)
+    {
+        if (allowedProjectIds is { Count: 0 }) return [];
+        var top = Math.Clamp(limit, 1, 50);
+        var f = Filter();
+        f.Projects(projectId, allowedProjectIds);
+        f.Equal("environment", environment);
+        f.Add($"timestamp_ms >= {f.Bind("startMs", fromUtc.ToUnixTimeMilliseconds())}");
+        f.Add($"timestamp_ms <= {f.Bind("endMs", toUtc.ToUnixTimeMilliseconds())}");
+
+        var sql = ProviderName == "clickhouse"
+            ? $"""
+               SELECT service_name,
+                      count() AS total_events,
+                      countIf(level >= 4) AS error_events,
+                      countIf(level = 3) AS warning_events,
+                      uniqExactIf(stack_hash, level >= 4 AND stack_hash != '') AS distinct_issues,
+                      max(level) AS max_level
+               FROM {EventQuerySource}{f.Where}
+               GROUP BY service_name
+               HAVING error_events > 0
+               ORDER BY error_events DESC, total_events DESC
+               LIMIT {f.Bind("top", top)}
+               """
+            : $"""
+               SELECT service_name,
+                      COUNT(*) AS total_events,
+                      COALESCE(SUM(CASE WHEN level >= 4 THEN 1 ELSE 0 END), 0) AS error_events,
+                      COALESCE(SUM(CASE WHEN level = 3 THEN 1 ELSE 0 END), 0) AS warning_events,
+                      COUNT(DISTINCT CASE WHEN level >= 4 AND stack_hash <> '' THEN stack_hash ELSE NULL END) AS distinct_issues,
+                      MAX(level) AS max_level
+               FROM {EventQuerySource}{f.Where}
+               GROUP BY service_name
+               HAVING COALESCE(SUM(CASE WHEN level >= 4 THEN 1 ELSE 0 END), 0) > 0
+               ORDER BY error_events DESC, total_events DESC
+               LIMIT {f.Bind("top", top)}
+               """;
+
+        await using var db = await OpenAsync(ct);
+        var rows = await db.QueryAsync<(string Service, long Total, long Errors, long Warnings, long Issues, int MaxLevel)>(
+            Command(sql, ct, f.Parameters));
+        return rows.Select(r => new ServiceHotspotItem(
+            ServiceName: r.Service,
+            TotalEvents: r.Total,
+            ErrorEvents: r.Errors,
+            WarningEvents: r.Warnings,
+            DistinctIssues: r.Issues,
+            HasFatal: r.MaxLevel >= (int)LogEventLevel.Fatal)).ToList();
+    }
+
+    public async Task<List<LogEvent>> GetSurroundingEventsAsync(
+        LogEvent anchor,
+        int windowSeconds = 30,
+        int halfLimit = 20,
+        CancellationToken ct = default)
+    {
+        var secs = Math.Clamp(windowSeconds, 1, 3600);
+        var limit = Math.Clamp(halfLimit, 1, 100);
+        var anchorMs = anchor.Timestamp.ToUnixTimeMilliseconds();
+        var minMs = anchorMs - secs * 1000L;
+        var maxMs = anchorMs + secs * 1000L;
+
+        var fBefore = Filter();
+        fBefore.Equal("project_id", anchor.ProjectId);
+        fBefore.Equal("service_name", anchor.ServiceName);
+        var bMin = fBefore.Bind("minMs", minMs);
+        var bAnc = fBefore.Bind("ancMs", anchorMs);
+        var bId = fBefore.Bind("ancId", anchor.Id);
+        fBefore.Add($"timestamp_ms >= {bMin}");
+        fBefore.Add($"(timestamp_ms < {bAnc} OR (timestamp_ms = {bAnc} AND id < {bId}))");
+        var sqlBefore = $"SELECT {EventColumns} FROM {EventQuerySource}{fBefore.Where} ORDER BY timestamp_ms DESC, id DESC LIMIT {fBefore.Bind("lim", limit)}";
+
+        var fAfter = Filter();
+        fAfter.Equal("project_id", anchor.ProjectId);
+        fAfter.Equal("service_name", anchor.ServiceName);
+        var aMax = fAfter.Bind("maxMs", maxMs);
+        var aAnc = fAfter.Bind("ancMs", anchorMs);
+        var aId = fAfter.Bind("ancId", anchor.Id);
+        fAfter.Add($"timestamp_ms <= {aMax}");
+        fAfter.Add($"(timestamp_ms > {aAnc} OR (timestamp_ms = {aAnc} AND id > {aId}))");
+        var sqlAfter = $"SELECT {EventColumns} FROM {EventQuerySource}{fAfter.Where} ORDER BY timestamp_ms ASC, id ASC LIMIT {fAfter.Bind("lim", limit)}";
+
+        await using var db = await OpenAsync(ct);
+        var before = (await db.QueryAsync<LogEvent>(Command(sqlBefore, ct, fBefore.Parameters))).AsList();
+        var after = (await db.QueryAsync<LogEvent>(Command(sqlAfter, ct, fAfter.Parameters))).AsList();
+
+        before.Reverse();
+        var combined = new List<LogEvent>(before.Count + 1 + after.Count);
+        combined.AddRange(before);
+        combined.Add(anchor);
+        combined.AddRange(after);
+        return combined;
+    }
+
+    public async Task<List<string>> GetDistinctEnvironmentsAsync(
+        string? projectId,
+        IReadOnlyCollection<string>? allowedProjectIds,
+        CancellationToken ct = default)
+    {
+        if (allowedProjectIds is { Count: 0 }) return [];
+        var f = Filter();
+        f.Projects(projectId, allowedProjectIds);
+        f.Add("environment <> ''");
+        await using var db = await OpenAsync(ct);
+        var list = await db.QueryAsync<string>(Command(
+            $"SELECT DISTINCT environment FROM {EventQuerySource}{f.Where} ORDER BY environment LIMIT 50",
+            ct, f.Parameters));
+        return list.Where(s => !string.IsNullOrWhiteSpace(s)).ToList();
     }
 
     public abstract Task<long> PurgeOlderThanAsync(DateTimeOffset cutoffUtc, string? projectId = null, CancellationToken ct = default);

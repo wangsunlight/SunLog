@@ -10,20 +10,33 @@ public sealed record CreateProjectRequest(
     string Name,
     string? Slug = null,
     string? Platform = null,
-    int? RetentionDays = 30);
+    int? RetentionDays = 30,
+    long? DailyEventQuota = null);
 
 public sealed record UpdateProjectRequest(
     string? Name = null,
     string? Platform = null,
-    int? RetentionDays = null);
+    int? RetentionDays = null,
+    long? DailyEventQuota = null);
 
-public sealed record UpdateIssueStatusRequest(IssueStatus? Status = null, string? FixedInRelease = null);
+public sealed record UpdateIssueStatusRequest(
+    IssueStatus? Status = null,
+    int? SnoozeHours = null);
 
 public sealed record BulkIssueStatusRequest(
     List<string> Ids,
     IssueStatus? Status = null,
-    string? FixedInRelease = null,
+    int? SnoozeHours = null,
     string? ProjectId = null);
+
+public sealed record CreateIssueCommentRequest(string Content);
+
+public sealed record UpsertSavedViewRequest(
+    string? Id = null,
+    string? ProjectId = null,
+    string? Name = null,
+    string? QueryJson = null,
+    bool IsShared = false);
 
 public sealed record UpsertAlertRuleRequest(
     string? Id = null,
@@ -35,7 +48,14 @@ public sealed record UpsertAlertRuleRequest(
     int CooldownMinutes = 15,
     string? ChannelType = "webhook",
     string? WebhookUrl = null,
+    string? WebhookSecret = null,
+    bool ClearWebhookSecret = false,
+    string? Environment = null,
+    LogEventLevel? MinLevel = null,
+    string? ServiceName = null,
     bool Enabled = true);
+
+public sealed record UpdateSystemSettingsRequest(string? PublicBaseUrl = null);
 
 public sealed record CreateUserRequest(
     string Username,
@@ -44,13 +64,15 @@ public sealed record CreateUserRequest(
     string? Email,
     UserRole Role = UserRole.Developer,
     bool? Enabled = true,
-    List<string>? ProjectIds = null);
+    List<string>? ProjectIds = null,
+    bool? MustChangePassword = null);
 
 public sealed record UpdateUserRequest(
     string? DisplayName,
     string? Email,
     UserRole? Role,
     bool? Enabled,
-    List<string>? ProjectIds);
+    List<string>? ProjectIds,
+    bool? MustChangePassword = null);
 
-public sealed record ResetPasswordRequest(string NewPassword);
+public sealed record ResetPasswordRequest(string NewPassword, bool? MustChangePassword = null);

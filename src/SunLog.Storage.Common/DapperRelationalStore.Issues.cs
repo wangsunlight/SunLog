@@ -1,7 +1,6 @@
 using System.Data.Common;
 using Dapper;
 using SunLog.Core.Models;
-using SunLog.Core.Stacking;
 
 namespace SunLog.Storage.Common;
 
@@ -20,17 +19,18 @@ public abstract partial class DapperRelationalStore
         if (query.Status is { } status)
             filter.Add($"status = {filter.Bind("status", (int)status)}");
         else if (query.ActiveOnly)
-            filter.Add("status IN (0, 3)");
+            filter.Add("status = 0");
         if (!string.IsNullOrWhiteSpace(query.Search))
         {
             var op = ProviderName == "postgres" ? "ILIKE" : "LIKE";
-            var esc = ProviderName == "mysql" ? "\\\\" : "\\";
+            var esc = StorageHelpers.LikeEscapeLiteral(ProviderName);
             filter.Add($"(title {op} @q ESCAPE '{esc}' OR culprit {op} @q ESCAPE '{esc}' OR exception_type {op} @q ESCAPE '{esc}')");
             filter.Parameters.Add("q", $"%{EscapeLike(query.Search.Trim())}%");
         }
         var order = query.SortBy switch
         {
             "occurrences" => "total_occurrences DESC, last_seen_at DESC, id DESC",
+            "affected_users" => "affected_users DESC, total_occurrences DESC, last_seen_at DESC, id DESC",
             "first_seen" => "first_seen_at DESC, id DESC",
             _ => "last_seen_at DESC, id DESC"
         };
@@ -45,12 +45,6 @@ public abstract partial class DapperRelationalStore
             "SELECT * FROM sunlog_issue_stacks WHERE id = @stackId", ct, new { stackId }));
     }
 
-    public async Task<IssueStack?> GetStackByHashAsync(string projectId, string stackHash, CancellationToken ct = default)
-    {
-        await using var db = await OpenAsync(ct);
-        return await FindStackAsync(db, null, projectId, stackHash, ct);
-    }
-
     private Task<IssueStack?> FindStackAsync(DbConnection db, DbTransaction? tx, string projectId, string stackHash, CancellationToken ct)
     {
         var lockRow = tx is not null && ProviderName != "sqlite" ? " FOR UPDATE" : "";
@@ -59,44 +53,79 @@ public abstract partial class DapperRelationalStore
             ct, new { projectId, stackHash }, tx));
     }
 
-    public Task UpdateStackStatusAsync(string stackId, IssueStatus status, string? fixedInRelease = null, CancellationToken ct = default)
-    {
-        if (status == IssueStatus.Fixed)
-        {
-            var normalized = string.IsNullOrWhiteSpace(fixedInRelease) ? null : Limit(fixedInRelease.Trim(), 64);
-            return ExecuteWriteAsync("""
-                UPDATE sunlog_issue_stacks
-                SET status = @status, fixed_in_release = COALESCE(@fixedInRelease, last_release)
-                WHERE id = @stackId
-                """, new { stackId, status, fixedInRelease = normalized }, ct);
-        }
-
-        return ExecuteWriteAsync("""
+    public Task UpdateStackStatusAsync(
+        string stackId,
+        IssueStatus status,
+        DateTimeOffset? snoozeUntil = null,
+        CancellationToken ct = default)
+        => ExecuteWriteAsync("""
             UPDATE sunlog_issue_stacks
-            SET status = @status, fixed_in_release = NULL
+            SET status = @status,
+                snooze_until = @snoozeUntil
             WHERE id = @stackId
-            """, new { stackId, status }, ct);
+            """, new { stackId, status, snoozeUntil = status == IssueStatus.Ignored ? Time(snoozeUntil) : null }, ct);
+
+    public Task<IssueActivity> AddIssueActivityAsync(IssueActivity activity, CancellationToken ct = default)
+        => WriteAsync(async db =>
+        {
+            await InsertIssueActivityInternalAsync(db, null, activity, ct);
+            return activity;
+        }, ct);
+
+    private Task InsertIssueActivityInternalAsync(DbConnection db, DbTransaction? tx, IssueActivity activity, CancellationToken ct)
+        => db.ExecuteAsync(Command("""
+            INSERT INTO sunlog_issue_activities (
+                id, project_id, issue_id, activity_type, actor_user_id, actor_name, content, created_at, created_at_ms)
+            VALUES (
+                @Id, @ProjectId, @IssueId, @ActivityType, @ActorUserId, @ActorName, @Content, @CreatedAt, @CreatedAtMs)
+            """, ct, new
+            {
+                activity.Id,
+                activity.ProjectId,
+                activity.IssueId,
+                ActivityType = Limit(activity.ActivityType, 32),
+                activity.ActorUserId,
+                ActorName = Limit(activity.ActorName, 128),
+                activity.Content,
+                CreatedAt = Time(activity.CreatedAt),
+                CreatedAtMs = activity.CreatedAt.ToUnixTimeMilliseconds()
+            }, tx));
+
+    public async Task<List<IssueActivity>> GetIssueActivitiesAsync(string issueId, int limit = 100, CancellationToken ct = default)
+    {
+        var capped = Math.Clamp(limit, 1, 200);
+        const string cols = "id, project_id, issue_id, activity_type, actor_user_id, actor_name, content, created_at";
+        await using var db = await OpenAsync(ct);
+        return (await db.QueryAsync<IssueActivity>(Command(
+            $"SELECT {cols} FROM sunlog_issue_activities WHERE issue_id = @issueId ORDER BY created_at_ms ASC, id ASC LIMIT @capped",
+            ct, new { issueId, capped }))).AsList();
     }
 
-    public Task<(long OpenCount, long RegressedCount)> GetIssueCountsAsync(string? projectId, CancellationToken ct = default)
-        => CountsAsync(projectId, null, ct);
-
-    public Task<(long OpenCount, long RegressedCount)> GetIssueCountsForProjectsAsync(
-        IReadOnlyCollection<string> projectIds, CancellationToken ct = default)
-        => CountsAsync(null, projectIds, ct);
-
-    private async Task<(long, long)> CountsAsync(string? projectId, IReadOnlyCollection<string>? scope, CancellationToken ct)
+    public async Task<IssueActivity?> GetIssueActivityByIdAsync(string activityId, CancellationToken ct = default)
     {
-        if (scope is { Count: 0 }) return default;
-        var filter = new SqlFilter();
-        filter.Projects(projectId, scope);
-        var sql = $"""
-            SELECT COALESCE(SUM(CASE WHEN status IN (0, 3) THEN 1 ELSE 0 END), 0),
-                   COALESCE(SUM(CASE WHEN status = 3 THEN 1 ELSE 0 END), 0)
-            FROM sunlog_issue_stacks{filter.Where}
-            """;
+        const string cols = "id, project_id, issue_id, activity_type, actor_user_id, actor_name, content, created_at";
         await using var db = await OpenAsync(ct);
-        return await db.QuerySingleAsync<(long, long)>(Command(sql, ct, filter.Parameters));
+        return await db.QuerySingleOrDefaultAsync<IssueActivity>(Command(
+            $"SELECT {cols} FROM sunlog_issue_activities WHERE id = @activityId", ct, new { activityId }));
+    }
+
+    public Task<bool> DeleteIssueActivityAsync(string activityId, CancellationToken ct = default)
+        => WriteAsync(async db => await db.ExecuteAsync(Command(
+            "DELETE FROM sunlog_issue_activities WHERE id = @activityId", ct, new { activityId })) > 0, ct);
+
+    public async Task<long> GetOpenIssueCountAsync(
+        string? projectId,
+        IReadOnlyCollection<string>? allowedProjectIds = null,
+        string? environment = null,
+        CancellationToken ct = default)
+    {
+        if (allowedProjectIds is { Count: 0 }) return 0;
+        var filter = new SqlFilter();
+        filter.Projects(projectId, allowedProjectIds);
+        filter.Equal("environment", environment);
+        filter.Add("status = 0");
+        await using var db = await OpenAsync(ct);
+        return await db.ExecuteScalarAsync<long>(Command($"SELECT COUNT(*) FROM sunlog_issue_stacks{filter.Where}", ct, filter.Parameters));
     }
 
     public Task<StackUpsertResult?> UpsertStackOccurrenceAsync(StackOccurrenceUpdate update, CancellationToken ct = default)
@@ -132,14 +161,13 @@ public abstract partial class DapperRelationalStore
                 Title = update.Title, ExceptionType = update.ExceptionType, Culprit = update.Culprit,
                 ServiceName = update.ServiceName, Environment = update.Environment, Level = update.Level,
                 FirstSeenAt = update.OccurredAt, LastSeenAt = update.OccurredAt,
-                FirstRelease = update.Release, LastRelease = update.Release,
                 SampleEventId = update.SampleEventId, AffectedUsers = string.IsNullOrWhiteSpace(update.UserId) ? 0 : 1
             };
             if (await TryInsertStackAsync(db, tx, created, ct))
             {
                 if (!string.IsNullOrWhiteSpace(update.UserId))
                     await RecordUserAsync(db, tx, created.Id, update.UserId, ct);
-                return new StackUpsertResult(created, true, false, update.OccurredAt);
+                return new StackUpsertResult(created, true, update.OccurredAt);
             }
 
             // Concurrent writer created the same (project_id, stack_hash) first: lock and update it cleanly
@@ -147,20 +175,21 @@ public abstract partial class DapperRelationalStore
                 ?? throw new InvalidOperationException($"Concurrent issue stack disappeared for {update.ProjectId}/{update.StackHash}");
         }
 
-        var regressed = existing.Status == IssueStatus.Fixed
-            && ReleaseVersionComparer.ShouldTriggerRegression(
-                existing.FixedInRelease, update.Release, existing.LastSeenAt, update.OccurredAt);
+        var snoozeExpired = existing.Status == IssueStatus.Ignored
+            && existing.SnoozeUntil.HasValue
+            && update.OccurredAt >= existing.SnoozeUntil.Value;
+
         var addedUser = !string.IsNullOrWhiteSpace(update.UserId) &&
             await RecordUserAsync(db, tx, existing.Id, update.UserId, ct);
         var isNewerOrSameEvent = update.OccurredAt >= existing.LastSeenAt;
         var isEarlierEvent = update.OccurredAt < existing.FirstSeenAt;
+        var nextStatus = snoozeExpired ? IssueStatus.Open : existing.Status;
         var next = existing with
         {
-            Status = regressed ? IssueStatus.Regressed : existing.Status,
+            Status = nextStatus,
+            SnoozeUntil = snoozeExpired ? null : existing.SnoozeUntil,
             FirstSeenAt = isEarlierEvent ? update.OccurredAt : existing.FirstSeenAt,
-            FirstRelease = isEarlierEvent ? (Limit(update.Release, 64) ?? update.Release) : existing.FirstRelease,
             LastSeenAt = isNewerOrSameEvent ? update.OccurredAt : existing.LastSeenAt,
-            LastRelease = isNewerOrSameEvent ? (Limit(update.Release, 64) ?? update.Release) : existing.LastRelease,
             TotalOccurrences = existing.TotalOccurrences + 1,
             AffectedUsers = existing.AffectedUsers + (addedUser ? 1 : 0),
             SampleEventId = isNewerOrSameEvent ? update.SampleEventId : existing.SampleEventId
@@ -168,25 +197,38 @@ public abstract partial class DapperRelationalStore
         await db.ExecuteAsync(Command("""
             UPDATE sunlog_issue_stacks
             SET status = @Status,
+                snooze_until = @snoozeUntil,
                 first_seen_at = @firstSeen,
-                first_release = @FirstRelease,
                 last_seen_at = @lastSeen,
-                last_release = @LastRelease,
                 total_occurrences = @TotalOccurrences,
                 affected_users = @AffectedUsers,
                 sample_event_id = @SampleEventId
             WHERE id = @Id
             """, ct, new
             {
-                next.Id, next.Status, firstSeen = Time(next.FirstSeenAt), next.FirstRelease,
-                lastSeen = Time(next.LastSeenAt), next.LastRelease, next.TotalOccurrences,
-                next.AffectedUsers, next.SampleEventId
+                next.Id, next.Status, snoozeUntil = Time(next.SnoozeUntil),
+                firstSeen = Time(next.FirstSeenAt), lastSeen = Time(next.LastSeenAt),
+                next.TotalOccurrences, next.AffectedUsers, next.SampleEventId
             }, tx));
-        return new StackUpsertResult(next, false, regressed, update.OccurredAt);
+
+        if (snoozeExpired)
+        {
+            await InsertIssueActivityInternalAsync(db, tx, new IssueActivity
+            {
+                ProjectId = next.ProjectId,
+                IssueId = next.Id,
+                ActivityType = "snooze_expired",
+                ActorName = "系统",
+                Content = "定时忽略窗口已到期，收到新异常后已自动重新开启",
+                CreatedAt = update.OccurredAt
+            }, ct);
+        }
+
+        return new StackUpsertResult(next, false, update.OccurredAt);
     }
 
     private string? Limit(string? value, int max)
-        => ProviderName == "mysql" && value?.Length > max ? value[..max] : value;
+        => ProviderName == "mysql" ? StorageHelpers.Truncate(value, max) : value;
 
     private async Task<bool> TryInsertStackAsync(DbConnection db, DbTransaction tx, IssueStack issue, CancellationToken ct)
     {
@@ -194,17 +236,16 @@ public abstract partial class DapperRelationalStore
         var suffix = ProviderName == "mysql" ? "" : " ON CONFLICT (project_id, stack_hash) DO NOTHING";
         var affected = await db.ExecuteAsync(Command($"""
             {prefix} sunlog_issue_stacks (id, project_id, stack_hash, title, exception_type, culprit,
-                service_name, environment, status, level, first_seen_at, last_seen_at, first_release, last_release,
+                service_name, environment, status, level, first_seen_at, last_seen_at,
                 total_occurrences, affected_users, sample_event_id)
             VALUES (@Id, @ProjectId, @StackHash, @title, @exceptionType, @culprit, @serviceName, @environment,
-                @Status, @Level, @seen, @seen, @firstRelease, @lastRelease, 1, @AffectedUsers, @SampleEventId){suffix}
+                @Status, @Level, @seen, @seen, 1, @AffectedUsers, @SampleEventId){suffix}
             """, ct, new
             {
                 issue.Id, issue.ProjectId, issue.StackHash, title = Limit(issue.Title, 500),
                 exceptionType = Limit(issue.ExceptionType, 250), culprit = Limit(issue.Culprit, 500),
                 serviceName = Limit(issue.ServiceName, 128), environment = Limit(issue.Environment, 64),
                 issue.Status, issue.Level, seen = Time(issue.FirstSeenAt),
-                firstRelease = Limit(issue.FirstRelease, 64), lastRelease = Limit(issue.LastRelease, 64),
                 issue.AffectedUsers, issue.SampleEventId
             }, tx));
         return affected > 0;

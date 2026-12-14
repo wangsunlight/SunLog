@@ -15,7 +15,6 @@ public sealed class SunLogAuthMiddleware(RequestDelegate next)
         "/api/auth/logout",
         "/api/auth/status",
         "/api/v1/ingest",
-        "/api/v1/sourcemaps",
         "/api/events/raw"
     };
 
@@ -45,6 +44,18 @@ public sealed class SunLogAuthMiddleware(RequestDelegate next)
         {
             context.Response.StatusCode = StatusCodes.Status401Unauthorized;
             await context.Response.WriteAsJsonAsync(new { error = "请先登录后再访问 SunLog 接口" }, context.RequestAborted);
+            return;
+        }
+
+        if (user.MustChangePassword
+            && !path.StartsWith("/api/auth/", StringComparison.OrdinalIgnoreCase))
+        {
+            context.Response.StatusCode = StatusCodes.Status403Forbidden;
+            await context.Response.WriteAsJsonAsync(new
+            {
+                error = "账号首次登录或密码已被重置，请先修改登录密码后再继续操作",
+                code = "PASSWORD_CHANGE_REQUIRED"
+            }, context.RequestAborted);
             return;
         }
 

@@ -1,6 +1,5 @@
 using System.Diagnostics;
 using SunLog.Core.Models;
-using SunLog.Core.Security;
 using SunLog.Core.Stacking;
 using SunLog.Storage.Sqlite;
 
@@ -17,7 +16,6 @@ try
     using var store = new SqliteSunLogStorage($"Data Source={tempDb};Cache=Shared");
     await store.InitializeAsync();
 
-    var scrubber = new PiiScrubber();
     var fpEngine = new StackFingerprintEngine();
     var baseTs = DateTimeOffset.UtcNow.AddMinutes(-30);
 
@@ -49,17 +47,16 @@ try
         });
     }
 
-    // 1. Measure PII Scrubbing + Smart Fingerprinting CPU throughput
+    // 1. Measure Smart Fingerprinting CPU throughput
     var swCpu = Stopwatch.StartNew();
     for (var i = 0; i < allEvents.Count; i++)
     {
-        var clean = scrubber.Scrub(allEvents[i]);
-        if (clean.Level >= LogEventLevel.Error)
+        var ev = allEvents[i];
+        if (ev.Level >= LogEventLevel.Error)
         {
-            var fp = fpEngine.Compute(clean);
-            clean = clean with { StackHash = fp.StackHash, StackFrames = fp.ParsedFrames };
+            var fp = fpEngine.Compute(ev);
+            allEvents[i] = ev with { StackHash = fp.StackHash, StackFrames = fp.ParsedFrames };
         }
-        allEvents[i] = clean;
     }
     swCpu.Stop();
     var cpuOps = totalEvents / Math.Max(0.001, swCpu.Elapsed.TotalSeconds);
@@ -95,7 +92,7 @@ try
 
     Console.WriteLine($"| Metric | Result |");
     Console.WriteLine($"| :--- | :--- |");
-    Console.WriteLine($"| PII Scrub + Stack Fingerprinting | {cpuOps:N0} events/sec ({swCpu.ElapsedMilliseconds} ms) |");
+    Console.WriteLine($"| Stack Fingerprinting | {cpuOps:N0} events/sec ({swCpu.ElapsedMilliseconds} ms) |");
     Console.WriteLine($"| SQLite WAL + FTS5 Trigram Batch Write | {writeOps:N0} events/sec ({swWrite.ElapsedMilliseconds} ms for {totalEvents:N0}) |");
     Console.WriteLine($"| FTS5 Trigram Full-Text Search (matched {ftsRes.TotalCount:N0}) | {swFts.Elapsed.TotalMilliseconds:F2} ms |");
     Console.WriteLine($"| 24h Histogram Aggregation ({hist.Count} buckets) | {swHist.Elapsed.TotalMilliseconds:F2} ms |");

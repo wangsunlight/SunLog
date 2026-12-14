@@ -11,12 +11,13 @@ import {
   type UserProfile
 } from '@/api';
 import { toastError } from '@/lib/meta';
+import { getOrigin } from '@/lib/format';
+import { useCopyFeedback } from '@/composables/useCopyFeedback';
 import UiDialog from '@/components/ui/UiDialog.vue';
 import UiConfirmDialog from '@/components/ui/UiConfirmDialog.vue';
 import UiButton from '@/components/ui/UiButton.vue';
 import UiBadge from '@/components/ui/UiBadge.vue';
 import UiInput from '@/components/ui/UiInput.vue';
-import { copyTextToClipboard } from '@/lib/utils';
 
 const props = defineProps<{
   open: boolean;
@@ -25,7 +26,21 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   (e: 'update:open', value: boolean): void;
+  (e: 'changed', hasToken: boolean): void;
 }>();
+
+const mcpTools = [
+  'list_projects',
+  'get_dashboard_summary',
+  'list_issues',
+  'get_issue_detail',
+  'search_logs',
+  'get_surrounding_logs',
+  'get_trace_timeline',
+  'list_alerts',
+  'resolve_issue',
+  'add_issue_comment'
+];
 
 const loading = ref(false);
 const loadError = ref('');
@@ -33,7 +48,8 @@ const creating = ref(false);
 const summary = ref<McpTokenSummary | null>(null);
 const tokenName = ref('');
 const revealedToken = ref('');
-const copiedField = ref<'token' | 'config' | null>(null);
+const { copiedKey: copiedField, copy: copyWithFeedback } = useCopyFeedback();
+let loadSeq = 0;
 
 const confirmState = reactive<{
   open: boolean;
@@ -56,10 +72,7 @@ const roleText = computed(() => {
   }
 });
 
-const mcpEndpointUrl = computed(() => {
-  if (typeof window === 'undefined') return 'http://localhost:5100/mcp';
-  return `${window.location.origin}/mcp`;
-});
+const mcpEndpointUrl = computed(() => `${getOrigin()}/mcp`);
 
 const mcpConfigJson = computed(() => {
   const bearer = revealedToken.value || '<替换为你的_sl_mcp_个人凭证>';
@@ -81,23 +94,26 @@ const mcpConfigJson = computed(() => {
 });
 
 async function loadStatus() {
+  const seq = ++loadSeq;
   loading.value = true;
   loadError.value = '';
   try {
-    summary.value = await api.getMcpToken();
-    if (summary.value.hasToken && summary.value.name) {
-      tokenName.value = summary.value.name;
+    const res = await api.getMcpToken();
+    if (seq !== loadSeq) return;
+    summary.value = res;
+    if (res.hasToken && res.name) {
+      tokenName.value = res.name;
     } else if (!tokenName.value) {
       tokenName.value = props.user ? `${props.user.username} 的 MCP 凭证` : '个人 MCP 凭证';
     }
   } catch (err) {
+    if (seq !== loadSeq) return;
     if (!isUnauthorizedError(err)) {
-      const msg = err instanceof Error ? err.message : '加载 MCP 凭证状态失败';
-      loadError.value = msg;
-      toast.error(msg);
+      loadError.value = err instanceof Error ? err.message : '加载 MCP 凭证状态失败';
     }
+    toastError(err, '加载 MCP 凭证状态失败');
   } finally {
-    loading.value = false;
+    if (seq === loadSeq) loading.value = false;
   }
 }
 
@@ -107,6 +123,7 @@ async function generateToken() {
     const res = await api.createMcpToken(tokenName.value);
     summary.value = res.credential;
     revealedToken.value = res.token;
+    emit('changed', true);
     toast.success('个人 MCP 凭证已生成，请及时复制保存');
   } catch (err) {
     toastError(err, '生成 MCP 凭证失败');
@@ -132,11 +149,13 @@ async function executeConfirm() {
       const res = await api.createMcpToken(tokenName.value);
       summary.value = res.credential;
       revealedToken.value = res.token;
+      emit('changed', true);
       toast.success('已重新生成 MCP 凭证，旧凭证已立即失效');
     } else {
       await api.revokeMcpToken();
       summary.value = { hasToken: false };
       revealedToken.value = '';
+      emit('changed', false);
       toast.success('已吊销你的个人 MCP 凭证');
     }
     confirmState.open = false;
@@ -148,16 +167,7 @@ async function executeConfirm() {
 }
 
 async function copyText(text: string, field: 'token' | 'config', label: string) {
-  const ok = await copyTextToClipboard(text);
-  if (ok) {
-    copiedField.value = field;
-    toast.success(`已复制${label}`);
-    window.setTimeout(() => {
-      if (copiedField.value === field) copiedField.value = null;
-    }, 1800);
-  } else {
-    toast.warning('当前浏览器环境不支持自动复制，请手动全选复制');
-  }
+  await copyWithFeedback(text, field, label);
 }
 
 watch(
@@ -312,9 +322,18 @@ watch(
             </UiButton>
           </div>
           <pre
-            class="overflow-x-auto rounded-lg border border-border p-3 font-mono text-[11.5px] leading-relaxed text-slate-200"
-            style="background: var(--terminal)"
+            class="overflow-x-auto rounded-lg border border-border bg-terminal p-3 font-mono text-[11.5px] leading-relaxed text-slate-200"
           >{{ mcpConfigJson }}</pre>
+        </div>
+
+        <!-- Built-in MCP 2.0 Tool Capabilities -->
+        <div class="space-y-2">
+          <div class="text-xs font-semibold text-foreground">内置 10 项 AI 排障工具（直连本地 IDE · 日志不出内网）</div>
+          <div class="flex flex-wrap gap-1.5">
+            <UiBadge v-for="tool in mcpTools" :key="tool" variant="muted" class="font-mono text-[11px]">
+              {{ tool }}
+            </UiBadge>
+          </div>
         </div>
       </template>
     </div>

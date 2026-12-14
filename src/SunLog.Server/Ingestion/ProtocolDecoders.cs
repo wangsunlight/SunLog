@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text;
@@ -8,10 +9,7 @@ using SunLog.Core.Serialization;
 namespace SunLog.Server.Ingestion;
 
 public sealed class PayloadTooLargeException(long maxBytes)
-    : Exception($"Payload exceeds maximum allowed size of {maxBytes} bytes.")
-{
-    public long MaxBytes { get; } = maxBytes;
-}
+    : Exception($"Payload exceeds maximum allowed size of {maxBytes} bytes.");
 
 /// <summary>
 /// Multi-protocol payload decoders supporting:
@@ -42,18 +40,25 @@ public static class ProtocolDecoders
             }
 
             using var ms = new MemoryStream();
-            var buffer = new byte[16 * 1024];
-            long total = 0;
-            int read;
-            while ((read = await source.ReadAsync(buffer, ct)) > 0)
+            var buffer = ArrayPool<byte>.Shared.Rent(16 * 1024);
+            try
             {
-                total += read;
-                if (total > limit)
-                    throw new PayloadTooLargeException(limit);
-                ms.Write(buffer, 0, read);
-            }
+                long total = 0;
+                int read;
+                while ((read = await source.ReadAsync(buffer, ct)) > 0)
+                {
+                    total += read;
+                    if (total > limit)
+                        throw new PayloadTooLargeException(limit);
+                    ms.Write(buffer, 0, read);
+                }
 
-            return Encoding.UTF8.GetString(ms.GetBuffer(), 0, (int)ms.Length);
+                return Encoding.UTF8.GetString(ms.GetBuffer(), 0, (int)ms.Length);
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(buffer);
+            }
         }
         finally
         {
@@ -324,7 +329,13 @@ public static class ProtocolDecoders
                 foreach (var p in root.EnumerateObject())
                 {
                     if (p.Name.StartsWith('@')) continue;
-                    var val = p.Value.ValueKind == JsonValueKind.String ? (object?)p.Value.GetString() : p.Value.ToString();
+                    // Preserve JsonElement structure so nested objects/arrays keep JSON types and undergo recursive PII scrubbing
+                    object? val = p.Value.ValueKind switch
+                    {
+                        JsonValueKind.String => p.Value.GetString(),
+                        JsonValueKind.Null or JsonValueKind.Undefined => null,
+                        _ => p.Value.Clone()
+                    };
                     props[p.Name] = val;
                     if (p.Name.Equals("Application", StringComparison.OrdinalIgnoreCase) || p.Name.Equals("ServiceName", StringComparison.OrdinalIgnoreCase))
                         serviceName = val?.ToString() ?? serviceName;

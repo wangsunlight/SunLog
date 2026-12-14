@@ -6,7 +6,6 @@ using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using SunLog.Core.Models;
-using SunLog.Core.Security;
 using SunLog.Core.Serialization;
 using SunLog.Core.Stacking;
 using SunLog.Core.Storage;
@@ -32,7 +31,6 @@ internal static class TestHarness
             b.UseSetting("SunLog:Pipeline:WalDirectory", Path.Combine(tempDir, "wal"));
             b.UseSetting("SunLog:Pipeline:FlushIntervalMs", "60000");
             b.UseSetting("SunLog:Security:InitialAdminPassword", "admin123");
-            b.UseSetting("SunLog:Security:SourceMapDirectory", Path.Combine(tempDir, "sourcemaps"));
             if (extraSettings is not null)
             {
                 foreach (var kv in extraSettings)
@@ -53,23 +51,36 @@ internal static class TestHarness
         return (token, user);
     }
 
+    public static async Task<JsonDocument> CallMcpAsync(HttpClient client, string method, object? @params = null, int id = 1)
+    {
+        var resp = await client.PostAsJsonAsync("/mcp", new { jsonrpc = "2.0", id, method, @params });
+        Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
+        return JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
+    }
+
+    public static async Task<JsonDocument> CallMcpToolJsonAsync(HttpClient client, string toolName, object arguments)
+    {
+        using var rpc = await CallMcpAsync(client, "tools/call", new { name = toolName, arguments });
+        var result = rpc.RootElement.GetProperty("result");
+        Assert.False(result.GetProperty("isError").GetBoolean(), result.GetRawText());
+        var text = result.GetProperty("content")[0].GetProperty("text").GetString()!;
+        return JsonDocument.Parse(text);
+    }
+
     public static SunLogIngestionPipeline CreatePipeline(
         ISunLogMetadataStore meta,
         ISunLogEventStore events,
         string walDir,
         HttpClient httpClient,
-        SourceMapSymbolicator? symbolicator = null,
         bool enableWal = true)
         => new(
             meta,
             events,
             new SunLogPipelineOptions { EnableDiskWal = enableWal, WalDirectory = walDir },
             new StackFingerprintEngine(),
-            new PiiScrubber(),
             new LiveTailHub(),
             new AlertEngine(meta, httpClient, NullLogger<AlertEngine>.Instance),
-            NullLogger<SunLogIngestionPipeline>.Instance,
-            symbolicator);
+            NullLogger<SunLogIngestionPipeline>.Instance);
 }
 
 internal class DelegatingMetadataStore(ISunLogMetadataStore inner) : ISunLogMetadataStore
@@ -85,18 +96,32 @@ internal class DelegatingMetadataStore(ISunLogMetadataStore inner) : ISunLogMeta
     public virtual Task<StackUpsertResult?> UpsertStackOccurrenceAsync(StackOccurrenceUpdate update, CancellationToken ct = default) => inner.UpsertStackOccurrenceAsync(update, ct);
     public virtual Task<PagedResult<IssueStack>> QueryStacksAsync(StackQuery query, CancellationToken ct = default) => inner.QueryStacksAsync(query, ct);
     public virtual Task<IssueStack?> GetStackAsync(string stackId, CancellationToken ct = default) => inner.GetStackAsync(stackId, ct);
-    public virtual Task<IssueStack?> GetStackByHashAsync(string projectId, string stackHash, CancellationToken ct = default) => inner.GetStackByHashAsync(projectId, stackHash, ct);
-    public virtual Task UpdateStackStatusAsync(string stackId, IssueStatus status, string? fixedInRelease = null, CancellationToken ct = default) => inner.UpdateStackStatusAsync(stackId, status, fixedInRelease, ct);
-    public virtual Task<(long OpenCount, long RegressedCount)> GetIssueCountsAsync(string? projectId, CancellationToken ct = default) => inner.GetIssueCountsAsync(projectId, ct);
+    public virtual Task UpdateStackStatusAsync(string stackId, IssueStatus status, DateTimeOffset? snoozeUntil = null, CancellationToken ct = default) => inner.UpdateStackStatusAsync(stackId, status, snoozeUntil, ct);
+    public virtual Task<IssueActivity> AddIssueActivityAsync(IssueActivity activity, CancellationToken ct = default) => inner.AddIssueActivityAsync(activity, ct);
+    public virtual Task<List<IssueActivity>> GetIssueActivitiesAsync(string issueId, int limit = 100, CancellationToken ct = default) => inner.GetIssueActivitiesAsync(issueId, limit, ct);
+    public virtual Task<IssueActivity?> GetIssueActivityByIdAsync(string activityId, CancellationToken ct = default) => inner.GetIssueActivityByIdAsync(activityId, ct);
+    public virtual Task<bool> DeleteIssueActivityAsync(string activityId, CancellationToken ct = default) => inner.DeleteIssueActivityAsync(activityId, ct);
+    public virtual Task<List<SavedLogView>> GetSavedViewsAsync(string userId, string? projectId, IReadOnlyCollection<string>? allowedProjectIds, CancellationToken ct = default) => inner.GetSavedViewsAsync(userId, projectId, allowedProjectIds, ct);
+    public virtual Task<SavedLogView?> GetSavedViewByIdAsync(string viewId, CancellationToken ct = default) => inner.GetSavedViewByIdAsync(viewId, ct);
+    public virtual Task<SavedLogView> UpsertSavedViewAsync(SavedLogView view, CancellationToken ct = default) => inner.UpsertSavedViewAsync(view, ct);
+    public virtual Task<bool> DeleteSavedViewAsync(string viewId, CancellationToken ct = default) => inner.DeleteSavedViewAsync(viewId, ct);
+    public virtual Task RecordAuditLogAsync(AuditLogRecord record, CancellationToken ct = default) => inner.RecordAuditLogAsync(record, ct);
+    public virtual Task<PagedResult<AuditLogRecord>> QueryAuditLogsAsync(AuditLogQuery query, CancellationToken ct = default) => inner.QueryAuditLogsAsync(query, ct);
+    public virtual Task<long> PurgeAuditLogsOlderThanAsync(DateTimeOffset cutoffUtc, CancellationToken ct = default) => inner.PurgeAuditLogsOlderThanAsync(cutoffUtc, ct);
+    public virtual Task<long> GetOpenIssueCountAsync(string? projectId, IReadOnlyCollection<string>? allowedProjectIds = null, string? environment = null, CancellationToken ct = default) => inner.GetOpenIssueCountAsync(projectId, allowedProjectIds, environment, ct);
     public virtual Task<string?> GetSettingAsync(string key, CancellationToken ct = default) => inner.GetSettingAsync(key, ct);
     public virtual Task SetSettingAsync(string key, string value, CancellationToken ct = default) => inner.SetSettingAsync(key, value, ct);
     public virtual Task<bool> TrySetSettingIfAbsentAsync(string key, string value, CancellationToken ct = default) => inner.TrySetSettingIfAbsentAsync(key, value, ct);
     public virtual Task DeleteSettingsByPrefixAsync(string prefix, CancellationToken ct = default) => inner.DeleteSettingsByPrefixAsync(prefix, ct);
     public virtual Task<long> PurgeStackEventsOlderThanAsync(DateTimeOffset cutoffUtc, string? projectId = null, CancellationToken ct = default) => inner.PurgeStackEventsOlderThanAsync(cutoffUtc, projectId, ct);
     public virtual Task<List<AlertRule>> GetAlertRulesAsync(string? projectId = null, CancellationToken ct = default) => inner.GetAlertRulesAsync(projectId, ct);
+    public virtual Task<AlertRule?> GetAlertRuleByIdAsync(string ruleId, CancellationToken ct = default) => inner.GetAlertRuleByIdAsync(ruleId, ct);
     public virtual Task UpsertAlertRuleAsync(AlertRule rule, CancellationToken ct = default) => inner.UpsertAlertRuleAsync(rule, ct);
     public virtual Task DeleteAlertRuleAsync(string ruleId, CancellationToken ct = default) => inner.DeleteAlertRuleAsync(ruleId, ct);
     public virtual Task MarkAlertTriggeredAsync(string ruleId, DateTimeOffset triggeredAt, CancellationToken ct = default) => inner.MarkAlertTriggeredAsync(ruleId, triggeredAt, ct);
+    public virtual Task RecordAlertDeliveryAsync(AlertDeliveryRecord record, CancellationToken ct = default) => inner.RecordAlertDeliveryAsync(record, ct);
+    public virtual Task<PagedResult<AlertDeliveryRecord>> QueryAlertDeliveriesAsync(AlertDeliveryQuery query, CancellationToken ct = default) => inner.QueryAlertDeliveriesAsync(query, ct);
+    public virtual Task<long> PurgeAlertDeliveriesOlderThanAsync(DateTimeOffset cutoffUtc, CancellationToken ct = default) => inner.PurgeAlertDeliveriesOlderThanAsync(cutoffUtc, ct);
     public virtual Task<List<UserAccount>> GetUsersAsync(CancellationToken ct = default) => inner.GetUsersAsync(ct);
     public virtual Task<UserAccount?> GetUserByIdAsync(string userId, CancellationToken ct = default) => inner.GetUserByIdAsync(userId, ct);
     public virtual Task<UserAccount?> GetUserByUsernameAsync(string username, CancellationToken ct = default) => inner.GetUserByUsernameAsync(username, ct);
@@ -115,6 +140,7 @@ internal class DelegatingMetadataStore(ISunLogMetadataStore inner) : ISunLogMeta
 internal class DelegatingEventStore(ISunLogEventStore inner) : ISunLogEventStore
 {
     public virtual string ProviderName => inner.ProviderName;
+    public virtual string TargetFingerprint => inner.TargetFingerprint;
     public virtual Task InitializeAsync(CancellationToken ct = default) => inner.InitializeAsync(ct);
     public virtual Task<bool> PingAsync(CancellationToken ct = default) => inner.PingAsync(ct);
     public virtual Task WriteBatchAsync(IReadOnlyList<LogEvent> events, CancellationToken ct = default) => inner.WriteBatchAsync(events, ct);
@@ -122,6 +148,9 @@ internal class DelegatingEventStore(ISunLogEventStore inner) : ISunLogEventStore
     public virtual Task<PagedResult<LogEvent>> QueryEventsAsync(EventQuery query, CancellationToken ct = default) => inner.QueryEventsAsync(query, ct);
     public virtual Task<LogEvent?> GetEventAsync(string eventId, CancellationToken ct = default) => inner.GetEventAsync(eventId, ct);
     public virtual Task<List<HistogramBucket>> GetHistogramAsync(HistogramQuery query, CancellationToken ct = default) => inner.GetHistogramAsync(query, ct);
-    public virtual Task<(long Total24h, long Errors24h, long Users24h)> GetRecentMetricsAsync(string? projectId, int hours = 24, CancellationToken ct = default) => inner.GetRecentMetricsAsync(projectId, hours, ct);
     public virtual Task<long> PurgeOlderThanAsync(DateTimeOffset cutoffUtc, string? projectId = null, CancellationToken ct = default) => inner.PurgeOlderThanAsync(cutoffUtc, projectId, ct);
+    public virtual Task<(long Total, long Errors, long Users)> GetMetricsInRangeAsync(string? projectId, IReadOnlyCollection<string>? allowedProjectIds, DateTimeOffset fromUtc, DateTimeOffset toUtc, string? environment = null, CancellationToken ct = default) => inner.GetMetricsInRangeAsync(projectId, allowedProjectIds, fromUtc, toUtc, environment, ct);
+    public virtual Task<List<ServiceHotspotItem>> GetServiceHotspotsAsync(string? projectId, IReadOnlyCollection<string>? allowedProjectIds, DateTimeOffset fromUtc, DateTimeOffset toUtc, string? environment = null, int limit = 10, CancellationToken ct = default) => inner.GetServiceHotspotsAsync(projectId, allowedProjectIds, fromUtc, toUtc, environment, limit, ct);
+    public virtual Task<List<LogEvent>> GetSurroundingEventsAsync(LogEvent anchor, int windowSeconds = 30, int halfLimit = 20, CancellationToken ct = default) => inner.GetSurroundingEventsAsync(anchor, windowSeconds, halfLimit, ct);
+    public virtual Task<List<string>> GetDistinctEnvironmentsAsync(string? projectId, IReadOnlyCollection<string>? allowedProjectIds, CancellationToken ct = default) => inner.GetDistinctEnvironmentsAsync(projectId, allowedProjectIds, ct);
 }

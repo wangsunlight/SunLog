@@ -25,23 +25,41 @@ public interface ISunLogMetadataStore
     Task<StackUpsertResult?> UpsertStackOccurrenceAsync(StackOccurrenceUpdate update, CancellationToken ct = default);
     Task<PagedResult<IssueStack>> QueryStacksAsync(StackQuery query, CancellationToken ct = default);
     Task<IssueStack?> GetStackAsync(string stackId, CancellationToken ct = default);
-    Task<IssueStack?> GetStackByHashAsync(string projectId, string stackHash, CancellationToken ct = default);
-    Task UpdateStackStatusAsync(string stackId, IssueStatus status, string? fixedInRelease = null, CancellationToken ct = default);
-    Task<(long OpenCount, long RegressedCount)> GetIssueCountsAsync(string? projectId, CancellationToken ct = default);
-    async Task<(long OpenCount, long RegressedCount)> GetIssueCountsForProjectsAsync(
-        IReadOnlyCollection<string> projectIds,
+    Task UpdateStackStatusAsync(
+        string stackId,
+        IssueStatus status,
+        DateTimeOffset? snoozeUntil = null,
+        CancellationToken ct = default);
+
+    // Issue activity timeline & comments
+    Task<IssueActivity> AddIssueActivityAsync(IssueActivity activity, CancellationToken ct = default) => Task.FromResult(activity);
+    Task<List<IssueActivity>> GetIssueActivitiesAsync(string issueId, int limit = 100, CancellationToken ct = default)
+        => Task.FromResult(new List<IssueActivity>());
+    Task<IssueActivity?> GetIssueActivityByIdAsync(string activityId, CancellationToken ct = default)
+        => Task.FromResult<IssueActivity?>(null);
+    Task<bool> DeleteIssueActivityAsync(string activityId, CancellationToken ct = default) => Task.FromResult(false);
+
+    // Saved log search views
+    Task<List<SavedLogView>> GetSavedViewsAsync(
+        string userId,
+        string? projectId,
+        IReadOnlyCollection<string>? allowedProjectIds,
         CancellationToken ct = default)
-    {
-        if (projectIds.Count == 0) return (0, 0);
-        long open = 0, reg = 0;
-        foreach (var pid in projectIds.Distinct(StringComparer.OrdinalIgnoreCase))
-        {
-            var (o, r) = await GetIssueCountsAsync(pid, ct);
-            open += o;
-            reg += r;
-        }
-        return (open, reg);
-    }
+        => Task.FromResult(new List<SavedLogView>());
+    Task<SavedLogView?> GetSavedViewByIdAsync(string viewId, CancellationToken ct = default) => Task.FromResult<SavedLogView?>(null);
+    Task<SavedLogView> UpsertSavedViewAsync(SavedLogView view, CancellationToken ct = default) => Task.FromResult(view);
+    Task<bool> DeleteSavedViewAsync(string viewId, CancellationToken ct = default) => Task.FromResult(false);
+
+    // Security & governance audit logs
+    Task RecordAuditLogAsync(AuditLogRecord record, CancellationToken ct = default) => Task.CompletedTask;
+    Task<PagedResult<AuditLogRecord>> QueryAuditLogsAsync(AuditLogQuery query, CancellationToken ct = default)
+        => Task.FromResult(new PagedResult<AuditLogRecord>([], 0, query.Page, query.PageSize));
+    Task<long> PurgeAuditLogsOlderThanAsync(DateTimeOffset cutoffUtc, CancellationToken ct = default) => Task.FromResult(0L);
+    Task<long> GetOpenIssueCountAsync(
+        string? projectId,
+        IReadOnlyCollection<string>? allowedProjectIds = null,
+        string? environment = null,
+        CancellationToken ct = default);
 
     // Persistent system settings (e.g. generated CSPRNG token signing secret)
     Task<string?> GetSettingAsync(string key, CancellationToken ct = default) => Task.FromResult<string?>(null);
@@ -56,9 +74,14 @@ public interface ISunLogMetadataStore
     Task<long> PurgeStackEventsOlderThanAsync(DateTimeOffset cutoffUtc, string? projectId = null, CancellationToken ct = default) => Task.FromResult(0L);
 
     Task<List<AlertRule>> GetAlertRulesAsync(string? projectId = null, CancellationToken ct = default);
+    Task<AlertRule?> GetAlertRuleByIdAsync(string ruleId, CancellationToken ct = default) => Task.FromResult<AlertRule?>(null);
     Task UpsertAlertRuleAsync(AlertRule rule, CancellationToken ct = default);
     Task DeleteAlertRuleAsync(string ruleId, CancellationToken ct = default);
     Task MarkAlertTriggeredAsync(string ruleId, DateTimeOffset triggeredAt, CancellationToken ct = default);
+    Task RecordAlertDeliveryAsync(AlertDeliveryRecord record, CancellationToken ct = default) => Task.CompletedTask;
+    Task<PagedResult<AlertDeliveryRecord>> QueryAlertDeliveriesAsync(AlertDeliveryQuery query, CancellationToken ct = default)
+        => Task.FromResult(new PagedResult<AlertDeliveryRecord>([], 0, query.Page, query.PageSize));
+    Task<long> PurgeAlertDeliveriesOlderThanAsync(DateTimeOffset cutoffUtc, CancellationToken ct = default) => Task.FromResult(0L);
 
     // User & RBAC management
     Task<List<UserAccount>> GetUsersAsync(CancellationToken ct = default);
@@ -84,6 +107,8 @@ public interface ISunLogMetadataStore
 public interface ISunLogEventStore
 {
     string ProviderName { get; }
+    /// <summary>Stable non-secret fingerprint of the underlying event storage target (used to isolate WAL segments).</summary>
+    string TargetFingerprint => ProviderName;
     Task InitializeAsync(CancellationToken ct = default);
     Task<bool> PingAsync(CancellationToken ct = default) => Task.FromResult(true);
 
@@ -103,22 +128,37 @@ public interface ISunLogEventStore
     Task<PagedResult<LogEvent>> QueryEventsAsync(EventQuery query, CancellationToken ct = default);
     Task<LogEvent?> GetEventAsync(string eventId, CancellationToken ct = default);
     Task<List<HistogramBucket>> GetHistogramAsync(HistogramQuery query, CancellationToken ct = default);
-    Task<(long Total24h, long Errors24h, long Users24h)> GetRecentMetricsAsync(string? projectId, int hours = 24, CancellationToken ct = default);
-    async Task<(long Total24h, long Errors24h, long Users24h)> GetRecentMetricsForProjectsAsync(
-        IReadOnlyCollection<string> projectIds,
-        int hours = 24,
-        CancellationToken ct = default)
-    {
-        if (projectIds.Count == 0) return (0, 0, 0);
-        long total = 0, err = 0, users = 0;
-        foreach (var pid in projectIds.Distinct(StringComparer.OrdinalIgnoreCase))
-        {
-            var (t, e, u) = await GetRecentMetricsAsync(pid, hours, ct);
-            total += t;
-            err += e;
-            users += u;
-        }
-        return (total, err, users);
-    }
     Task<long> PurgeOlderThanAsync(DateTimeOffset cutoffUtc, string? projectId = null, CancellationToken ct = default);
+
+    Task<(long Total, long Errors, long Users)> GetMetricsInRangeAsync(
+        string? projectId,
+        IReadOnlyCollection<string>? allowedProjectIds,
+        DateTimeOffset fromUtc,
+        DateTimeOffset toUtc,
+        string? environment = null,
+        CancellationToken ct = default)
+        => Task.FromResult((0L, 0L, 0L));
+
+    Task<List<ServiceHotspotItem>> GetServiceHotspotsAsync(
+        string? projectId,
+        IReadOnlyCollection<string>? allowedProjectIds,
+        DateTimeOffset fromUtc,
+        DateTimeOffset toUtc,
+        string? environment = null,
+        int limit = 10,
+        CancellationToken ct = default)
+        => Task.FromResult(new List<ServiceHotspotItem>());
+
+    Task<List<LogEvent>> GetSurroundingEventsAsync(
+        LogEvent anchor,
+        int windowSeconds = 30,
+        int halfLimit = 20,
+        CancellationToken ct = default)
+        => Task.FromResult(new List<LogEvent> { anchor });
+
+    Task<List<string>> GetDistinctEnvironmentsAsync(
+        string? projectId,
+        IReadOnlyCollection<string>? allowedProjectIds,
+        CancellationToken ct = default)
+        => Task.FromResult(new List<string>());
 }

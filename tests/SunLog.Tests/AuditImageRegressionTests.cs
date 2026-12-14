@@ -199,15 +199,15 @@ public sealed class AuditImageRegressionTests
             var stackB = new IssueStack { Id = "stk-b", ProjectId = "proj-b", StackHash = "hash-b", Title = "Err B", ServiceName = "svc-b" };
 
             // Project A triggers the global "*" spike rule
-            await engine.EvaluateAsync([new StackUpsertResult(stackA, false, false)]);
+            await engine.EvaluateAsync([new StackUpsertResult(stackA, false)]);
             // Project B spikes immediately afterwards -> MUST NOT be suppressed by Project A's cooldown!
-            await engine.EvaluateAsync([new StackUpsertResult(stackB, false, false)]);
+            await engine.EvaluateAsync([new StackUpsertResult(stackB, false)]);
             await Task.Delay(150);
 
             Assert.Equal(2, Volatile.Read(ref hits));
 
             // Project A spiking again within cooldown IS suppressed
-            await engine.EvaluateAsync([new StackUpsertResult(stackA, false, false)]);
+            await engine.EvaluateAsync([new StackUpsertResult(stackA, false)]);
             await Task.Delay(100);
             Assert.Equal(2, Volatile.Read(ref hits));
         }
@@ -279,7 +279,7 @@ public sealed class AuditImageRegressionTests
                 Assert.True(found!.TotalCount >= 1, $"Expected SQLite search to match keyword '{kw}'");
             }
 
-            // 3. P1-7 & P1-8 & P1-12: Missing status {}, invalid status 99, MCP invalid status, and SemVer backfill
+            // 3. Missing status {}, invalid status 99, MCP invalid status, and Fixed status stability
             var now = DateTimeOffset.UtcNow;
             await IngestJsonAsync(proj.ApiKey, new[]
             {
@@ -290,17 +290,16 @@ public sealed class AuditImageRegressionTests
                     level = "error",
                     eventType = "error",
                     serviceName = "ver-svc",
-                    release = "2.0.0",
                     exceptionType = "System.InvalidOperationException",
-                    message = "Versioned failure check"
+                    message = "Status validation check"
                 }
             });
             await pipeline.FlushNowAsync();
 
             var issue = Assert.Single((await http.GetFromJsonAsync<PagedResult<IssueStack>>($"/api/issues?projectId={proj.Id}&serviceName=ver-svc", SunLogJson.Default))!.Items);
 
-            // Mark Fixed in 2.0.0
-            var fixedResp = await http.PatchAsJsonAsync($"/api/issues/{issue.Id}/status", new { status = "fixed", fixedInRelease = "2.0.0" });
+            // Mark Fixed directly without any release version
+            var fixedResp = await http.PatchAsJsonAsync($"/api/issues/{issue.Id}/status", new { status = "fixed" });
             Assert.Equal(HttpStatusCode.OK, fixedResp.StatusCode);
 
             // Missing status {} MUST return 400 and NOT reopen the fixed issue!
@@ -333,44 +332,24 @@ public sealed class AuditImageRegressionTests
             var stillFixed = Assert.Single((await http.GetFromJsonAsync<PagedResult<IssueStack>>($"/api/issues?projectId={proj.Id}&serviceName=ver-svc", SunLogJson.Default))!.Items);
             Assert.Equal(IssueStatus.Fixed, stillFixed.Status);
 
-            // P1-8: Backfilling older release 1.9.0 MUST NOT regress fixed 2.0.0 issue!
+            // Subsequent occurrence increments count while preserving Fixed status (no regression transition)
             await IngestJsonAsync(proj.ApiKey, new[]
             {
                 new
                 {
-                    id = "ver-ev-old",
-                    timestamp = now.AddMinutes(-30),
-                    level = "error",
-                    eventType = "error",
-                    serviceName = "ver-svc",
-                    release = "1.9.0",
-                    exceptionType = "System.InvalidOperationException",
-                    message = "Versioned failure check"
-                }
-            });
-            await pipeline.FlushNowAsync();
-            var afterOldBackfill = Assert.Single((await http.GetFromJsonAsync<PagedResult<IssueStack>>($"/api/issues?projectId={proj.Id}&serviceName=ver-svc", SunLogJson.Default))!.Items);
-            Assert.Equal(IssueStatus.Fixed, afterOldBackfill.Status);
-            Assert.Equal("2.0.0", afterOldBackfill.LastRelease);
-
-            // Newer release 2.0.1 DOES trigger Regressed!
-            await IngestJsonAsync(proj.ApiKey, new[]
-            {
-                new
-                {
-                    id = "ver-ev-new",
+                    id = "ver-ev-next",
                     timestamp = now.AddMinutes(1),
                     level = "error",
                     eventType = "error",
                     serviceName = "ver-svc",
-                    release = "2.0.1",
                     exceptionType = "System.InvalidOperationException",
-                    message = "Versioned failure check"
+                    message = "Status validation check"
                 }
             });
             await pipeline.FlushNowAsync();
-            var afterNewRelease = Assert.Single((await http.GetFromJsonAsync<PagedResult<IssueStack>>($"/api/issues?projectId={proj.Id}&serviceName=ver-svc", SunLogJson.Default))!.Items);
-            Assert.Equal(IssueStatus.Regressed, afterNewRelease.Status);
+            var afterNext = Assert.Single((await http.GetFromJsonAsync<PagedResult<IssueStack>>($"/api/issues?projectId={proj.Id}&serviceName=ver-svc", SunLogJson.Default))!.Items);
+            Assert.Equal(IssueStatus.Fixed, afterNext.Status);
+            Assert.Equal(2, afterNext.TotalOccurrences);
 
             // 4. P1-10 (Export 251 > 200) & P1-13 (Trace timeline 115 > 100)
             var bulkProj = await (await http.PostAsJsonAsync("/api/projects", new { name = "大批量导出与链路测试" }))

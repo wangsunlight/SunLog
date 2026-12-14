@@ -23,7 +23,7 @@
 
 ## ✨ Why SunLog?
 
-Traditional self-hosted error tracking stacks require Elasticsearch, Redis, Kafka, and 8GB+ RAM just to boot. **SunLog** packs full-stack error tracking, structured log search, SourceMap symbolication, alerting, RBAC, and an MCP server into **a single lightweight .NET 10 + Vue 3 container** that starts zero-config on SQLite and scales cleanly to PostgreSQL, MySQL, ClickHouse, or Apache Doris without changing a single line of application code:
+Traditional self-hosted error tracking stacks require Elasticsearch, Redis, Kafka, and 8GB+ RAM just to boot. **SunLog** packs full-stack error tracking, structured log search, alerting, RBAC, and an MCP server into **a single lightweight .NET 10 + Vue 3 container** that starts zero-config on SQLite and scales cleanly to PostgreSQL, MySQL, ClickHouse, or Apache Doris without changing a single line of application code:
 
 - **Single-Container Developer Console**: Embedded Vue 3 + **shadcn-vue** (Reka UI + Tailwind CSS v4) + ECharts console (Crisp Light default + Linear Obsidian Dark instant switch) with a monospace **Raw Logs** terminal stream (`tail -f` style + SSE Live Tail) and structured table view.
 - **Built-in User System & Project-Scoped RBAC**: Enabled by default with PBKDF2-SHA256 password hashing, HMAC-SHA256 stateless sessions, 3 roles (`Admin` / `Developer` / `Viewer`), and SQL-enforced per-project access control across both Console APIs and `/mcp`.
@@ -33,8 +33,8 @@ Traditional self-hosted error tracking stacks require Elasticsearch, Redis, Kafk
   - **PostgreSQL 15+**: Npgsql Binary `COPY` + `JSONB` + `GIN` full-text index.
   - **ClickHouse**: `ReplacingMergeTree` daily partitions + `FINAL` batch-scoped dedup + BloomFilter + `ClickHouseBulkCopy`.
   - **Apache Doris**: `UNIQUE KEY` Merge-on-Write + native HTTP Stream Load (handles FE→BE 307 redirect) + Inverted Index + MySQL protocol queries.
-- **Smart Issue Stacking & Frontend SourceMap v3 Symbolication**: Normalizes C# `async` state-machine frames (`<Method>d__14.MoveNext()`), GUIDs, IDs, URL query strings, and V8 JS frames (`new Foo`, `[as alias]`), symbolicates minified browser bundles back to `.vue`/`.ts` files and source snippets **before fingerprinting**, and tracks automatic **Fixed → Regressed** detection.
-- **Resilient Non-Blocking Ingestion Pipeline**: Bounded lock-free channel + scoped Disk WAL with poison-row quarantine + micro-batching + Gzip ingestion + tail-based sampling + pre-storage **PII & Secret Scrubbing** (JWT, Bearer/Basic auth, OpenAI/Stripe/GitHub/AWS keys, DB passwords, URL query secrets).
+- **Smart Issue Stacking**: Normalizes C# `async` state-machine frames (`<Method>d__14.MoveNext()`), GUIDs, IDs, URL query strings, and V8/Firefox/Safari JS frames so duplicate errors collapse into a single actionable Issue.
+- **Resilient Non-Blocking Ingestion Pipeline**: Bounded lock-free channel + scoped Disk WAL with poison-row quarantine + micro-batching + Gzip ingestion + tail-based sampling.
 - **Zero-Dependency Native SDKs + Open Standards**:
   - `.NET` (`SunLog.Sdk` + `SunLog.Sdk.AspNetCore`, zero third-party NuGet dependencies).
   - `Browser / Vue 3` (`@sunlog/browser`, zero runtime dependencies, bounded offline queue + chunked `sendBeacon` flush).
@@ -49,24 +49,24 @@ Traditional self-hosted error tracking stacks require Elasticsearch, Redis, Kafk
   <tr>
     <td width="50%">
       <strong>Overview Dashboard · Linear Obsidian Dark</strong><br/>
-      <sub>24h ECharts area/bar telemetry, service hotspots, and Top Issues with regression badges</sub>
+      <sub>24h ECharts area/bar telemetry, service hotspots, and Top Issues</sub>
       <img src="./docs/screenshots/overview-dark.png" alt="SunLog Overview Dashboard Dark Theme" width="100%" />
     </td>
     <td width="50%">
-      <strong>Issues &amp; Vue 3 SourceMap v3 Symbolication</strong><br/>
-      <sub>Minified bundle frames restored to original <code>CheckoutView.vue:6</code> with code context &amp; breadcrumbs</sub>
-      <img src="./docs/screenshots/issues-detail.png" alt="SunLog Issues and SourceMap Symbolication" width="100%" />
+      <strong>Issues &amp; Structured Stack Traces</strong><br/>
+      <sub>Structured stack frames, HTTP request context, breadcrumbs, and trace waterfall</sub>
+      <img src="./docs/screenshots/issues-detail.png" alt="SunLog Issues Detail" width="100%" />
     </td>
   </tr>
   <tr>
     <td width="50%">
-      <strong>Monospace Raw Logs Stream &amp; PII Scrubbing</strong><br/>
-      <sub><code>tail -f</code> terminal stream, Live Tail SSE, automatic <code>[REDACTED]</code> secret masking, and TraceId pills</sub>
+      <strong>Monospace Raw Logs Stream &amp; Live Tail</strong><br/>
+      <sub><code>tail -f</code> terminal stream, Live Tail SSE, saved search views, and TraceId pills</sub>
       <img src="./docs/screenshots/logs-raw.png" alt="SunLog Raw Logs Stream" width="100%" />
     </td>
     <td width="50%">
       <strong>Multi-Project Management &amp; Personal MCP Credentials</strong><br/>
-      <sub>Independent retention policies, API key rotation, SourceMap registry, and ready-to-paste IDE MCP config</sub>
+      <sub>Independent retention policies, API key rotation, and ready-to-paste IDE MCP config</sub>
       <img src="./docs/screenshots/mcp-token.png" alt="SunLog Personal MCP Credentials Dialog" width="100%" />
     </td>
   </tr>
@@ -93,11 +93,11 @@ flowchart LR
 
     subgraph Server["SunLog Server (.NET 10 Single Container)"]
         ING["Ingestion API\n(Per-Key/IP Rate Limit + Gzip)"]
-        PIPE["Ingestion Pipeline\n(Channel + Disk WAL + PII Scrubber\n+ SourceMap + Fingerprint)"]
+        PIPE["Ingestion Pipeline\n(Channel + Disk WAL + Fingerprint)"]
         ALERT["Alert Engine\n(SSRF Guard + Cooldown)"]
         TAIL["SSE Live Tail Hub"]
         UI["Embedded Vue 3 Console"]
-        MCP["Streamable HTTP /mcp\n(RBAC + 6 Tools)"]
+        MCP["Streamable HTTP /mcp\n(RBAC + 10 Tools)"]
     end
 
     subgraph Storage["Pluggable Storage"]
@@ -181,16 +181,7 @@ app.use(SunLogVuePlugin, {
 app.mount('#app');
 ```
 
-### 3. Frontend SourceMap v3 CI Upload
-
-```bash
-curl -X POST "http://localhost:5100/api/v1/sourcemaps?release=1.0.0&fileName=app.9f3a2c.js.map" \
-  -H "X-SunLog-Key: <your-project-api-key>" \
-  -H "Content-Type: application/json" \
-  --data-binary @dist/assets/app.9f3a2c.js.map
-```
-
-### 4. Serilog / Seq CLEF & OpenTelemetry OTLP
+### 3. Serilog / Seq CLEF & OpenTelemetry OTLP
 
 - **Serilog / Seq**: Point `WriteTo.Seq("http://localhost:5100", apiKey: "...")` → natively handled at `POST /api/events/raw`.
 - **OpenTelemetry OTLP**: Point your OTLP HTTP/JSON log exporter to `POST http://localhost:5100/v1/logs` with header `X-SunLog-Key`.
@@ -217,16 +208,20 @@ Connect Cursor, Claude Code, or Antigravity directly to your self-hosted SunLog 
 
 > Create, rotate, or revoke your personal MCP credential (`sl_mcp_...`) from the top-right account menu (**MCP 个人凭证** → `POST /api/auth/mcp-token`). Personal tokens are stored as SHA-256 hashes, restricted strictly to `/mcp`, and automatically inherit the user's RBAC role and project scope.
 
-### Available MCP Tools (6)
+### Available MCP Tools (10)
 
 | Tool | Description |
 | :--- | :--- |
 | `list_projects` | List projects accessible to the caller (returns metadata; never exposes ingestion API keys). |
-| `list_issues` | Query aggregated error issues with project, status (`Open`/`Fixed`/`Ignored`/`Regressed`), service, and keyword filters. |
-| `get_issue_detail` | Fetch full SourceMap-symbolicated stack traces, HTTP context, breadcrumbs, and correlated trace events. |
-| `search_logs` | Full-text search logs by keyword, project, service, `traceId`, and `minLevel`. |
+| `get_dashboard_summary` | Fetch health snapshot (event volume, error rate, PoP delta, open issues, top service hotspots & issues) by project/environment/window. |
+| `list_issues` | Query aggregated error issues with project, environment, status (`Open`/`Fixed`/`Ignored`), `activeOnly`, service, keyword filters, and `affected_users` sorting. |
+| `get_issue_detail` | Fetch full stack traces, HTTP context, breadcrumbs, correlated trace events, and team/AI investigation timeline notes. |
+| `search_logs` | Full-text search logs by keyword, project, environment, service, `eventType`, `userId`, `release`, `minDurationMs`, `fromUtc`/`toUtc`, `traceId`, and `minLevel`. |
+| `get_surrounding_logs` | Retrieve chronological logs from the same service within ±N seconds around an anchor `eventId`. |
 | `get_trace_timeline` | Retrieve a chronological cross-service/frontend distributed trace timeline by `traceId`. |
-| `resolve_issue` | Update issue lifecycle status (`Open`/`Fixed`/`Ignored`) and optional `fixedInRelease` for regression tracking *(Developer/Admin only)*. |
+| `list_alerts` | List accessible alert rules and recent delivery history (never exposes webhook URLs or signing secrets). |
+| `resolve_issue` | Update issue lifecycle status (`Open`/`Fixed`/`Ignored`) and optional timed snooze (`snoozeHours`) *(Developer/Admin only)*. |
+| `add_issue_comment` | Write AI root-cause analysis, troubleshooting notes, and fix commit / PR references directly back to an issue's activity timeline *(Developer/Admin only)*. |
 
 ---
 
@@ -242,10 +237,12 @@ Connect Cursor, Claude Code, or Antigravity directly to your self-hosted SunLog 
 | `SUNLOG_ADMIN_PASSWORD` | `admin123` | Initial seeded `admin` password on first boot. |
 | `SUNLOG_TOKEN_SECRET` | *(auto-persisted)* | Fixed HMAC-SHA256 signing secret for multi-replica deployments. |
 | `SUNLOG_REQUIRE_API_KEY` | `false` | Set `true` in production to reject anonymous ingestion without `X-SunLog-Key`. |
-| `SUNLOG_CORS_ORIGINS` | *(empty)* | Comma-separated browser origins allowed for `@sunlog/browser` ingestion. |
+| `SUNLOG_CORS_ORIGINS` | *(empty)* | Comma-separated cross-origin Console/API origins allowed with credentials (ingestion endpoints accept browser telemetry via `X-SunLog-Key`). |
 | `SUNLOG_TRUSTED_PROXIES` | *(empty)* | Comma-separated reverse-proxy IPs/CIDRs for `X-Forwarded-For` rate limiting & secure cookies. |
 | `SUNLOG_ALLOW_PRIVATE_WEBHOOKS` | `false` | Blocks private/loopback/IPv6-mapped SSRF webhook targets by default; set `true` only if alerting internal receivers. |
-| `SUNLOG_SOURCEMAP_DIR` | `data/sourcemaps` | Persistent directory for uploaded SourceMap `.map` artifacts. |
+| `SUNLOG_PUBLIC_BASE_URL` | *(empty)* | Public console URL (e.g. `https://log.company.com`) embedded as clickable issue deep links inside outbound alert notifications (also configurable in System Settings). |
+| `SUNLOG_METRICS_TOKEN` | *(empty)* | Optional static Bearer token allowing Prometheus scrapers to fetch `GET /metrics` without an admin session. |
+| `SUNLOG_ALLOW_ANONYMOUS_METRICS` | `false` | Set `true` only on isolated private networks to allow unauthenticated `GET /metrics` scraping. |
 | `SUNLOG_DISABLE_AUTH` | `false` | Disables console auth — **use only in isolated local development**. |
 
 ---
@@ -256,7 +253,7 @@ Measured locally via `dotnet run --project benchmarks/SunLog.Bench -c Release --
 
 | Metric | Measured Result |
 | :--- | :--- |
-| **PII Scrubbing + Smart Stack Fingerprinting** | **171,514 events/sec** (58 ms / 10k events) |
+| **Smart Stack Fingerprinting** | **171,514+ events/sec** |
 | **SQLite WAL + FTS5 Trigram Batch Write** | **33,328 events/sec** (300 ms / 10k events) |
 | **24h Time-Series Histogram Aggregation** | **6.26 ms** (25 buckets) |
 | **Process Working Set Memory** | **84.3 MB** |

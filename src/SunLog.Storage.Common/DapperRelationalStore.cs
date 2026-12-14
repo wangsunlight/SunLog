@@ -69,8 +69,6 @@ public abstract partial class DapperRelationalStore(string providerName)
                 await db.ExecuteAsync(Command(SchemaSql, ct));
             }
 
-            await EnsureStackEventsTimestampColumnAsync(db, ct);
-
             if (await db.ExecuteScalarAsync<long>(Command("SELECT COUNT(*) FROM sunlog_projects", ct)) == 0)
             {
                 await SaveProjectAsync(db, new ProjectInfo
@@ -107,14 +105,14 @@ public abstract partial class DapperRelationalStore(string providerName)
     private async Task<ProjectInfo> SaveProjectAsync(DbConnection db, ProjectInfo project, CancellationToken ct)
     {
         var sql = $"""
-            INSERT INTO sunlog_projects (id, name, slug, platform, api_key, retention_days, created_at)
-            VALUES (@Id, @Name, @Slug, @Platform, @ApiKey, @RetentionDays, @CreatedAt)
-            {OnConflict("id", "name", "slug", "platform", "api_key", "retention_days")}
+            INSERT INTO sunlog_projects (id, name, slug, platform, api_key, retention_days, daily_event_quota, created_at)
+            VALUES (@Id, @Name, @Slug, @Platform, @ApiKey, @RetentionDays, @DailyEventQuota, @CreatedAt)
+            {OnConflict("id", "name", "slug", "platform", "api_key", "retention_days", "daily_event_quota")}
             """;
         await db.ExecuteAsync(Command(sql, ct, new
         {
             project.Id, project.Name, project.Slug, project.Platform, project.ApiKey,
-            project.RetentionDays, CreatedAt = Time(project.CreatedAt)
+            project.RetentionDays, project.DailyEventQuota, CreatedAt = Time(project.CreatedAt)
         }));
         return project;
     }
@@ -131,7 +129,7 @@ public abstract partial class DapperRelationalStore(string providerName)
                     """, ct, args, tx));
             }
             var names = SettingColumns;
-            var esc = ProviderName == "mysql" ? "\\\\" : "\\";
+            var esc = StorageHelpers.LikeEscapeLiteral(ProviderName);
             await db.ExecuteAsync(Command(
                 $"DELETE FROM sunlog_settings WHERE {names.Key} LIKE @cdPattern ESCAPE '{esc}'",
                 ct, new { cdPattern = $"alert_cd:%:{EscapeLike(projectId)}:%" }, tx));
@@ -141,7 +139,10 @@ public abstract partial class DapperRelationalStore(string providerName)
                 "DELETE FROM sunlog_user_projects WHERE project_id = @projectId",
                 "DELETE FROM sunlog_stack_events WHERE project_id = @projectId",
                 "DELETE FROM sunlog_stack_users WHERE stack_id IN (SELECT id FROM sunlog_issue_stacks WHERE project_id = @projectId)",
+                "DELETE FROM sunlog_issue_activities WHERE project_id = @projectId",
                 "DELETE FROM sunlog_issue_stacks WHERE project_id = @projectId",
+                "DELETE FROM sunlog_saved_views WHERE project_id = @projectId",
+                "DELETE FROM sunlog_alert_deliveries WHERE project_id = @projectId",
                 "DELETE FROM sunlog_alert_rules WHERE project_id = @projectId",
                 "DELETE FROM sunlog_events WHERE project_id = @projectId",
                 "DELETE FROM sunlog_projects WHERE id = @projectId"
@@ -207,26 +208,10 @@ public abstract partial class DapperRelationalStore(string providerName)
     {
         if (string.IsNullOrEmpty(prefix)) return Task.CompletedTask;
         var names = SettingColumns;
-        var esc = ProviderName == "mysql" ? "\\\\" : "\\";
+        var esc = StorageHelpers.LikeEscapeLiteral(ProviderName);
         return ExecuteWriteAsync(
             $"DELETE FROM sunlog_settings WHERE {names.Key} LIKE @pattern ESCAPE '{esc}'",
             new { pattern = $"{EscapeLike(prefix)}%" }, ct);
-    }
-
-    private async Task EnsureStackEventsTimestampColumnAsync(DbConnection db, CancellationToken ct)
-    {
-        // Idempotently add created_at_ms to pre-existing sunlog_stack_events tables so TTL purge works on upgraded DBs
-        try
-        {
-            var ddl = ProviderName == "sqlite"
-                ? "ALTER TABLE sunlog_stack_events ADD COLUMN created_at_ms INTEGER NOT NULL DEFAULT 0"
-                : "ALTER TABLE sunlog_stack_events ADD COLUMN created_at_ms BIGINT NOT NULL DEFAULT 0";
-            await db.ExecuteAsync(Command(ddl, ct));
-        }
-        catch
-        {
-            // Column already exists
-        }
     }
 
     public async Task<List<AlertRule>> GetAlertRulesAsync(string? projectId = null, CancellationToken ct = default)
@@ -237,18 +222,26 @@ public abstract partial class DapperRelationalStore(string providerName)
             $"SELECT * FROM sunlog_alert_rules {where} ORDER BY name", ct, new { projectId }))).AsList();
     }
 
+    public async Task<AlertRule?> GetAlertRuleByIdAsync(string ruleId, CancellationToken ct = default)
+    {
+        await using var db = await OpenAsync(ct);
+        return await db.QuerySingleOrDefaultAsync<AlertRule>(Command(
+            "SELECT * FROM sunlog_alert_rules WHERE id = @ruleId", ct, new { ruleId }));
+    }
+
     public Task UpsertAlertRuleAsync(AlertRule rule, CancellationToken ct = default)
         => ExecuteWriteAsync($"""
             INSERT INTO sunlog_alert_rules (id, project_id, name, trigger_type, window_minutes, threshold,
-                cooldown_minutes, channel_type, webhook_url, enabled, last_triggered_at)
+                cooldown_minutes, channel_type, webhook_url, webhook_secret, environment, min_level, service_name, enabled, last_triggered_at)
             VALUES (@Id, @ProjectId, @Name, @TriggerType, @WindowMinutes, @Threshold,
-                @CooldownMinutes, @ChannelType, @WebhookUrl, @Enabled, @LastTriggeredAt)
+                @CooldownMinutes, @ChannelType, @WebhookUrl, @WebhookSecret, @Environment, @MinLevel, @ServiceName, @Enabled, @LastTriggeredAt)
             {OnConflict("id", "project_id", "name", "trigger_type", "window_minutes", "threshold",
-                "cooldown_minutes", "channel_type", "webhook_url", "enabled")}
+                "cooldown_minutes", "channel_type", "webhook_url", "webhook_secret", "environment", "min_level", "service_name", "enabled")}
             """, new
             {
                 rule.Id, rule.ProjectId, rule.Name, rule.TriggerType, rule.WindowMinutes, rule.Threshold,
-                rule.CooldownMinutes, rule.ChannelType, rule.WebhookUrl, rule.Enabled, LastTriggeredAt = Time(rule.LastTriggeredAt)
+                rule.CooldownMinutes, rule.ChannelType, rule.WebhookUrl, rule.WebhookSecret,
+                rule.Environment, rule.MinLevel, rule.ServiceName, rule.Enabled, LastTriggeredAt = Time(rule.LastTriggeredAt)
             }, ct);
 
     public Task DeleteAlertRuleAsync(string ruleId, CancellationToken ct = default)
@@ -257,4 +250,164 @@ public abstract partial class DapperRelationalStore(string providerName)
     public Task MarkAlertTriggeredAsync(string ruleId, DateTimeOffset triggeredAt, CancellationToken ct = default)
         => ExecuteWriteAsync("UPDATE sunlog_alert_rules SET last_triggered_at = @at WHERE id = @ruleId",
             new { at = Time(triggeredAt), ruleId }, ct);
+
+    public Task RecordAlertDeliveryAsync(AlertDeliveryRecord record, CancellationToken ct = default)
+        => ExecuteWriteAsync("""
+            INSERT INTO sunlog_alert_deliveries (
+                id, rule_id, rule_name, project_id, issue_id, issue_title, channel_type,
+                trigger_reason, success, status_code, message, sent_at, sent_at_ms)
+            VALUES (
+                @Id, @RuleId, @RuleName, @ProjectId, @IssueId, @IssueTitle, @ChannelType,
+                @TriggerReason, @Success, @StatusCode, @Message, @SentAt, @SentAtMs)
+            """, new
+            {
+                record.Id,
+                record.RuleId,
+                RuleName = Limit(record.RuleName, 128),
+                record.ProjectId,
+                record.IssueId,
+                IssueTitle = Limit(record.IssueTitle, 512),
+                record.ChannelType,
+                TriggerReason = Limit(record.TriggerReason, 256),
+                record.Success,
+                record.StatusCode,
+                Message = Limit(record.Message, 512),
+                SentAt = Time(record.SentAt),
+                SentAtMs = record.SentAt.ToUnixTimeMilliseconds()
+            }, ct);
+
+    public async Task<PagedResult<AlertDeliveryRecord>> QueryAlertDeliveriesAsync(AlertDeliveryQuery query, CancellationToken ct = default)
+    {
+        var page = Math.Max(1, query.Page);
+        var size = Math.Clamp(query.PageSize, 1, 100);
+        if (query.AllowedProjectIds is { Count: 0 }) return new([], 0, page, size);
+
+        var filter = new SqlFilter();
+        filter.Projects(query.ProjectId, query.AllowedProjectIds);
+        filter.Equal("rule_id", query.RuleId);
+        if (query.Success.HasValue)
+        {
+            var val = ProviderName == "postgres" ? (object)query.Success.Value : (query.Success.Value ? 1 : 0);
+            filter.Add($"success = {filter.Bind("success", val)}");
+        }
+
+        const string cols = "id, rule_id, rule_name, project_id, issue_id, issue_title, channel_type, trigger_reason, success, status_code, message, sent_at";
+        await using var db = await OpenAsync(ct);
+        return await ReadPageAsync<AlertDeliveryRecord>(db, cols, "sunlog_alert_deliveries", filter, "sent_at_ms DESC, id DESC", page, size, ct);
+    }
+
+    public Task<long> PurgeAlertDeliveriesOlderThanAsync(DateTimeOffset cutoffUtc, CancellationToken ct = default)
+        => WriteAsync(async db => (long)await db.ExecuteAsync(Command(
+            "DELETE FROM sunlog_alert_deliveries WHERE sent_at_ms < @cutoff",
+            ct, new { cutoff = cutoffUtc.ToUnixTimeMilliseconds() })), ct);
+
+    public async Task<List<SavedLogView>> GetSavedViewsAsync(
+        string userId,
+        string? projectId,
+        IReadOnlyCollection<string>? allowedProjectIds,
+        CancellationToken ct = default)
+    {
+        var f = new SqlFilter();
+        var sharedVal = ProviderName == "postgres" ? (object)true : 1;
+        f.Add($"(user_id = {f.Bind("uid", userId)} OR is_shared = {f.Bind("shared", sharedVal)})");
+
+        if (allowedProjectIds is not null)
+        {
+            if (allowedProjectIds.Count == 0)
+            {
+                f.Add("(project_id IS NULL OR project_id = '')");
+            }
+            else
+            {
+                var pids = allowedProjectIds.Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+                var placeholders = new List<string>(pids.Length);
+                for (var i = 0; i < pids.Length; i++)
+                    placeholders.Add(f.Bind($"ap{i}", pids[i]));
+                f.Add($"(project_id IS NULL OR project_id = '' OR project_id IN ({string.Join(',', placeholders)}))");
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(projectId))
+            f.Add($"(project_id IS NULL OR project_id = '' OR project_id = {f.Bind("pid", projectId.Trim())})");
+
+        const string cols = "id, user_id, project_id, name, query_json, is_shared, created_at";
+        await using var db = await OpenAsync(ct);
+        return (await db.QueryAsync<SavedLogView>(Command(
+            $"SELECT {cols} FROM sunlog_saved_views{f.Where} ORDER BY is_shared DESC, created_at_ms DESC LIMIT 100",
+            ct, f.Parameters))).AsList();
+    }
+
+    public async Task<SavedLogView?> GetSavedViewByIdAsync(string viewId, CancellationToken ct = default)
+    {
+        const string cols = "id, user_id, project_id, name, query_json, is_shared, created_at";
+        await using var db = await OpenAsync(ct);
+        return await db.QuerySingleOrDefaultAsync<SavedLogView>(Command(
+            $"SELECT {cols} FROM sunlog_saved_views WHERE id = @viewId", ct, new { viewId }));
+    }
+
+    public Task<SavedLogView> UpsertSavedViewAsync(SavedLogView view, CancellationToken ct = default)
+        => WriteAsync(async db =>
+        {
+            var sql = $"""
+                INSERT INTO sunlog_saved_views (id, user_id, project_id, name, query_json, is_shared, created_at, created_at_ms)
+                VALUES (@Id, @UserId, @ProjectId, @Name, @QueryJson, @IsShared, @CreatedAt, @CreatedAtMs)
+                {OnConflict("id", "project_id", "name", "query_json", "is_shared")}
+                """;
+            await db.ExecuteAsync(Command(sql, ct, new
+            {
+                view.Id,
+                view.UserId,
+                ProjectId = string.IsNullOrWhiteSpace(view.ProjectId) ? null : Limit(view.ProjectId.Trim(), 64),
+                Name = Limit(view.Name.Trim(), 128),
+                view.QueryJson,
+                view.IsShared,
+                CreatedAt = Time(view.CreatedAt),
+                CreatedAtMs = view.CreatedAt.ToUnixTimeMilliseconds()
+            }));
+            return view;
+        }, ct);
+
+    public Task<bool> DeleteSavedViewAsync(string viewId, CancellationToken ct = default)
+        => WriteAsync(async db => await db.ExecuteAsync(Command(
+            "DELETE FROM sunlog_saved_views WHERE id = @viewId", ct, new { viewId })) > 0, ct);
+
+    public Task RecordAuditLogAsync(AuditLogRecord record, CancellationToken ct = default)
+        => ExecuteWriteAsync("""
+            INSERT INTO sunlog_audit_logs (
+                id, actor_user_id, actor_username, action, target_type, target_id, project_id, summary, client_ip, created_at, created_at_ms)
+            VALUES (
+                @Id, @ActorUserId, @ActorUsername, @Action, @TargetType, @TargetId, @ProjectId, @Summary, @ClientIp, @CreatedAt, @CreatedAtMs)
+            """, new
+            {
+                record.Id,
+                record.ActorUserId,
+                ActorUsername = Limit(record.ActorUsername, 64),
+                Action = Limit(record.Action, 64),
+                TargetType = Limit(record.TargetType, 32),
+                TargetId = Limit(record.TargetId, 128),
+                ProjectId = Limit(record.ProjectId, 64),
+                Summary = Limit(record.Summary, 512),
+                ClientIp = Limit(record.ClientIp, 64),
+                CreatedAt = Time(record.CreatedAt),
+                CreatedAtMs = record.CreatedAt.ToUnixTimeMilliseconds()
+            }, ct);
+
+    public async Task<PagedResult<AuditLogRecord>> QueryAuditLogsAsync(AuditLogQuery query, CancellationToken ct = default)
+    {
+        var page = Math.Max(1, query.Page);
+        var size = Math.Clamp(query.PageSize, 1, 100);
+        var filter = new SqlFilter();
+        filter.Equal("action", query.Action);
+        filter.Equal("actor_username", query.ActorUsername);
+        filter.Equal("project_id", query.ProjectId);
+
+        const string cols = "id, actor_user_id, actor_username, action, target_type, target_id, project_id, summary, client_ip, created_at";
+        await using var db = await OpenAsync(ct);
+        return await ReadPageAsync<AuditLogRecord>(db, cols, "sunlog_audit_logs", filter, "created_at_ms DESC, id DESC", page, size, ct);
+    }
+
+    public Task<long> PurgeAuditLogsOlderThanAsync(DateTimeOffset cutoffUtc, CancellationToken ct = default)
+        => WriteAsync(async db => (long)await db.ExecuteAsync(Command(
+            "DELETE FROM sunlog_audit_logs WHERE created_at_ms < @cutoff",
+            ct, new { cutoff = cutoffUtc.ToUnixTimeMilliseconds() })), ct);
 }

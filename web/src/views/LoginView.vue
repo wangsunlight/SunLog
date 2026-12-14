@@ -5,6 +5,7 @@ import { api, type UserProfile } from '@/api';
 import { useTheme } from '@/composables/useTheme';
 import UiButton from '@/components/ui/UiButton.vue';
 import UiInput from '@/components/ui/UiInput.vue';
+import BrandLogo from '@/components/BrandLogo.vue';
 
 const emit = defineEmits<{
   (e: 'logged-in', payload: { user: UserProfile; usingDefaultPassword?: boolean }): void;
@@ -65,12 +66,7 @@ async function handleSubmit() {
       <div class="rounded-2xl border border-border bg-card p-8 shadow-xl shadow-black/[0.04] dark:shadow-black/40">
         <!-- Brand Header -->
         <div class="mb-7 text-center">
-          <div class="mx-auto mb-3.5 flex h-11 w-11 items-center justify-center rounded-xl border border-primary/20 bg-primary/10">
-            <svg viewBox="0 0 24 24" class="h-5 w-5" aria-hidden="true">
-              <circle cx="12" cy="12" r="7" fill="none" stroke="var(--primary)" stroke-width="2.4" />
-              <circle cx="12" cy="12" r="2.8" fill="#10b981" />
-            </svg>
-          </div>
+          <BrandLogo size="lg" class="mx-auto mb-3.5" />
           <h1 class="text-xl font-semibold tracking-tight text-foreground">登录 SunLog 控制台</h1>
           <p class="mt-1.5 text-xs text-muted-foreground">高性能分布式日志检索、异常聚合与 MCP 观测平台</p>
         </div>
@@ -92,7 +88,7 @@ async function handleSubmit() {
               v-model="form.username"
               placeholder="请输入用户名"
               autocomplete="username"
-              input-class="h-10"
+              class="h-10"
             >
               <template #prefix><User class="h-3.5 w-3.5" /></template>
             </UiInput>
@@ -106,7 +102,7 @@ async function handleSubmit() {
               :type="showPwd ? 'text' : 'password'"
               placeholder="请输入登录密码"
               autocomplete="current-password"
-              input-class="h-10"
+              class="h-10"
             >
               <template #prefix><Lock class="h-3.5 w-3.5" /></template>
               <template #suffix>

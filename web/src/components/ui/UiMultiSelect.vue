@@ -15,12 +15,10 @@ const props = withDefaults(
     modelValue: string[];
     options: MultiOption[];
     placeholder?: string;
-    disabled?: boolean;
     class?: string;
   }>(),
   {
-    placeholder: '请选择项目…',
-    disabled: false
+    placeholder: '请选择项目…'
   }
 );
 
@@ -44,7 +42,6 @@ function toggle(val: string) {
 }
 
 function removeItem(val: string) {
-  if (props.disabled) return;
   emit(
     'update:modelValue',
     props.modelValue.filter((v) => v !== val)
@@ -54,21 +51,19 @@ function removeItem(val: string) {
 
 <template>
   <PopoverRoot v-model:open="open">
-    <PopoverTrigger as-child :disabled="disabled">
+    <PopoverTrigger as-child>
       <div
         role="combobox"
         :aria-expanded="open"
-        :aria-disabled="disabled"
         tabindex="0"
         :class="
           cn(
             'flex min-h-9 w-full cursor-pointer flex-wrap items-center justify-between gap-1.5 rounded-md border border-input bg-card px-2.5 py-1.5 text-left text-[13px] shadow-2xs transition-colors hover:bg-accent/40 focus:outline-none focus:ring-2 focus:ring-ring/40',
-            disabled ? 'pointer-events-none opacity-50' : '',
             props.class
           )
         "
-        @keydown.enter.prevent="!disabled && (open = !open)"
-        @keydown.space.prevent="!disabled && (open = !open)"
+        @keydown.enter.prevent="open = !open"
+        @keydown.space.prevent="open = !open"
       >
         <div class="flex flex-1 flex-wrap items-center gap-1">
           <span v-if="modelValue.length === 0" class="text-muted-foreground/75">{{ placeholder }}</span>
@@ -79,7 +74,6 @@ function removeItem(val: string) {
           >
             {{ optionMap[val] || val }}
             <button
-              v-if="!disabled"
               type="button"
               :aria-label="`移除 ${optionMap[val] || val}`"
               class="rounded hover:bg-background/60"

@@ -4,7 +4,6 @@ using System.Text.Json;
 using Microsoft.AspNetCore.Mvc;
 using SunLog.Core.Models;
 using SunLog.Core.Serialization;
-using SunLog.Core.Stacking;
 using SunLog.Core.Storage;
 using SunLog.Pipeline;
 using SunLog.Server.Security;
@@ -16,23 +15,22 @@ public sealed class EventsController(
     ISunLogMetadataStore meta,
     LiveTailHub hub,
     UserAuthService authService,
-    SunLogSecurityOptions securityOptions,
-    SourceMapSymbolicator symbolicator) : SunLogControllerBase
+    SunLogSecurityOptions securityOptions) : SunLogControllerBase
 {
     [HttpGet("/api/events")]
     public async Task<IActionResult> QueryEvents(
         [FromQuery] string? projectId, [FromQuery] string? minLevel, [FromQuery] string? level,
         [FromQuery] string? eventType, [FromQuery] string? serviceName, [FromQuery] string? environment,
+        [FromQuery] string? userId, [FromQuery] string? release, [FromQuery] double? minDurationMs,
         [FromQuery] string? stackHash, [FromQuery] string? traceId, [FromQuery] string? search,
         [FromQuery] string? fromUtc, [FromQuery] string? toUtc,
         [FromQuery] int? page, [FromQuery] int? pageSize, CancellationToken ct)
     {
-        if (page is < 1) return BadRequest(new { error = "页码 page 必须为大于等于 1 的整数" });
-        if (pageSize is < 1 or > 200) return BadRequest(new { error = "每页数量 pageSize 必须在 1~200 之间" });
+        if (ValidatePagination(page, pageSize, 200) is { } pageErr) return pageErr;
 
         var (query, empty, err) = BuildValidatedEventQuery(
-            projectId, minLevel, level, eventType, serviceName, environment, stackHash, traceId, search, fromUtc, toUtc,
-            page ?? 1, pageSize ?? 50);
+            projectId, minLevel, level, eventType, serviceName, environment, userId, release, minDurationMs,
+            stackHash, traceId, search, fromUtc, toUtc, page ?? 1, pageSize ?? 50);
         if (err is not null) return err;
         if (empty) return Ok(new PagedResult<LogEvent>([], 0, page ?? 1, pageSize ?? 50));
 
@@ -43,15 +41,16 @@ public sealed class EventsController(
     public async Task<IActionResult> ExportEvents(
         [FromQuery] string? format, [FromQuery] string? projectId, [FromQuery] string? minLevel,
         [FromQuery] string? level, [FromQuery] string? eventType, [FromQuery] string? serviceName,
-        [FromQuery] string? environment, [FromQuery] string? stackHash, [FromQuery] string? traceId,
+        [FromQuery] string? environment, [FromQuery] string? userId, [FromQuery] string? release,
+        [FromQuery] double? minDurationMs, [FromQuery] string? stackHash, [FromQuery] string? traceId,
         [FromQuery] string? search, [FromQuery] string? fromUtc, [FromQuery] string? toUtc, CancellationToken ct)
     {
         const int exportPageSize = 200;
         const int maxExportRows = 5000;
 
         var (baseQuery, empty, err) = BuildValidatedEventQuery(
-            projectId, minLevel, level, eventType, serviceName, environment, stackHash, traceId, search, fromUtc, toUtc,
-            1, exportPageSize);
+            projectId, minLevel, level, eventType, serviceName, environment, userId, release, minDurationMs,
+            stackHash, traceId, search, fromUtc, toUtc, 1, exportPageSize);
         if (err is not null) return err;
 
         var items = new List<LogEvent>();
@@ -68,7 +67,8 @@ public sealed class EventsController(
                 var res = await events.QueryEventsAsync(baseQuery! with
                 {
                     CursorTimestampMs = cursorMs,
-                    CursorEventId = cursorId
+                    CursorEventId = cursorId,
+                    IncludeTotalCount = cursorMs is null
                 }, ct);
 
                 if (cursorMs is null) totalMatched = res.TotalCount;
@@ -92,32 +92,40 @@ public sealed class EventsController(
         Response.Headers["X-SunLog-Total-Count"] = totalMatched.ToString(CultureInfo.InvariantCulture);
         Response.Headers["X-SunLog-Exported-Count"] = items.Count.ToString(CultureInfo.InvariantCulture);
 
+        var fmt = string.Equals(format, "csv", StringComparison.OrdinalIgnoreCase) ? "CSV" : "JSON";
+        await RecordAuditAsync(meta, "logs.export", "logs", null, baseQuery?.ProjectId,
+            $"批量导出 {items.Count} 条 {fmt} 日志（总命中 {totalMatched} 条）", ct);
+
         var tsTag = DateTimeOffset.UtcNow.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture);
         if (string.Equals(format, "csv", StringComparison.OrdinalIgnoreCase))
         {
-            var sb = new StringBuilder();
-            sb.AppendLine("Timestamp,Level,Type,Service,Environment,Release,DurationMs,UserId,TraceId,ExceptionType,Message");
+            Response.ContentType = "text/csv; charset=utf-8";
+            Response.Headers.ContentDisposition = $"attachment; filename=\"sunlog-events-{tsTag}.csv\"";
+            await using var writer = new StreamWriter(Response.Body, new UTF8Encoding(encoderShouldEmitUTF8Identifier: true), 16 * 1024, leaveOpen: true);
+            await writer.WriteLineAsync("Timestamp,Level,Type,Service,Environment,Release,DurationMs,UserId,TraceId,ExceptionType,Message");
             foreach (var e in items)
             {
-                sb.AppendLine(string.Join(',',
+                await writer.WriteLineAsync(string.Join(',',
                     EscapeCsv(e.Timestamp.ToString("O", CultureInfo.InvariantCulture)),
                     EscapeCsv(e.Level.ToString()), EscapeCsv(e.EventType.ToString()),
                     EscapeCsv(e.ServiceName), EscapeCsv(e.Environment), EscapeCsv(e.Release),
                     e.DurationMs.ToString("F1", CultureInfo.InvariantCulture),
                     EscapeCsv(e.UserId), EscapeCsv(e.TraceId), EscapeCsv(e.ExceptionType), EscapeCsv(e.Message)));
             }
-
-            var bytes = Encoding.UTF8.GetPreamble().Concat(Encoding.UTF8.GetBytes(sb.ToString())).ToArray();
-            return File(bytes, "text/csv; charset=utf-8", $"sunlog-events-{tsTag}.csv");
+            await writer.FlushAsync(ct);
+            return new EmptyResult();
         }
 
-        return File(JsonSerializer.SerializeToUtf8Bytes(items, SunLogJson.Default), "application/json; charset=utf-8", $"sunlog-events-{tsTag}.json");
+        Response.ContentType = "application/json; charset=utf-8";
+        Response.Headers.ContentDisposition = $"attachment; filename=\"sunlog-events-{tsTag}.json\"";
+        await JsonSerializer.SerializeAsync(Response.Body, items, SunLogJson.Default, ct);
+        return new EmptyResult();
     }
 
     private (EventQuery? Query, bool EmptyScope, IActionResult? Error) BuildValidatedEventQuery(
         string? projectId, string? minLevel, string? level, string? eventType,
-        string? serviceName, string? environment, string? stackHash, string? traceId,
-        string? search, string? fromUtc, string? toUtc, int page, int pageSize)
+        string? serviceName, string? environment, string? userId, string? release, double? minDurationMs,
+        string? stackHash, string? traceId, string? search, string? fromUtc, string? toUtc, int page, int pageSize)
     {
         if (!TryParseOptionalUtc(fromUtc, out var parsedFrom))
             return (null, false, BadRequest(new { error = $"无效的开始时间参数 fromUtc: '{fromUtc}'" }));
@@ -125,6 +133,8 @@ public sealed class EventsController(
             return (null, false, BadRequest(new { error = $"无效的结束时间参数 toUtc: '{toUtc}'" }));
         if (parsedFrom.HasValue && parsedTo.HasValue && parsedFrom.Value > parsedTo.Value)
             return (null, false, BadRequest(new { error = "开始时间 fromUtc 不能晚于结束时间 toUtc" }));
+        if (minDurationMs.HasValue && (double.IsNaN(minDurationMs.Value) || double.IsInfinity(minDurationMs.Value) || minDurationMs.Value < 0))
+            return (null, false, BadRequest(new { error = "最小耗时 minDurationMs 必须为大于等于 0 的数字" }));
         if (!TryParseOptionalEnum<LogEventLevel>(minLevel, out var parsedMin))
             return (null, false, BadRequest(new { error = $"无效的日志级别参数 minLevel: '{minLevel}'" }));
         if (!TryParseOptionalEnum<LogEventLevel>(level, out var parsedExact))
@@ -145,6 +155,9 @@ public sealed class EventsController(
             EventType = parsedType,
             ServiceName = serviceName,
             Environment = environment,
+            UserId = userId,
+            Release = release,
+            MinDurationMs = minDurationMs,
             StackHash = stackHash,
             TraceId = traceId,
             Search = search,
@@ -163,7 +176,34 @@ public sealed class EventsController(
         if (!CanAccessProject(ev.ProjectId)) return ForbiddenJson();
         if (!string.IsNullOrWhiteSpace(projectId) && !string.Equals(ev.ProjectId, projectId, StringComparison.OrdinalIgnoreCase))
             return NotFound();
-        return Ok(symbolicator.SymbolicateEvent(ev));
+        return Ok(ev);
+    }
+
+    [HttpGet("/api/events/{id}/surrounding")]
+    public async Task<IActionResult> GetSurroundingEvents(
+        string id,
+        [FromQuery] string? projectId,
+        [FromQuery] int? windowSeconds,
+        [FromQuery] int? limit,
+        CancellationToken ct)
+    {
+        var anchor = await events.GetEventAsync(id, ct);
+        if (anchor is null) return NotFound(new { error = "未找到指定的日志事件" });
+        if (!CanAccessProject(anchor.ProjectId)) return ForbiddenJson();
+        if (!string.IsNullOrWhiteSpace(projectId) && !string.Equals(anchor.ProjectId, projectId, StringComparison.OrdinalIgnoreCase))
+            return NotFound(new { error = "在指定项目中未找到该日志事件" });
+
+        var secs = Math.Clamp(windowSeconds ?? 30, 1, 3600);
+        var halfLimit = Math.Clamp(limit ?? 20, 1, 100);
+        var items = await events.GetSurroundingEventsAsync(anchor, secs, halfLimit, ct);
+        return Ok(new
+        {
+            anchorEventId = anchor.Id,
+            projectId = anchor.ProjectId,
+            serviceName = anchor.ServiceName,
+            windowSeconds = secs,
+            items
+        });
     }
 
     [HttpGet("/api/live-tail")]
@@ -172,6 +212,10 @@ public sealed class EventsController(
         [FromQuery] string? minLevel,
         [FromQuery] string? eventType,
         [FromQuery] string? serviceName,
+        [FromQuery] string? environment,
+        [FromQuery] string? userId,
+        [FromQuery] string? release,
+        [FromQuery] double? minDurationMs,
         [FromQuery] string? traceId,
         [FromQuery] string? fromUtc,
         [FromQuery] string? toUtc,
@@ -192,16 +236,44 @@ public sealed class EventsController(
             await Response.WriteAsJsonAsync(new { error = "无效的过滤级别或事件类型参数" }, ct);
             return;
         }
+        if (minDurationMs.HasValue && (double.IsNaN(minDurationMs.Value) || double.IsInfinity(minDurationMs.Value) || minDurationMs.Value < 0))
+        {
+            Response.StatusCode = StatusCodes.Status400BadRequest;
+            await Response.WriteAsJsonAsync(new { error = "最小耗时 minDurationMs 必须为大于等于 0 的数字" }, ct);
+            return;
+        }
 
         var user = CurrentUser;
         var (allowed, effectivePid, allowedSet) = ResolveProjectScope(projectId);
         if (!allowed)
         {
             Response.StatusCode = StatusCodes.Status403Forbidden;
+            await Response.WriteAsJsonAsync(new { error = "无权访问指定项目的实时日志流" }, ct);
             return;
         }
 
-        if (hub.ActiveSubscribers >= Math.Max(8, securityOptions.MaxLiveTailSubscribers))
+        // Snapshot dynamic scope in an immutable reference so LiveTailHub filters events BEFORE enqueueing
+        // (prevents noisy other-project traffic from evicting this subscriber's events)
+        var scopeRef = new LiveTailScope(effectivePid, allowedSet);
+        bool MatchesFilter(LogEvent ev)
+        {
+            var cur = Volatile.Read(ref scopeRef);
+            if (cur.AllowedSet is not null && !cur.AllowedSet.Contains(ev.ProjectId)) return false;
+            if (!string.IsNullOrWhiteSpace(cur.EffectiveProjectId) && !string.Equals(ev.ProjectId, cur.EffectiveProjectId, StringComparison.OrdinalIgnoreCase)) return false;
+            if (minLv.HasValue && ev.Level < minLv.Value) return false;
+            if (parsedType.HasValue && ev.EventType != parsedType.Value) return false;
+            if (!string.IsNullOrWhiteSpace(serviceName) && !string.Equals(ev.ServiceName, serviceName, StringComparison.OrdinalIgnoreCase)) return false;
+            if (!string.IsNullOrWhiteSpace(environment) && !string.Equals(ev.Environment, environment, StringComparison.OrdinalIgnoreCase)) return false;
+            if (!string.IsNullOrWhiteSpace(userId) && !string.Equals(ev.UserId, userId, StringComparison.OrdinalIgnoreCase)) return false;
+            if (!string.IsNullOrWhiteSpace(release) && !string.Equals(ev.Release, release, StringComparison.OrdinalIgnoreCase)) return false;
+            if (minDurationMs.HasValue && minDurationMs.Value > 0 && ev.DurationMs < minDurationMs.Value) return false;
+            if (!string.IsNullOrWhiteSpace(traceId) && !string.Equals(ev.TraceId, traceId, StringComparison.OrdinalIgnoreCase)) return false;
+            if (parsedFrom.HasValue && ev.Timestamp < parsedFrom.Value) return false;
+            if (parsedTo.HasValue && ev.Timestamp > parsedTo.Value) return false;
+            return true;
+        }
+
+        if (!hub.TrySubscribe(Math.Max(8, securityOptions.MaxLiveTailSubscribers), MatchesFilter, out var subId, out var reader))
         {
             Response.StatusCode = StatusCodes.Status429TooManyRequests;
             await Response.WriteAsJsonAsync(new { error = "实时日志流连接数已达上限，请稍后重试" }, ct);
@@ -213,7 +285,6 @@ public sealed class EventsController(
         Response.Headers.Connection = "keep-alive";
         Response.Headers["X-Accel-Buffering"] = "no";
 
-        var reader = hub.Subscribe(out var subId);
         var lastAuthCheckUtc = DateTimeOffset.UtcNow;
         var tokenExpiryUnix = HttpContext.Items.TryGetValue(UserAuthService.HttpContextTokenExpiryKey, out var expObj) && expObj is long exp
             ? (long?)exp
@@ -227,7 +298,7 @@ public sealed class EventsController(
                 return false;
 
             var latest = await meta.GetUserByIdAsync(user.Id, ct);
-            if (latest is not { Enabled: true })
+            if (latest is not { Enabled: true } || latest.MustChangePassword)
                 return false;
             if (!string.Equals(latest.PasswordHash, user.PasswordHash, StringComparison.Ordinal) || latest.Role != user.Role)
                 return false;
@@ -236,8 +307,7 @@ public sealed class EventsController(
             if (!stillAllowed)
                 return false;
 
-            effectivePid = nextEffectivePid;
-            allowedSet = nextAllowedSet;
+            Volatile.Write(ref scopeRef, new LiveTailScope(nextEffectivePid, nextAllowedSet));
             return true;
         }
 
@@ -248,44 +318,20 @@ public sealed class EventsController(
 
             while (!ct.IsCancellationRequested)
             {
-                if ((DateTimeOffset.UtcNow - lastAuthCheckUtc) >= TimeSpan.FromSeconds(15))
-                {
-                    if (!await RefreshAndVerifyAccessAsync())
-                        break;
-                }
-
                 using var heartbeatCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 heartbeatCts.CancelAfter(TimeSpan.FromSeconds(15));
                 try
                 {
-                    if (!await reader.WaitToReadAsync(heartbeatCts.Token))
+                    if (!await reader!.WaitToReadAsync(heartbeatCts.Token))
                         break;
 
-                    if ((DateTimeOffset.UtcNow - lastAuthCheckUtc) >= TimeSpan.FromSeconds(15))
-                    {
-                        if (!await RefreshAndVerifyAccessAsync())
-                            break;
-                    }
+                    if ((DateTimeOffset.UtcNow - lastAuthCheckUtc) >= TimeSpan.FromSeconds(15)
+                        && !await RefreshAndVerifyAccessAsync())
+                        break;
 
                     while (reader.TryRead(out var ev))
                     {
-                        if (allowedSet is not null && !allowedSet.Contains(ev.ProjectId))
-                            continue;
-                        if (!string.IsNullOrWhiteSpace(effectivePid) && !string.Equals(ev.ProjectId, effectivePid, StringComparison.OrdinalIgnoreCase))
-                            continue;
-                        if (minLv.HasValue && ev.Level < minLv.Value)
-                            continue;
-                        if (parsedType.HasValue && ev.EventType != parsedType.Value)
-                            continue;
-                        if (!string.IsNullOrWhiteSpace(serviceName) && !string.Equals(ev.ServiceName, serviceName, StringComparison.OrdinalIgnoreCase))
-                            continue;
-                        if (!string.IsNullOrWhiteSpace(traceId) && !string.Equals(ev.TraceId, traceId, StringComparison.OrdinalIgnoreCase))
-                            continue;
-                        if (parsedFrom.HasValue && ev.Timestamp < parsedFrom.Value)
-                            continue;
-                        if (parsedTo.HasValue && ev.Timestamp > parsedTo.Value)
-                            continue;
-
+                        if (!MatchesFilter(ev)) continue;
                         var json = JsonSerializer.Serialize(ev, SunLogJson.Default);
                         await Response.WriteAsync($"data: {json}\n\n", ct);
                     }
@@ -307,6 +353,8 @@ public sealed class EventsController(
             hub.Unsubscribe(subId);
         }
     }
+
+    private sealed record LiveTailScope(string? EffectiveProjectId, HashSet<string>? AllowedSet);
 
     private static string EscapeCsv(string? value)
     {

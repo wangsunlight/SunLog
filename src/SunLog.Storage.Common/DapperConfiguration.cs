@@ -16,7 +16,11 @@ internal static class DapperConfiguration
         Map<UserAccount>();
         Map<UserMcpToken>();
         Map<IssueStack>();
+        Map<IssueActivity>();
+        Map<SavedLogView>();
+        Map<AuditLogRecord>();
         Map<AlertRule>();
+        Map<AlertDeliveryRecord>();
         Map<LogEvent>();
 
         SqlMapper.AddTypeHandler(new TimestampHandler());

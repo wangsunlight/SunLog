@@ -39,7 +39,7 @@ public sealed class ProductionHardeningTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task AdminAuth_StrictApiKey_MalformedJson400_SourceMapSymbolication_And_OpsCrud_AllWork()
+    public async Task AdminAuth_StrictApiKey_MalformedJson400_And_OpsCrud_AllWork()
     {
         // 1. Admin auth blocks unauthenticated console APIs and /mcp
         var unauthIssues = await _http.GetAsync("/api/issues");
@@ -72,26 +72,7 @@ public sealed class ProductionHardeningTests : IAsyncLifetime
         Assert.False(string.IsNullOrWhiteSpace(token));
         _http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
 
-        // 5. Upload a standard SourceMap v3 mapping generated line 1 col 0 -> CheckoutView.vue line 2 col 0 symbol "applyVipCoupon"
-        // VLQ "AACA": genCol=0, source=0, origLine=+1 (line 2 one-based), origCol=0; with name index 0 => "AACAA"
-        var sourceMapJson = """
-        {
-          "version": 3,
-          "sources": ["src/views/CheckoutView.vue"],
-          "names": ["applyVipCoupon"],
-          "sourcesContent": ["function init() {}\nfunction applyVipCoupon(cart) {\n  return cart.items[0].skuPrice;\n}\n"],
-          "mappings": "AACAA"
-        }
-        """;
-        using (var mapReq = new HttpRequestMessage(HttpMethod.Post, "/api/v1/sourcemaps?release=2.4.1&fileName=CheckoutView-a9c2f1.js.map"))
-        {
-            mapReq.Headers.Add("X-SunLog-Key", "sl_demo_default_key_sunlog");
-            mapReq.Content = new StringContent(sourceMapJson, Encoding.UTF8, "application/json");
-            var mapResp = await _http.SendAsync(mapReq);
-            Assert.Equal(HttpStatusCode.Created, mapResp.StatusCode);
-        }
-
-        // 6. Ingest a minified frontend error matching that bundle & release + a Chinese 2-char log ("超时")
+        // 5. Ingest a frontend error + Chinese 2-char log ("超时")
         var frontendPayload = JsonSerializer.Serialize(new[]
         {
             new
@@ -102,7 +83,7 @@ public sealed class ProductionHardeningTests : IAsyncLifetime
                 release = "2.4.1",
                 message = "TypeError: Cannot read properties of undefined (reading 'skuPrice') 超时测试",
                 exceptionType = "TypeError",
-                stackTrace = "at t (https://shop.sunlog.dev/assets/CheckoutView-a9c2f1.js:1:1)"
+                stackTrace = "at applyVipCoupon (https://shop.sunlog.dev/assets/CheckoutView.js:12:4)"
             }
         });
         using (var ingestReq = new HttpRequestMessage(HttpMethod.Post, "/api/v1/ingest"))
@@ -116,7 +97,7 @@ public sealed class ProductionHardeningTests : IAsyncLifetime
         var pipe = _factory.Services.GetRequiredService<SunLogIngestionPipeline>();
         await pipe.FlushNowAsync();
 
-        // 7. Verify FTS5 trigram search (3+ chars) AND short Chinese fallback ("超时") AND special chars ("http")
+        // 6. Verify FTS5 trigram search (3+ chars) AND short Chinese fallback ("超时")
         var ftsEn = await _http.GetFromJsonAsync<PagedResult<LogEvent>>("/api/events?search=skuPrice", SunLogJson.Default);
         Assert.NotNull(ftsEn);
         Assert.Equal(1, ftsEn!.TotalCount);
@@ -125,16 +106,15 @@ public sealed class ProductionHardeningTests : IAsyncLifetime
         Assert.NotNull(ftsZhShort);
         Assert.Equal(1, ftsZhShort!.TotalCount);
 
-        // 8. Verify Issue Detail automatically symbolicated minified JS frame via SourceMap v3!
+        // 7. Verify Issue Detail returns parsed JS frame cleanly
         var issues = await _http.GetFromJsonAsync<PagedResult<IssueStack>>("/api/issues", SunLogJson.Default);
         Assert.NotNull(issues);
         Assert.Single(issues!.Items);
         var issueId = issues.Items[0].Id;
 
         var detailResp = await _http.GetStringAsync($"/api/issues/{issueId}");
-        Assert.Contains("src/views/CheckoutView.vue", detailResp);
+        Assert.Contains("CheckoutView.js", detailResp);
         Assert.Contains("applyVipCoupon", detailResp);
-        Assert.Contains("cart.items[0].skuPrice", detailResp);
 
         // 9. Verify Bulk Issue Status update
         var bulkResp = await _http.PostAsJsonAsync("/api/issues/bulk-status", new { ids = new[] { issueId }, status = "fixed" });

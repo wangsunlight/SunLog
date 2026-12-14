@@ -161,7 +161,7 @@ public sealed class DapperStorageTests : IAsyncLifetime
         await _store.WriteBatchAsync(rows);
         foreach (var row in rows)
             await _store.UpsertStackOccurrenceAsync(new(row.ProjectId, "hash", row.Message, null, "charge",
-                "service", "production", row.Level, row.Release, now, row.Id, row.UserId));
+                "service", "production", row.Level, now, row.Id, row.UserId));
 
         string[] scope = ["A", "B"];
         var filter = new EventQuery { PageSize = 1, AllowedProjectIds = scope };
@@ -174,21 +174,21 @@ public sealed class DapperStorageTests : IAsyncLifetime
         Assert.Empty((await _store.QueryEventsAsync(filter with { AllowedProjectIds = [] })).Items);
         var stacks = await _store.QueryStacksAsync(new StackQuery { AllowedProjectIds = scope, Search = "pay", PageSize = 1 });
         Assert.Equal(2L, stacks.TotalCount);
-        Assert.Equal((2L, 0L), await _store.GetIssueCountsForProjectsAsync(scope));
-        Assert.Equal((2L, 2L, 1L), await _store.GetRecentMetricsForProjectsAsync(scope));
+        Assert.Equal(2L, await _store.GetOpenIssueCountAsync(null, scope));
+        Assert.Equal((2L, 2L, 1L), await _store.GetMetricsInRangeAsync(null, scope, now.AddHours(-1), now.AddHours(1)));
         var buckets = await _store.GetHistogramAsync(new HistogramQuery { AllowedProjectIds = scope });
         Assert.Equal(2L, buckets.Sum(b => b.TotalCount));
         Assert.Equal(1, await _store.PurgeOlderThanAsync(now.AddSeconds(1), "B"));
         Assert.Equal("A", Assert.Single((await _store.QueryEventsAsync(filter with { Search = "payment" })).Items).ProjectId);
 
-        // Verify seeded default project and Fixed -> Regressed issue lifecycle
+        // Verify seeded default project and Fixed status stays Fixed when new occurrence arrives
         Assert.Contains(await _store.GetProjectsAsync(), p => p.Id == "proj-default" && p.ApiKey == "sl_demo_default_key_sunlog");
-        var stackA = (await _store.GetStackByHashAsync("A", "hash"))!;
-        await _store.UpdateStackStatusAsync(stackA.Id, IssueStatus.Fixed, "1.0.1");
-        var regressed = await _store.UpsertStackOccurrenceAsync(new("A", "hash", "payment", null, "charge",
-            "service", "production", LogEventLevel.Error, "1.0.2", now.AddMinutes(1), "A-reg", "u2"));
-        Assert.True(regressed!.IsRegressed);
-        Assert.Equal(IssueStatus.Regressed, regressed.Stack.Status);
-        Assert.Equal(2, regressed.Stack.TotalOccurrences);
+        var stackA = Assert.Single((await _store.QueryStacksAsync(new StackQuery { ProjectId = "A" })).Items);
+        await _store.UpdateStackStatusAsync(stackA.Id, IssueStatus.Fixed);
+        var updated = await _store.UpsertStackOccurrenceAsync(new("A", "hash", "payment", null, "charge",
+            "service", "production", LogEventLevel.Error, now.AddMinutes(1), "A-next", "u2"));
+        Assert.False(updated!.IsNew);
+        Assert.Equal(IssueStatus.Fixed, updated.Stack.Status);
+        Assert.Equal(2, updated.Stack.TotalOccurrences);
     }
 }

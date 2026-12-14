@@ -1,10 +1,8 @@
 using System.Data.Common;
-using System.Text.Json;
 using Dapper;
 using Npgsql;
 using NpgsqlTypes;
 using SunLog.Core.Models;
-using SunLog.Core.Serialization;
 using SunLog.Storage.Common;
 
 namespace SunLog.Storage.PostgreSql;
@@ -16,11 +14,16 @@ namespace SunLog.Storage.PostgreSql;
 public sealed class PostgresSunLogStorage : DapperRelationalStore
 {
     private readonly string _connectionString;
+    private readonly string _targetFingerprint;
 
     public PostgresSunLogStorage(string connectionString) : base("postgres")
     {
         _connectionString = connectionString ?? throw new ArgumentNullException(nameof(connectionString));
+        var csb = new NpgsqlConnectionStringBuilder(_connectionString);
+        _targetFingerprint = StorageHelpers.ComputeTargetFingerprint("postgres", $"{csb.Host}:{csb.Port}/{csb.Database}");
     }
+
+    public override string TargetFingerprint => _targetFingerprint;
 
     public static string BuildSchemaDdl() => """
         CREATE TABLE IF NOT EXISTS sunlog_projects (
@@ -30,6 +33,7 @@ public sealed class PostgresSunLogStorage : DapperRelationalStore
             platform TEXT NOT NULL,
             api_key TEXT NOT NULL UNIQUE,
             retention_days INT NOT NULL DEFAULT 30,
+            daily_event_quota BIGINT NOT NULL DEFAULT 0,
             created_at TIMESTAMPTZ NOT NULL
         );
 
@@ -46,15 +50,40 @@ public sealed class PostgresSunLogStorage : DapperRelationalStore
             level INT NOT NULL,
             first_seen_at TIMESTAMPTZ NOT NULL,
             last_seen_at TIMESTAMPTZ NOT NULL,
-            first_release TEXT NOT NULL,
-            last_release TEXT NOT NULL,
-            fixed_in_release TEXT NULL,
+            snooze_until TIMESTAMPTZ NULL,
             total_occurrences BIGINT NOT NULL DEFAULT 1,
             affected_users BIGINT NOT NULL DEFAULT 0,
             sample_event_id TEXT NULL,
             UNIQUE (project_id, stack_hash)
         );
         CREATE INDEX IF NOT EXISTS idx_pg_stacks_proj_status ON sunlog_issue_stacks(project_id, status, last_seen_at DESC);
+
+        CREATE TABLE IF NOT EXISTS sunlog_issue_activities (
+            id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL,
+            issue_id TEXT NOT NULL,
+            activity_type TEXT NOT NULL,
+            actor_user_id TEXT NULL,
+            actor_name TEXT NOT NULL,
+            content TEXT NOT NULL,
+            created_at TIMESTAMPTZ NOT NULL,
+            created_at_ms BIGINT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_pg_issue_activities_issue_ts ON sunlog_issue_activities(issue_id, created_at_ms ASC);
+        CREATE INDEX IF NOT EXISTS idx_pg_issue_activities_project ON sunlog_issue_activities(project_id);
+
+        CREATE TABLE IF NOT EXISTS sunlog_saved_views (
+            id TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL,
+            project_id TEXT NULL,
+            name TEXT NOT NULL,
+            query_json TEXT NOT NULL,
+            is_shared BOOLEAN NOT NULL DEFAULT FALSE,
+            created_at TIMESTAMPTZ NOT NULL,
+            created_at_ms BIGINT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_pg_saved_views_user ON sunlog_saved_views(user_id, created_at_ms DESC);
+        CREATE INDEX IF NOT EXISTS idx_pg_saved_views_shared ON sunlog_saved_views(is_shared, created_at_ms DESC);
 
         CREATE TABLE IF NOT EXISTS sunlog_stack_users (
             stack_id TEXT NOT NULL,
@@ -79,9 +108,31 @@ public sealed class PostgresSunLogStorage : DapperRelationalStore
             cooldown_minutes INT NOT NULL,
             channel_type TEXT NOT NULL,
             webhook_url TEXT NOT NULL,
+            webhook_secret TEXT NULL,
+            environment TEXT NULL,
+            min_level INT NULL,
+            service_name TEXT NULL,
             enabled BOOLEAN NOT NULL,
             last_triggered_at TIMESTAMPTZ NULL
         );
+
+        CREATE TABLE IF NOT EXISTS sunlog_alert_deliveries (
+            id TEXT PRIMARY KEY,
+            rule_id TEXT NOT NULL,
+            rule_name TEXT NOT NULL,
+            project_id TEXT NOT NULL,
+            issue_id TEXT NULL,
+            issue_title TEXT NULL,
+            channel_type TEXT NOT NULL,
+            trigger_reason TEXT NOT NULL,
+            success BOOLEAN NOT NULL,
+            status_code INT NOT NULL,
+            message TEXT NOT NULL,
+            sent_at TIMESTAMPTZ NOT NULL,
+            sent_at_ms BIGINT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_pg_alert_deliveries_proj_ts ON sunlog_alert_deliveries(project_id, sent_at_ms DESC);
+        CREATE INDEX IF NOT EXISTS idx_pg_alert_deliveries_rule_ts ON sunlog_alert_deliveries(rule_id, sent_at_ms DESC);
 
         CREATE TABLE IF NOT EXISTS sunlog_users (
             id TEXT PRIMARY KEY,
@@ -91,6 +142,7 @@ public sealed class PostgresSunLogStorage : DapperRelationalStore
             password_hash TEXT NOT NULL,
             role INT NOT NULL,
             enabled BOOLEAN NOT NULL DEFAULT TRUE,
+            must_change_password BOOLEAN NOT NULL DEFAULT FALSE,
             created_at TIMESTAMPTZ NOT NULL,
             last_login_at TIMESTAMPTZ NULL
         );
@@ -115,6 +167,22 @@ public sealed class PostgresSunLogStorage : DapperRelationalStore
             setting_key TEXT PRIMARY KEY,
             setting_value TEXT NOT NULL
         );
+
+        CREATE TABLE IF NOT EXISTS sunlog_audit_logs (
+            id TEXT PRIMARY KEY,
+            actor_user_id TEXT NULL,
+            actor_username TEXT NOT NULL,
+            action TEXT NOT NULL,
+            target_type TEXT NOT NULL,
+            target_id TEXT NULL,
+            project_id TEXT NULL,
+            summary TEXT NOT NULL,
+            client_ip TEXT NULL,
+            created_at TIMESTAMPTZ NOT NULL,
+            created_at_ms BIGINT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_pg_audit_logs_ts ON sunlog_audit_logs(created_at_ms DESC);
+        CREATE INDEX IF NOT EXISTS idx_pg_audit_logs_action_ts ON sunlog_audit_logs(action, created_at_ms DESC);
 
         CREATE TABLE IF NOT EXISTS sunlog_events (
             id TEXT PRIMARY KEY,
@@ -142,6 +210,9 @@ public sealed class PostgresSunLogStorage : DapperRelationalStore
             properties_json JSONB NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_pg_events_proj_ts ON sunlog_events(project_id, timestamp_ms DESC);
+        CREATE INDEX IF NOT EXISTS idx_pg_events_proj_svc_ts ON sunlog_events(project_id, service_name, timestamp_ms DESC);
+        CREATE INDEX IF NOT EXISTS idx_pg_events_proj_env ON sunlog_events(project_id, environment);
+        CREATE INDEX IF NOT EXISTS idx_pg_events_ts ON sunlog_events(timestamp_ms DESC);
         CREATE INDEX IF NOT EXISTS idx_pg_events_stack_ts ON sunlog_events(stack_hash, timestamp_ms DESC);
         CREATE INDEX IF NOT EXISTS idx_pg_events_trace ON sunlog_events(trace_id);
         CREATE INDEX IF NOT EXISTS idx_pg_events_fts ON sunlog_events USING GIN (to_tsvector('simple', coalesce(message,'') || ' ' || coalesce(exception_type,'')));
@@ -194,12 +265,13 @@ public sealed class PostgresSunLogStorage : DapperRelationalStore
                     await writer.WriteAsync(Clean(ev.Message)!, NpgsqlDbType.Text, ct);
                     await writer.WriteAsync(Clean(ev.ExceptionType), NpgsqlDbType.Text, ct);
                     await writer.WriteAsync(Clean(ev.StackTrace), NpgsqlDbType.Text, ct);
-                    await writer.WriteAsync(CleanJson(JsonSerializer.Serialize(ev.StackFrames, SunLogJson.Default)), NpgsqlDbType.Jsonb, ct);
-                    await writer.WriteAsync(CleanJson(JsonSerializer.Serialize(ev.Breadcrumbs, SunLogJson.Default)), NpgsqlDbType.Jsonb, ct);
-                    if (ev.Http is null) await writer.WriteNullAsync(ct);
-                    else await writer.WriteAsync(CleanJson(JsonSerializer.Serialize(ev.Http, SunLogJson.Default)), NpgsqlDbType.Jsonb, ct);
-                    await writer.WriteAsync(CleanJson(JsonSerializer.Serialize(ev.Tags, SunLogJson.Default)), NpgsqlDbType.Jsonb, ct);
-                    await writer.WriteAsync(CleanJson(JsonSerializer.Serialize(ev.Properties, SunLogJson.Default)), NpgsqlDbType.Jsonb, ct);
+                    var json = StorageHelpers.SerializeEventJson(ev);
+                    await writer.WriteAsync(CleanJson(json.StackFrames), NpgsqlDbType.Jsonb, ct);
+                    await writer.WriteAsync(CleanJson(json.Breadcrumbs), NpgsqlDbType.Jsonb, ct);
+                    if (json.Http is null) await writer.WriteNullAsync(ct);
+                    else await writer.WriteAsync(CleanJson(json.Http), NpgsqlDbType.Jsonb, ct);
+                    await writer.WriteAsync(CleanJson(json.Tags), NpgsqlDbType.Jsonb, ct);
+                    await writer.WriteAsync(CleanJson(json.Properties), NpgsqlDbType.Jsonb, ct);
                 }
                 await writer.CompleteAsync(ct);
             }

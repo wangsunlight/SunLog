@@ -16,7 +16,7 @@ function onKeyDown(e: KeyboardEvent) {
   }
 }
 
-export function pushModalEscape(handler: CloseHandler): () => void {
+function pushModalEscape(handler: CloseHandler): () => void {
   stack.push(handler);
   if (!listening && typeof window !== 'undefined') {
     window.addEventListener('keydown', onKeyDown);

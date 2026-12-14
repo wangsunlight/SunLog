@@ -1,7 +1,7 @@
 {
   "name": "@sunlog/browser",
-  "version": "1.0.0",
-  "description": "Zero-dependency browser & Vue 3 SDK for SunLog error tracking, breadcrumbs, and frontend telemetry.",
+  "version": "1.1.0",
+  "description": "Zero-dependency browser, Vue 3 & React SDK for SunLog error tracking, breadcrumbs, W3C traceparent correlation, and frontend telemetry.",
   "type": "module",
   "main": "./dist/index.js",
   "module": "./dist/index.js",

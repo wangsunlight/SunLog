@@ -24,7 +24,7 @@ useModalEscape(() => props.open, close);
     <Transition name="sun-fade">
       <div
         v-if="open"
-        class="fixed inset-0 z-[1000] bg-black/45"
+        class="fixed inset-0 z-[1100] bg-black/45"
         aria-hidden="true"
         @click="close"
       />
@@ -33,7 +33,7 @@ useModalEscape(() => props.open, close);
     <Transition name="sun-dialog">
       <div
         v-if="open"
-        class="pointer-events-none fixed inset-0 z-[1010] flex items-center justify-center p-4"
+        class="pointer-events-none fixed inset-0 z-[1110] flex items-center justify-center p-4"
       >
         <div
           role="dialog"
@@ -66,7 +66,7 @@ useModalEscape(() => props.open, close);
             </button>
           </div>
 
-          <div class="mt-4 flex-1 overflow-y-auto overscroll-contain pr-0.5">
+          <div class="-mx-1.5 mt-4 flex-1 overflow-y-auto overscroll-contain px-1.5 py-1">
             <slot />
           </div>
 

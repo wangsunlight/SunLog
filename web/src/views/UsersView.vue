@@ -4,7 +4,6 @@ import { toast } from 'vue-sonner';
 import {
   Info,
   KeyRound,
-  Loader2,
   Pencil,
   Plug,
   RefreshCw,
@@ -23,6 +22,7 @@ import UiSwitch from '@/components/ui/UiSwitch.vue';
 import UiMultiSelect from '@/components/ui/UiMultiSelect.vue';
 import UiDialog from '@/components/ui/UiDialog.vue';
 import UiConfirmDialog from '@/components/ui/UiConfirmDialog.vue';
+import UiLoadingOverlay from '@/components/ui/UiLoadingOverlay.vue';
 
 const props = defineProps<{
   projects: ProjectInfo[];
@@ -31,13 +31,15 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   (e: 'self-updated', user: UserProfile): void;
+  (e: 'self-mcp-revoked'): void;
 }>();
 
 const loading = ref(false);
 const users = ref<UserProfile[]>([]);
 const searchQuery = ref('');
 const roleFilter = ref('');
-const togglingId = ref<string | null>(null);
+const togglingIds = ref(new Set<string>());
+let loadSeq = 0;
 
 // Create / Edit User Dialog
 const modalOpen = ref(false);
@@ -50,6 +52,7 @@ const form = reactive<{
   email: string;
   role: UserRole;
   enabled: boolean;
+  mustChangePassword: boolean;
   projectIds: string[];
 }>({
   username: '',
@@ -58,6 +61,7 @@ const form = reactive<{
   email: '',
   role: 'developer',
   enabled: true,
+  mustChangePassword: true,
   projectIds: []
 });
 
@@ -65,7 +69,7 @@ const form = reactive<{
 const resetModalOpen = ref(false);
 const resetSubmitting = ref(false);
 const resetTarget = ref<UserProfile | null>(null);
-const resetForm = reactive({ newPassword: '', confirmPassword: '' });
+const resetForm = reactive({ newPassword: '', confirmPassword: '', mustChangePassword: true });
 
 // Delete / Revoke MCP Confirm
 const deleteDialog = reactive<{
@@ -115,13 +119,17 @@ const filteredUsers = computed(() => {
 });
 
 async function loadUsers() {
+  const seq = ++loadSeq;
   loading.value = true;
   try {
-    users.value = await api.getUsers();
+    const res = await api.getUsers();
+    if (seq !== loadSeq) return;
+    users.value = res;
   } catch (err) {
+    if (seq !== loadSeq) return;
     toastError(err, '加载用户列表失败');
   } finally {
-    loading.value = false;
+    if (seq === loadSeq) loading.value = false;
   }
 }
 
@@ -133,6 +141,7 @@ function openCreateModal() {
   form.email = '';
   form.role = 'developer';
   form.enabled = true;
+  form.mustChangePassword = true;
   form.projectIds = props.projects.length ? [props.projects[0].id] : [];
   modalOpen.value = true;
 }
@@ -182,6 +191,7 @@ async function handleSaveUser() {
         email: form.email.trim() || undefined,
         role: form.role,
         enabled: form.enabled,
+        mustChangePassword: form.mustChangePassword,
         projectIds: form.role === 'admin' ? [] : form.projectIds
       });
       toast.success(`成员账号「${form.username.trim()}」创建成功`);
@@ -196,7 +206,9 @@ async function handleSaveUser() {
 }
 
 async function handleToggleEnabled(user: UserProfile, checked: boolean) {
-  togglingId.value = user.id;
+  const next = new Set(togglingIds.value);
+  next.add(user.id);
+  togglingIds.value = next;
   try {
     const updated = await api.updateUser(user.id, { enabled: checked });
     const idx = users.value.findIndex((u) => u.id === user.id);
@@ -205,7 +217,9 @@ async function handleToggleEnabled(user: UserProfile, checked: boolean) {
   } catch (err) {
     toastError(err, '更新账号状态失败');
   } finally {
-    togglingId.value = null;
+    const after = new Set(togglingIds.value);
+    after.delete(user.id);
+    togglingIds.value = after;
   }
 }
 
@@ -213,6 +227,7 @@ function openResetPasswordModal(user: UserProfile) {
   resetTarget.value = user;
   resetForm.newPassword = '';
   resetForm.confirmPassword = '';
+  resetForm.mustChangePassword = user.id !== props.currentUserId;
   resetModalOpen.value = true;
 }
 
@@ -228,9 +243,14 @@ async function handleResetPassword() {
   }
   resetSubmitting.value = true;
   try {
-    await api.resetUserPassword(resetTarget.value.id, resetForm.newPassword);
+    await api.resetUserPassword(
+      resetTarget.value.id,
+      resetForm.newPassword,
+      resetTarget.value.id === props.currentUserId ? false : resetForm.mustChangePassword
+    );
     toast.success(`已重置账号「${resetTarget.value.username}」密码`);
     resetModalOpen.value = false;
+    await loadUsers();
   } catch (err) {
     toastError(err, '重置密码失败');
   } finally {
@@ -256,6 +276,9 @@ async function confirmDeleteUser() {
   try {
     if (deleteDialog.mode === 'revoke-mcp') {
       await api.revokeUserMcpToken(deleteDialog.target.id);
+      if (deleteDialog.target.id === props.currentUserId) {
+        emit('self-mcp-revoked');
+      }
       toast.success(`已吊销成员「${deleteDialog.target.username}」的 MCP 个人凭证`);
     } else {
       await api.deleteUser(deleteDialog.target.id);
@@ -326,9 +349,7 @@ onMounted(loadUsers);
       </div>
 
       <div class="relative overflow-x-auto">
-        <div v-if="loading" class="absolute inset-0 z-10 flex items-center justify-center bg-card/60 backdrop-blur-[1px]">
-          <Loader2 class="h-5 w-5 animate-spin text-primary" />
-        </div>
+        <UiLoadingOverlay :show="loading" />
 
         <table class="w-full min-w-[940px] border-collapse text-left text-xs">
           <thead>
@@ -390,7 +411,7 @@ onMounted(loadUsers);
               <td class="px-3 py-3">
                 <UiSwitch
                   :model-value="user.enabled"
-                  :disabled="user.id === currentUserId || togglingId === user.id"
+                  :disabled="user.id === currentUserId || togglingIds.has(user.id)"
                   size="sm"
                   :aria-label="`切换账号 ${user.username}`"
                   @change="handleToggleEnabled(user, $event)"
@@ -503,6 +524,17 @@ onMounted(loadUsers);
         </div>
 
         <div
+          v-if="!editingUser"
+          class="flex items-center justify-between rounded-lg border border-border bg-muted/30 px-3.5 py-2.5"
+        >
+          <div>
+            <div class="text-xs font-medium text-foreground">首次登录强制修改密码</div>
+            <div class="text-[11px] text-muted-foreground">开启后该成员首次登录必须更换初始密码才可进入控制台</div>
+          </div>
+          <UiSwitch v-model="form.mustChangePassword" aria-label="首次登录强制修改密码" />
+        </div>
+
+        <div
           v-if="editingUser?.id !== currentUserId"
           class="flex items-center justify-between rounded-lg border border-border bg-muted/30 px-3.5 py-2.5"
         >
@@ -534,6 +566,16 @@ onMounted(loadUsers);
         <div class="space-y-1.5">
           <label class="text-xs font-medium text-foreground">确认新密码 <span class="text-destructive">*</span></label>
           <UiInput v-model="resetForm.confirmPassword" type="password" placeholder="请再次输入新密码" autocomplete="new-password" />
+        </div>
+        <div
+          v-if="resetTarget?.id !== currentUserId"
+          class="flex items-center justify-between rounded-lg border border-border bg-muted/30 px-3 py-2"
+        >
+          <div>
+            <div class="text-xs font-medium text-foreground">下次登录强制修改密码</div>
+            <div class="text-[11px] text-muted-foreground">防止临时密码长期复用</div>
+          </div>
+          <UiSwitch v-model="resetForm.mustChangePassword" aria-label="下次登录强制修改密码" />
         </div>
       </form>
       <template #footer>

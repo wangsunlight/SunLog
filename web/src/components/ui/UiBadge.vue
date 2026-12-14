@@ -8,9 +8,6 @@ const badgeVariants = cva(
   {
     variants: {
       variant: {
-        default: 'border-transparent bg-primary text-primary-foreground',
-        secondary: 'border-transparent bg-secondary text-secondary-foreground',
-        outline: 'border-border bg-transparent text-foreground',
         muted: 'border-border/70 bg-muted/70 text-muted-foreground',
         blue: 'border-blue-500/25 bg-blue-500/10 text-blue-600 dark:text-blue-400',
         cyan: 'border-cyan-500/25 bg-cyan-500/10 text-cyan-700 dark:text-cyan-400',
@@ -21,7 +18,7 @@ const badgeVariants = cva(
       }
     },
     defaultVariants: {
-      variant: 'secondary'
+      variant: 'muted'
     }
   }
 );
@@ -34,7 +31,7 @@ const props = withDefaults(
     class?: string;
   }>(),
   {
-    variant: 'secondary'
+    variant: 'muted'
   }
 );
 

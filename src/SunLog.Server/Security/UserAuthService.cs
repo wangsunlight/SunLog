@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using System.Text;
 using SunLog.Core.Models;
+using SunLog.Core.Security;
 using SunLog.Core.Storage;
 
 namespace SunLog.Server.Security;
@@ -18,9 +19,12 @@ public sealed class UserAuthService
     public const string McpTokenPrefix = "sl_mcp_";
     private const string SigningSecretSettingKey = "security.token_signing_secret";
 
+    private sealed record DefaultPwdCache(string PasswordHash, bool IsDefault);
+
     private readonly bool _disableAuth;
     private readonly string? _configuredSecret;
     private byte[] _signingKey;
+    private volatile DefaultPwdCache? _defaultAdminPwdCache;
 
     public bool IsAuthEnabled => !_disableAuth;
 
@@ -93,10 +97,20 @@ public sealed class UserAuthService
         return (parts[1], parts[3], exp);
     }
 
-    public (string? UserId, string? Stamp) ValidateAndExtractClaims(string? token)
+    public bool IsUsingDefaultAdminPassword(UserAccount user)
     {
-        var (uid, stamp, _) = ValidateAndExtractToken(token);
-        return (uid, stamp);
+        if (!IsAuthEnabled || !string.Equals(user.Username, "admin", StringComparison.OrdinalIgnoreCase))
+            return false;
+        if (string.IsNullOrEmpty(user.PasswordHash))
+            return false;
+
+        var cached = _defaultAdminPwdCache;
+        if (cached is not null && string.Equals(cached.PasswordHash, user.PasswordHash, StringComparison.Ordinal))
+            return cached.IsDefault;
+
+        var isDefault = PasswordHasher.Verify("admin123", user.PasswordHash);
+        _defaultAdminPwdCache = new DefaultPwdCache(user.PasswordHash, isDefault);
+        return isDefault;
     }
 
     public static string GenerateMcpToken()

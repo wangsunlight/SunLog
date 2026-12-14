@@ -1,15 +1,17 @@
 using System.Diagnostics;
 using System.Security.Claims;
+using System.Text.RegularExpressions;
+using Microsoft.AspNetCore.Diagnostics;
 using Microsoft.AspNetCore.Http;
 using SunLog.Sdk;
 
 namespace SunLog.Sdk.AspNetCore;
 
 /// <summary>
-/// Captures unhandled ASP.NET Core exceptions and slow requests with full HTTP metadata,
-/// authenticated user claims, breadcrumbs, and Activity TraceId correlation.
+/// Captures unhandled ASP.NET Core exceptions, swallowed HTTP 5xx responses, and configurable slow requests
+/// with full HTTP metadata, authenticated user claims, breadcrumbs, and W3C TraceId correlation.
 /// </summary>
-public sealed class SunLogExceptionMiddleware
+public sealed partial class SunLogExceptionMiddleware
 {
     private readonly RequestDelegate _next;
     private readonly SunLogClient _client;
@@ -23,7 +25,9 @@ public sealed class SunLogExceptionMiddleware
     public async Task InvokeAsync(HttpContext context)
     {
         _client.BeginScopeBreadcrumbs();
-        _client.AddBreadcrumb("http.request", $"{context.Request.Method} {context.Request.Path}{context.Request.QueryString}");
+        _client.AddBreadcrumb("http.request", $"{context.Request.Method} {context.Request.Path}{context.Request.QueryString.Value}");
+        var fallbackTraceId = ResolveFallbackTraceId(context);
+        var options = _client.Options;
         var sw = Stopwatch.StartNew();
 
         try
@@ -31,29 +35,88 @@ public sealed class SunLogExceptionMiddleware
             await _next(context);
             sw.Stop();
 
-            if (sw.Elapsed.TotalMilliseconds >= 1500)
+            var statusCode = context.Response.StatusCode;
+            var elapsedMs = sw.Elapsed.TotalMilliseconds;
+
+            if (options.CaptureHttp5xx && statusCode >= 500)
+            {
+                var handledEx = context.Features.Get<IExceptionHandlerFeature>()?.Error;
+                if (handledEx is not null && !handledEx.Data.Contains("SunLog.Captured"))
+                {
+                    _client.CaptureException(
+                        handledEx,
+                        http: BuildHttpContext(context, statusCode),
+                        userId: ExtractUserId(context),
+                        userEmail: context.User?.FindFirstValue(ClaimTypes.Email),
+                        durationMs: elapsedMs,
+                        traceId: fallbackTraceId);
+                    try { handledEx.Data["SunLog.Captured"] = true; } catch { }
+                }
+                else if (handledEx is null)
+                {
+                    _client.Log(
+                        "error",
+                        $"HTTP {statusCode} {context.Request.Method} {context.Request.Path}",
+                        properties: new Dictionary<string, object?>
+                        {
+                            ["statusCode"] = statusCode,
+                            ["path"] = context.Request.Path.Value ?? "/",
+                            ["method"] = context.Request.Method,
+                            ["source"] = "http_5xx"
+                        },
+                        durationMs: elapsedMs,
+                        userId: ExtractUserId(context),
+                        http: BuildHttpContext(context, statusCode),
+                        traceId: fallbackTraceId,
+                        exceptionType: $"Http{statusCode}Error");
+                }
+            }
+            else if (options.SlowRequestThresholdMs > 0 && elapsedMs >= options.SlowRequestThresholdMs)
             {
                 _client.Log(
                     "warning",
-                    $"Slow HTTP {context.Request.Method} {context.Request.Path} completed in {sw.Elapsed.TotalMilliseconds:F0}ms ({context.Response.StatusCode})",
-                    durationMs: sw.Elapsed.TotalMilliseconds,
+                    $"Slow HTTP {context.Request.Method} {context.Request.Path} completed in {elapsedMs:F0}ms ({statusCode})",
+                    durationMs: elapsedMs,
                     userId: ExtractUserId(context),
-                    http: BuildHttpContext(context, context.Response.StatusCode));
+                    http: BuildHttpContext(context, statusCode),
+                    traceId: fallbackTraceId);
             }
         }
         catch (Exception ex)
         {
             sw.Stop();
-            _client.CaptureException(
-                ex,
-                http: BuildHttpContext(context, 500),
-                userId: ExtractUserId(context),
-                userEmail: context.User?.FindFirstValue(ClaimTypes.Email),
-                durationMs: sw.Elapsed.TotalMilliseconds);
-            try { ex.Data["SunLog.Captured"] = true; } catch { }
+            if (!ex.Data.Contains("SunLog.Captured"))
+            {
+                _client.CaptureException(
+                    ex,
+                    http: BuildHttpContext(context, 500),
+                    userId: ExtractUserId(context),
+                    userEmail: context.User?.FindFirstValue(ClaimTypes.Email),
+                    durationMs: sw.Elapsed.TotalMilliseconds,
+                    traceId: fallbackTraceId);
+                try { ex.Data["SunLog.Captured"] = true; } catch { }
+            }
             throw;
         }
     }
+
+    private static string? ResolveFallbackTraceId(HttpContext context)
+    {
+        if (Activity.Current is { IdFormat: ActivityIdFormat.W3C })
+            return null;
+
+        var raw = context.Request.Headers["traceparent"].ToString();
+        if (string.IsNullOrWhiteSpace(raw))
+            return null;
+
+        var match = TraceparentRegex().Match(raw.Trim());
+        if (!match.Success) return null;
+        var traceId = match.Groups[1].Value.ToLowerInvariant();
+        return traceId.All(c => c == '0') ? null : traceId;
+    }
+
+    [GeneratedRegex(@"^[\da-f]{2}-([\da-f]{32})-[\da-f]{16}-[\da-f]{2}$", RegexOptions.IgnoreCase)]
+    private static partial Regex TraceparentRegex();
 
     private static SunLogHttpContext BuildHttpContext(HttpContext ctx, int statusCode)
     {
@@ -67,17 +130,12 @@ public sealed class SunLogExceptionMiddleware
             {
                 headers[h.Key] = h.Value.ToString();
             }
-            else if (h.Key.Equals("Authorization", StringComparison.OrdinalIgnoreCase))
-            {
-                // Never ship raw Authorization credentials over the wire from client SDK
-                headers[h.Key] = "[REDACTED]";
-            }
         }
 
         return new SunLogHttpContext
         {
             Method = ctx.Request.Method,
-            Url = $"{ctx.Request.Scheme}://{ctx.Request.Host}{ctx.Request.Path}{ctx.Request.QueryString}",
+            Url = $"{ctx.Request.Scheme}://{ctx.Request.Host}{ctx.Request.Path}{ctx.Request.QueryString.Value}",
             StatusCode = statusCode,
             ClientIp = ctx.Connection.RemoteIpAddress?.ToString(),
             UserAgent = ctx.Request.Headers.UserAgent.ToString(),

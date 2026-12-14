@@ -7,6 +7,7 @@ import { CanvasRenderer } from 'echarts/renderers';
 import { Loader2 } from 'lucide-vue-next';
 import type { HistogramBucket } from '@/api';
 import { useTheme } from '@/composables/useTheme';
+import { pad2 } from '@/lib/format';
 
 echarts.use([BarChart, LineChart, GridComponent, TooltipComponent, LegendComponent, CanvasRenderer]);
 
@@ -36,8 +37,9 @@ function renderChart() {
   }
 
   const isDark = theme.value === 'dark';
+  const chartFont = '-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei UI", sans-serif';
   const axisColor = isDark ? '#a1a1aa' : '#71717a';
-  const axisLabel = { color: axisColor, fontSize: 11, fontFamily: 'monospace' };
+  const axisLabel = { color: axisColor, fontSize: 11, fontFamily: chartFont };
   const gridColor = isDark ? 'rgba(161,161,170,0.12)' : '#f4f4f5';
   const tooltipBg = isDark ? '#111114' : '#ffffff';
   const tooltipBorder = isDark ? '#27272a' : '#e4e4e7';
@@ -57,16 +59,15 @@ function renderChart() {
 
   const labels = props.buckets.map((b) => {
     const d = new Date(b.bucketStartUtc);
-    const pad = (n: number) => String(n).padStart(2, '0');
-    const hhmm = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
-    return includeDate ? `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${hhmm}` : hhmm;
+    const hhmm = `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+    return includeDate ? `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${hhmm}` : hhmm;
   });
   const normalData = props.buckets.map((b) => Math.max(0, b.totalCount - b.errorCount - b.warningCount));
   const warnData = props.buckets.map((b) => b.warningCount);
   const errorData = props.buckets.map((b) => b.errorCount);
 
   const isArea = props.mode === 'area';
-  const makeArea = (name: string, color: string, fillTop: string, data: number[], width = 2, dashed = false) => ({
+  const makeArea = (name: string, color: string, fillTop: string, fillBottom: string, data: number[], width = 2, dashed = false) => ({
     name,
     type: 'line',
     smooth: 0.35,
@@ -76,7 +77,7 @@ function renderChart() {
     areaStyle: {
       color: new echarts.graphic.LinearGradient(0, 0, 0, 1, [
         { offset: 0, color: fillTop },
-        { offset: 1, color: 'rgba(37,99,235,0.0)' }
+        { offset: 1, color: fillBottom }
       ])
     },
     data
@@ -84,9 +85,9 @@ function renderChart() {
 
   const series = isArea
     ? [
-        makeArea('常规日志', infoColor, isDark ? 'rgba(59,130,246,0.28)' : 'rgba(37,99,235,0.16)', normalData),
-        makeArea('警告 Warn', warnColor, isDark ? 'rgba(245,158,11,0.22)' : 'rgba(245,158,11,0.14)', warnData, 2, true),
-        makeArea('错误 Error/Fatal', errColor, isDark ? 'rgba(239,68,68,0.3)' : 'rgba(239,68,68,0.18)', errorData, 2.2)
+        makeArea('常规日志', infoColor, isDark ? 'rgba(59,130,246,0.28)' : 'rgba(37,99,235,0.16)', 'rgba(37,99,235,0)', normalData),
+        makeArea('警告 Warn', warnColor, isDark ? 'rgba(245,158,11,0.22)' : 'rgba(245,158,11,0.14)', 'rgba(245,158,11,0)', warnData, 2, true),
+        makeArea('错误 Error/Fatal', errColor, isDark ? 'rgba(239,68,68,0.3)' : 'rgba(239,68,68,0.18)', 'rgba(239,68,68,0)', errorData, 2.2)
       ]
     : [
         { name: '常规日志', type: 'bar', stack: 'total', barMaxWidth: 16, itemStyle: { color: infoColor, borderRadius: [0, 0, 2, 2] }, data: normalData },
@@ -98,6 +99,7 @@ function renderChart() {
     {
       backgroundColor: 'transparent',
       animationDuration: 280,
+      textStyle: { fontFamily: chartFont },
       tooltip: {
         trigger: 'axis',
         backgroundColor: tooltipBg,
@@ -149,10 +151,11 @@ onMounted(() => {
   }
 });
 
-watch(() => [props.buckets, props.mode, theme.value], renderChart, { deep: true });
+watch(() => [props.buckets, props.mode, theme.value], renderChart);
 
 onBeforeUnmount(() => {
   ro?.disconnect();
+  ro = null;
   chart?.dispose();
   chart = null;
 });

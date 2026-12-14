@@ -39,8 +39,8 @@ const emit = defineEmits<{
           'rounded-md font-medium whitespace-nowrap transition-all',
           size === 'xs' ? 'px-2 py-1 text-[11px]' : 'px-2.5 py-1 text-xs',
           modelValue === opt.value
-            ? 'bg-card text-foreground shadow-2xs ring-1 ring-border/60'
-            : 'text-muted-foreground hover:text-foreground'
+            ? 'bg-card text-foreground shadow-2xs ring-1 ring-border/70 dark:bg-zinc-800 dark:ring-zinc-700'
+            : 'text-foreground/70 hover:text-foreground'
         )
       "
       @click="emit('update:modelValue', opt.value)"

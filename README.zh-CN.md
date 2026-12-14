@@ -23,7 +23,7 @@
 
 ## ✨ 为什么选择 SunLog？
 
-传统自建日志与异常追踪方案动辄需要 Elasticsearch + Redis + Kafka + 8GB+ 内存。**SunLog** 将 ASP.NET Core 后端、Vue 3 现代中文控制台、前端 SourceMap 还原、告警引擎、RBAC 权限隔离与 MCP Server 全部打包为**单一轻量级容器**，个人或中小团队从零配置 SQLite 10 秒起步，业务增长后无需修改业务代码即可平滑切换至 PostgreSQL、MySQL、ClickHouse 或 Apache Doris：
+传统自建日志与异常追踪方案动辄需要 Elasticsearch + Redis + Kafka + 8GB+ 内存。**SunLog** 将 ASP.NET Core 后端、Vue 3 现代中文控制台、告警引擎、RBAC 权限隔离与 MCP Server 全部打包为**单一轻量级容器**，个人或中小团队从零配置 SQLite 10 秒起步，业务增长后无需修改业务代码即可平滑切换至 PostgreSQL、MySQL、ClickHouse 或 Apache Doris：
 
 - **单容器现代控制台**：内置 Vue 3 + **shadcn-vue**（Reka UI + Tailwind CSS v4）+ ECharts 开发者控制台（清爽浅色默认 + Linear 暗夜极客主题一键秒切），提供等宽 **原始日志终端流 Tab**（`tail -f` 风格 + SSE 实时流）与结构化表格双视图。
 - **完整用户体系与项目级 RBAC 权限隔离**：默认启用认证鉴权，PBKDF2-SHA256 加盐密码哈希 + HMAC-SHA256 会话令牌，支持 **超级管理员 / 研发成员 / 只读成员** 三级角色与 SQL 下推的项目级隔离（全覆盖控制台 API 与 `/mcp`）。
@@ -33,8 +33,8 @@
   - **PostgreSQL 15+**：Npgsql Binary `COPY` 极速导入 + `JSONB` + `GIN` 全文索引。
   - **ClickHouse**：`ReplacingMergeTree` 按天分区 + 批次范围 `FINAL` 去重 + `tokenbf_v1` 索引 + `ClickHouseBulkCopy`。
   - **Apache Doris**：`UNIQUE KEY` Merge-on-Write + 原生 HTTP Stream Load（自动处理 FE→BE 307 重定向）+ 倒排全文索引 + MySQL 协议查询。
-- **智能堆栈指纹聚合与前端 SourceMap v3 还原**：自动归一化 C# 异步状态机噪声（`<CreateAsync>d__14.MoveNext()`）、动态 GUID/订单号、URL 查询参数与 V8 JS 栈帧（`new Foo` / `[as alias]`），在指纹聚合前即通过 SourceMap 还原 `.vue`/`.ts` 源码上下文，精准检测 **已修复 → 版本回归（Regressed）**。
-- **高吞吐、不丢数据、零侵入管线**：无锁有界内存队列 + 分库隔离磁盘 WAL（含坏行隔离熔断）+ 微批写入 + Gzip 压缩 + 尾部智能采样 + 入库前 **PII 敏感凭据自动脱敏**（自动擦除 JWT、Bearer/Basic 鉴权、OpenAI/Stripe/GitHub/AWS 密钥、数据库连接密码与 URL 敏感参数）。
+- **智能堆栈指纹聚合**：自动归一化 C# 异步状态机噪声（`<CreateAsync>d__14.MoveNext()`）、动态 GUID/订单号、URL 查询参数与 V8/Firefox/Safari JS 栈帧，将重复报错自动归并成可追踪的异常项。
+- **高吞吐、不丢数据、零侵入管线**：无锁有界内存队列 + 分库隔离磁盘 WAL（含坏行隔离熔断）+ 微批写入 + Gzip 压缩 + 尾部智能采样。
 - **自研双端零依赖 SDK + 全协议兼容**：
   - `.NET SDK`（`SunLog.Sdk` + `SunLog.Sdk.AspNetCore`，零第三方 NuGet 依赖，两行代码接入）。
   - 前端 `@sunlog/browser`（Vue 3 插件，零运行时依赖，有界离线队列 + 分片 `sendBeacon` 可靠上报）。
@@ -49,24 +49,24 @@
   <tr>
     <td width="50%">
       <strong>总览仪表盘 · Linear 暗夜极客模式</strong><br/>
-      <sub>24 小时 ECharts 面积/柱状时序分布、服务异常热点与高频异常回归状态</sub>
+      <sub>24 小时 ECharts 面积/柱状时序分布、服务异常热点与高频异常</sub>
       <img src="./docs/screenshots/overview-dark.png" alt="SunLog 总览仪表盘（暗夜模式）" width="100%" />
     </td>
     <td width="50%">
-      <strong>异常聚合与 Vue 3 SourceMap v3 源码还原</strong><br/>
-      <sub>前端压缩堆栈自动还原至 <code>CheckoutView.vue:6</code> 原始行号、代码片段与用户面包屑</sub>
-      <img src="./docs/screenshots/issues-detail.png" alt="SunLog 异常聚合与 SourceMap 源码还原" width="100%" />
+      <strong>异常聚合与结构化调用堆栈</strong><br/>
+      <sub>结构化调用栈帧、HTTP 请求上下文、用户行为面包屑与链路瀑布</sub>
+      <img src="./docs/screenshots/issues-detail.png" alt="SunLog 异常聚合详情" width="100%" />
     </td>
   </tr>
   <tr>
     <td width="50%">
-      <strong>原始日志终端流与自动 PII 脱敏</strong><br/>
-      <sub><code>tail -f</code> 风格终端视图、SSE Live Tail、敏感凭据自动 <code>[REDACTED]</code> 与 Trace 链路胶囊</sub>
+      <strong>原始日志终端流与实时尾随</strong><br/>
+      <sub><code>tail -f</code> 风格终端视图、SSE Live Tail、常用查询视图与 Trace 链路胶囊</sub>
       <img src="./docs/screenshots/logs-raw.png" alt="SunLog 原始日志终端流" width="100%" />
     </td>
     <td width="50%">
       <strong>项目管理与 MCP 个人凭证配置</strong><br/>
-      <sub>独立数据保留策略、API Key 轮换、SourceMap 托管与一键复制 IDE MCP 配置</sub>
+      <sub>独立数据保留策略、API Key 轮换与一键复制 IDE MCP 配置</sub>
       <img src="./docs/screenshots/mcp-token.png" alt="SunLog MCP 个人凭证弹窗" width="100%" />
     </td>
   </tr>
@@ -93,11 +93,11 @@ flowchart LR
 
     subgraph Server["SunLog Server (.NET 10 单容器)"]
         ING["摄取网关\n(按 Key/IP 限流 + Gzip)"]
-        PIPE["异步摄取管线\n(内存通道 + 磁盘 WAL + PII 脱敏\n+ SourceMap 还原 + 指纹聚合)"]
+        PIPE["异步摄取管线\n(内存通道 + 磁盘 WAL + 指纹聚合)"]
         ALERT["告警引擎\n(SSRF 防护 + 冷却防风暴)"]
         TAIL["SSE Live Tail 推送"]
         UI["内置 Vue 3 控制台"]
-        MCP["Streamable HTTP /mcp\n(RBAC + 6 个工具)"]
+        MCP["Streamable HTTP /mcp\n(RBAC + 10 个工具)"]
     end
 
     subgraph Storage["可插拔存储层"]
@@ -181,16 +181,7 @@ app.use(SunLogVuePlugin, {
 app.mount('#app');
 ```
 
-### 3. 前端 SourceMap v3 构建期上传（CI）
-
-```bash
-curl -X POST "http://localhost:5100/api/v1/sourcemaps?release=1.0.0&fileName=app.9f3a2c.js.map" \
-  -H "X-SunLog-Key: <你的项目_API_Key>" \
-  -H "Content-Type: application/json" \
-  --data-binary @dist/assets/app.9f3a2c.js.map
-```
-
-### 4. Serilog / Seq CLEF & OpenTelemetry OTLP 零改造接入
+### 3. Serilog / Seq CLEF & OpenTelemetry OTLP 零改造接入
 
 - **Serilog / Seq**：直接复用 `WriteTo.Seq("http://localhost:5100", apiKey: "...")`，服务端原生支持 `POST /api/events/raw`。
 - **OpenTelemetry OTLP**：推送 OTLP HTTP/JSON 日志至 `POST http://localhost:5100/v1/logs`（请求头附带 `X-SunLog-Key`）。
@@ -217,16 +208,20 @@ curl -X POST "http://localhost:5100/api/v1/sourcemaps?release=1.0.0&fileName=app
 
 > 每位登录用户均可在控制台右上角账号菜单中点击 **「MCP 个人凭证」**（或调用 `POST /api/auth/mcp-token`）创建、轮换或吊销专属的 `sl_mcp_...` 凭证；数据库仅保存 SHA-256 哈希，凭证仅限调用 `/mcp` 并严格继承账号的角色与项目级 RBAC 权限隔离。
 
-### 内置 6 个核心 MCP 工具
+### 内置 10 个核心 MCP 工具
 
 | 工具名称 | 功能说明 |
 | :--- | :--- |
 | `list_projects` | 列出当前用户有权访问的项目清单（仅返回元数据，绝不暴露上报 API Key）。 |
-| `list_issues` | 按项目、状态（`Open`/`Fixed`/`Ignored`/`Regressed`）、服务名与关键词检索聚合异常。 |
-| `get_issue_detail` | 获取指定 Issue 的完整堆栈（含 SourceMap 源码还原）、HTTP 上下文、用户面包屑与关联链路。 |
-| `search_logs` | 按全文关键词、项目、服务名、`traceId` 与最低日志级别检索日志。 |
+| `get_dashboard_summary` | 按项目、环境与时间窗获取线上健康快照（事件量、错误率、环比变化、活跃异常数、Top 服务热点与高频异常）。 |
+| `list_issues` | 按项目、环境、状态（`Open`/`Fixed`/`Ignored`）、活跃态、服务名与关键词检索聚合异常，支持按影响用户数排序。 |
+| `get_issue_detail` | 获取指定 Issue 的完整堆栈、HTTP 上下文、用户面包屑、关联链路与团队/AI 排查笔记时间线。 |
+| `search_logs` | 按全文关键词、项目、环境、服务名、来源、用户、版本、最小耗时、时间范围、`traceId` 与最低级别检索日志。 |
+| `get_surrounding_logs` | 按指定日志 `eventId` 拉取同一服务前后 ±N 秒窗口内的上下文日志（无 TraceId 时的故障现场还原）。 |
 | `get_trace_timeline` | 按 `traceId`（可选 `projectId` 隔离）拉取跨前后端与微服务的完整时间线日志。 |
-| `resolve_issue` | 更新异常生命周期状态（`Open`/`Fixed`/`Ignored`）并记录修复版本号以自动监测回归（需研发/管理员权限）。 |
+| `list_alerts` | 列出当前用户可见项目的告警规则及近期推送历史（绝不暴露 Webhook 地址与加签密钥）。 |
+| `resolve_issue` | 更新异常生命周期状态（`Open`/`Fixed`/`Ignored`）及可选定时忽略 `snoozeHours`（需研发/管理员权限）。 |
+| `add_issue_comment` | 将 IDE AI 排查完成的根因分析、修复说明与 Commit / PR 链接直接回写到对应 Issue 的团队时间线中（需研发/管理员权限）。 |
 
 ---
 
@@ -242,10 +237,12 @@ curl -X POST "http://localhost:5100/api/v1/sourcemaps?release=1.0.0&fileName=app
 | `SUNLOG_ADMIN_PASSWORD` | `admin123` | 首次初始化超级管理员 `admin` 的默认密码。 |
 | `SUNLOG_TOKEN_SECRET` | *（自动持久化生成）* | 多副本部署建议显式指定固定 HMAC-SHA256 签名密钥。 |
 | `SUNLOG_REQUIRE_API_KEY` | `false` | 生产环境建议设为 `true`，拒绝无 `X-SunLog-Key` 的匿名上报。 |
-| `SUNLOG_CORS_ORIGINS` | *（空）* | 允许浏览器前端 SDK 跨域上报的 Origin 列表（逗号分隔）。 |
+| `SUNLOG_CORS_ORIGINS` | *（空）* | 允许携带凭证跨域访问控制台 API 的 Origin 列表（逗号分隔；前端遥测上报接口独立通过 `X-SunLog-Key` 鉴权）。 |
 | `SUNLOG_TRUSTED_PROXIES` | *（空）* | 反向代理可信 IP / CIDR 列表，用于准确识别 `X-Forwarded-For` 与 HTTPS Cookie。 |
 | `SUNLOG_ALLOW_PRIVATE_WEBHOOKS` | `false` | 默认拦截内网/回环/IPv6 映射地址防 SSRF；如需向内网机器人推送再设为 `true`。 |
-| `SUNLOG_SOURCEMAP_DIR` | `data/sourcemaps` | 前端 SourceMap `.map` 文件持久化存储目录。 |
+| `SUNLOG_PUBLIC_BASE_URL` | *（空）* | 控制台公开访问地址（如 `https://log.company.com`），用于飞书/钉钉/企微告警卡片附带异常详情深链（亦可在「系统运维」页动态配置）。 |
+| `SUNLOG_METRICS_TOKEN` | *（空）* | 可选静态 Bearer 令牌，供 Prometheus 采集器无需管理员会话拉取 `GET /metrics`。 |
+| `SUNLOG_ALLOW_ANONYMOUS_METRICS` | `false` | 仅限隔离内网环境下设为 `true` 以允许匿名抓取 `GET /metrics`。 |
 | `SUNLOG_DISABLE_AUTH` | `false` | 关闭鉴权开关——**仅限完全隔离的本地开发调试使用**。 |
 
 ---
@@ -256,7 +253,7 @@ curl -X POST "http://localhost:5100/api/v1/sourcemaps?release=1.0.0&fileName=app
 
 | 压测指标 | 实测结果 |
 | :--- | :--- |
-| **PII 自动脱敏 + 智能堆栈指纹引擎** | **171,514 条/秒**（1 万条仅 58 ms） |
+| **智能堆栈指纹引擎** | **171,514+ 条/秒** |
 | **SQLite WAL + FTS5 Trigram 批量写入** | **33,328 条/秒**（1 万条仅 300 ms） |
 | **24 小时时序分桶聚合查询** | **6.26 ms**（25 个时间桶） |
 | **服务端进程常驻内存（Working Set）** | **84.3 MB** |

@@ -15,6 +15,7 @@ namespace SunLog.Storage.Sqlite;
 public sealed class SqliteSunLogStorage : DapperRelationalStore
 {
     private readonly string _connectionString;
+    private readonly string _targetFingerprint;
     private string? _jsonIterator;
 
     public SqliteSunLogStorage(string connectionString) : base("sqlite")
@@ -23,12 +24,20 @@ public sealed class SqliteSunLogStorage : DapperRelationalStore
             ? "Data Source=data/sunlog.db;Cache=Shared"
             : connectionString;
 
-        EnsureDirectoryExists(_connectionString);
+        var csb = new SqliteConnectionStringBuilder(_connectionString);
+        var normalizedTarget = string.IsNullOrWhiteSpace(csb.DataSource) ||
+            string.Equals(csb.DataSource, ":memory:", StringComparison.OrdinalIgnoreCase)
+            ? _connectionString
+            : Path.GetFullPath(csb.DataSource);
+        _targetFingerprint = StorageHelpers.ComputeTargetFingerprint("sqlite", normalizedTarget);
+
+        EnsureDirectoryExists(csb);
     }
 
-    private static void EnsureDirectoryExists(string connStr)
+    public override string TargetFingerprint => _targetFingerprint;
+
+    private static void EnsureDirectoryExists(SqliteConnectionStringBuilder csb)
     {
-        var csb = new SqliteConnectionStringBuilder(connStr);
         if (!string.IsNullOrWhiteSpace(csb.DataSource) &&
             !string.Equals(csb.DataSource, ":memory:", StringComparison.OrdinalIgnoreCase))
         {
@@ -53,6 +62,7 @@ public sealed class SqliteSunLogStorage : DapperRelationalStore
             platform TEXT NOT NULL,
             api_key TEXT NOT NULL UNIQUE,
             retention_days INTEGER NOT NULL DEFAULT 30,
+            daily_event_quota INTEGER NOT NULL DEFAULT 0,
             created_at TEXT NOT NULL
         );
 
@@ -69,9 +79,7 @@ public sealed class SqliteSunLogStorage : DapperRelationalStore
             level INTEGER NOT NULL,
             first_seen_at TEXT NOT NULL,
             last_seen_at TEXT NOT NULL,
-            first_release TEXT NOT NULL,
-            last_release TEXT NOT NULL,
-            fixed_in_release TEXT,
+            snooze_until TEXT,
             total_occurrences INTEGER NOT NULL DEFAULT 1,
             affected_users INTEGER NOT NULL DEFAULT 0,
             sample_event_id TEXT,
@@ -80,6 +88,37 @@ public sealed class SqliteSunLogStorage : DapperRelationalStore
 
         CREATE INDEX IF NOT EXISTS idx_stacks_project_status_last
             ON sunlog_issue_stacks(project_id, status, last_seen_at DESC);
+
+        CREATE TABLE IF NOT EXISTS sunlog_issue_activities (
+            id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL,
+            issue_id TEXT NOT NULL,
+            activity_type TEXT NOT NULL,
+            actor_user_id TEXT,
+            actor_name TEXT NOT NULL,
+            content TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            created_at_ms INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_issue_activities_issue_ts
+            ON sunlog_issue_activities(issue_id, created_at_ms ASC);
+        CREATE INDEX IF NOT EXISTS idx_issue_activities_project
+            ON sunlog_issue_activities(project_id);
+
+        CREATE TABLE IF NOT EXISTS sunlog_saved_views (
+            id TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL,
+            project_id TEXT,
+            name TEXT NOT NULL,
+            query_json TEXT NOT NULL,
+            is_shared INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL,
+            created_at_ms INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_saved_views_user
+            ON sunlog_saved_views(user_id, created_at_ms DESC);
+        CREATE INDEX IF NOT EXISTS idx_saved_views_shared
+            ON sunlog_saved_views(is_shared, created_at_ms DESC);
 
         CREATE TABLE IF NOT EXISTS sunlog_stack_users (
             stack_id TEXT NOT NULL,
@@ -104,9 +143,33 @@ public sealed class SqliteSunLogStorage : DapperRelationalStore
             cooldown_minutes INTEGER NOT NULL,
             channel_type TEXT NOT NULL,
             webhook_url TEXT NOT NULL,
+            webhook_secret TEXT,
+            environment TEXT,
+            min_level INTEGER,
+            service_name TEXT,
             enabled INTEGER NOT NULL,
             last_triggered_at TEXT
         );
+
+        CREATE TABLE IF NOT EXISTS sunlog_alert_deliveries (
+            id TEXT PRIMARY KEY,
+            rule_id TEXT NOT NULL,
+            rule_name TEXT NOT NULL,
+            project_id TEXT NOT NULL,
+            issue_id TEXT,
+            issue_title TEXT,
+            channel_type TEXT NOT NULL,
+            trigger_reason TEXT NOT NULL,
+            success INTEGER NOT NULL,
+            status_code INTEGER NOT NULL,
+            message TEXT NOT NULL,
+            sent_at TEXT NOT NULL,
+            sent_at_ms INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_alert_deliveries_proj_ts
+            ON sunlog_alert_deliveries(project_id, sent_at_ms DESC);
+        CREATE INDEX IF NOT EXISTS idx_alert_deliveries_rule_ts
+            ON sunlog_alert_deliveries(rule_id, sent_at_ms DESC);
 
         CREATE TABLE IF NOT EXISTS sunlog_users (
             id TEXT PRIMARY KEY,
@@ -116,6 +179,7 @@ public sealed class SqliteSunLogStorage : DapperRelationalStore
             password_hash TEXT NOT NULL,
             role INTEGER NOT NULL,
             enabled INTEGER NOT NULL DEFAULT 1,
+            must_change_password INTEGER NOT NULL DEFAULT 0,
             created_at TEXT NOT NULL,
             last_login_at TEXT
         );
@@ -140,6 +204,22 @@ public sealed class SqliteSunLogStorage : DapperRelationalStore
             key TEXT PRIMARY KEY,
             value TEXT NOT NULL
         );
+
+        CREATE TABLE IF NOT EXISTS sunlog_audit_logs (
+            id TEXT PRIMARY KEY,
+            actor_user_id TEXT,
+            actor_username TEXT NOT NULL,
+            action TEXT NOT NULL,
+            target_type TEXT NOT NULL,
+            target_id TEXT,
+            project_id TEXT,
+            summary TEXT NOT NULL,
+            client_ip TEXT,
+            created_at TEXT NOT NULL,
+            created_at_ms INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_audit_logs_ts ON sunlog_audit_logs(created_at_ms DESC);
+        CREATE INDEX IF NOT EXISTS idx_audit_logs_action_ts ON sunlog_audit_logs(action, created_at_ms DESC);
 
         CREATE TABLE IF NOT EXISTS sunlog_events (
             id TEXT PRIMARY KEY,
@@ -168,6 +248,8 @@ public sealed class SqliteSunLogStorage : DapperRelationalStore
         );
 
         CREATE INDEX IF NOT EXISTS idx_events_project_ts ON sunlog_events(project_id, timestamp_ms DESC);
+        CREATE INDEX IF NOT EXISTS idx_events_proj_svc_ts ON sunlog_events(project_id, service_name, timestamp_ms DESC);
+        CREATE INDEX IF NOT EXISTS idx_events_proj_env ON sunlog_events(project_id, environment);
         CREATE INDEX IF NOT EXISTS idx_events_stack_ts ON sunlog_events(stack_hash, timestamp_ms DESC);
         CREATE INDEX IF NOT EXISTS idx_events_trace ON sunlog_events(trace_id);
         CREATE INDEX IF NOT EXISTS idx_events_ts ON sunlog_events(timestamp_ms DESC);

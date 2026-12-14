@@ -3,12 +3,10 @@ using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Text;
 using System.Text.Json;
-using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using SunLog.Core.Models;
-using SunLog.Core.Security;
 using SunLog.Core.Serialization;
 using SunLog.Core.Stacking;
 using SunLog.Core.Storage;
@@ -123,7 +121,6 @@ public sealed class DeepAuditRound2RegressionTests
     public async Task P0_FailedProjectDelete_DoesNotBlockFutureIngestionForExistingProject()
     {
         var tempDir = Path.Combine(Path.GetTempPath(), $"sunlog-r2-delfail-{Guid.NewGuid():N}");
-        FailDeleteMetadataStore? wrapper = null;
 
         await using var factory = CreateFactory(tempDir, services =>
         {
@@ -133,8 +130,7 @@ public sealed class DeepAuditRound2RegressionTests
             services.Remove(evDesc);
 
             var sqlite = new SqliteSunLogStorage($"Data Source={Path.Combine(tempDir, "r2.db")};Cache=Shared");
-            wrapper = new FailDeleteMetadataStore(sqlite) { FailDelete = true };
-            services.AddSingleton<ISunLogMetadataStore>(wrapper);
+            services.AddSingleton<ISunLogMetadataStore>(new FailDeleteMetadataStore(sqlite) { FailDelete = true });
             services.AddSingleton<ISunLogEventStore>(sqlite);
         });
 
@@ -352,7 +348,7 @@ public sealed class DeepAuditRound2RegressionTests
     }
 
     [Fact]
-    public async Task P1_ServiceAndEnvironmentStackIsolation_AlertBackfillAndPerStackCooldown_OtlpClefPartialRejects_SourceMap_And_StrictQueryValidation()
+    public async Task P1_ServiceAndEnvironmentStackIsolation_AlertBackfillAndPerStackCooldown_OtlpClefPartialRejects_And_StrictQueryValidation()
     {
         var tempDir = Path.Combine(Path.GetTempPath(), $"sunlog-r2-all-{Guid.NewGuid():N}");
         await using var factory = CreateFactory(tempDir);
@@ -405,11 +401,11 @@ public sealed class DeepAuditRound2RegressionTests
             // 4 historical errors spaced 4 hours apart + 1 now (only 1 within last 5 min, threshold = 2!) -> 0 alerts!
             await alertEngine.EvaluateAsync(
             [
-                new StackUpsertResult(backfillStack, false, false, now.AddHours(-16)),
-                new StackUpsertResult(backfillStack, false, false, now.AddHours(-12)),
-                new StackUpsertResult(backfillStack, false, false, now.AddHours(-8)),
-                new StackUpsertResult(backfillStack, false, false, now.AddHours(-4)),
-                new StackUpsertResult(backfillStack, false, false, now)
+                new StackUpsertResult(backfillStack, false, now.AddHours(-16)),
+                new StackUpsertResult(backfillStack, false, now.AddHours(-12)),
+                new StackUpsertResult(backfillStack, false, now.AddHours(-8)),
+                new StackUpsertResult(backfillStack, false, now.AddHours(-4)),
+                new StackUpsertResult(backfillStack, false, now)
             ]);
             await Task.Delay(120);
             Assert.Equal(0, Volatile.Read(ref alertHits));
@@ -419,10 +415,10 @@ public sealed class DeepAuditRound2RegressionTests
             var sameProjB = new IssueStack { Id = "stk-sb", ProjectId = "proj-default", StackHash = "hash-sb", Title = "Issue B", ServiceName = "svc" };
             await alertEngine.EvaluateAsync(
             [
-                new StackUpsertResult(sameProjA, false, false, now),
-                new StackUpsertResult(sameProjA, false, false, now.AddSeconds(1)),
-                new StackUpsertResult(sameProjB, false, false, now),
-                new StackUpsertResult(sameProjB, false, false, now.AddSeconds(1))
+                new StackUpsertResult(sameProjA, false, now),
+                new StackUpsertResult(sameProjA, false, now.AddSeconds(1)),
+                new StackUpsertResult(sameProjB, false, now),
+                new StackUpsertResult(sameProjB, false, now.AddSeconds(1))
             ]);
             await Task.Delay(150);
             Assert.Equal(2, Volatile.Read(ref alertHits));
@@ -465,33 +461,7 @@ public sealed class DeepAuditRound2RegressionTests
                 Assert.Equal(2, doc.RootElement.GetProperty("rejected").GetInt32());
             }
 
-            // 4. SourceMap: distinct versions ("1.0.0+1" vs "1.0.0_1") do NOT overwrite each other; unmapped/pre-col frames return null
-            var sym = new SourceMapSymbolicator(Path.Combine(tempDir, "sm-r2"));
-            const string mapV1 = """{"version":3,"sources":["src/v1.ts"],"names":["fnV1"],"mappings":"KACAA,K"}""";
-            // VLQ: K=+5 (genCol=5, src=0, origLine=1, origCol=0, name=0), then 1-field unmapped segment K (+5 => genCol=10 unmapped!)
-            const string mapV2 = """{"version":3,"sources":["src/v2.ts"],"names":["fnV2"],"mappings":"AACAA"}""";
-            await sym.SaveAsync("proj-default", "1.0.0+1", "app.js.map", mapV1);
-            await sym.SaveAsync("proj-default", "1.0.0_1", "app.js.map", mapV2);
-
-            var artifacts = sym.ListArtifacts("proj-default");
-            Assert.Equal(2, artifacts.Count);
-            Assert.Contains(artifacts, a => a.Release == "1.0.0+1");
-            Assert.Contains(artifacts, a => a.Release == "1.0.0_1");
-
-            // Col 1 (0-based col 0) is BEFORE first segment (genCol=5) -> MUST return null!
-            Assert.Null(sym.TrySymbolicateFrame("proj-default", "1.0.0+1", new StackFrameInfo { FileName = "app.js", LineNumber = 1, ColumnNumber = 1 }));
-            // Col 6 (0-based col 5) hits mapped segment -> src/v1.ts fnV1
-            var mappedV1 = sym.TrySymbolicateFrame("proj-default", "1.0.0+1", new StackFrameInfo { FileName = "app.js", LineNumber = 1, ColumnNumber = 6 });
-            Assert.NotNull(mappedV1);
-            Assert.Equal("src/v1.ts", mappedV1!.OriginalFileName);
-            Assert.Equal("fnV1", mappedV1.Function);
-            // Col 12 (0-based col 11) is inside 1-field unmapped region (genCol=10) -> MUST return null!
-            Assert.Null(sym.TrySymbolicateFrame("proj-default", "1.0.0+1", new StackFrameInfo { FileName = "app.js", LineNumber = 1, ColumnNumber = 12 }));
-            // Separate version 1.0.0_1 remained intact (NOT overwritten!)
-            var mappedV2 = sym.TrySymbolicateFrame("proj-default", "1.0.0_1", new StackFrameInfo { FileName = "app.js", LineNumber = 1, ColumnNumber = 1 });
-            Assert.Equal("src/v2.ts", mappedV2!.OriginalFileName);
-
-            // 5. Strict query parameter validation rejects invalid dates, inverted ranges, bad pages, and bad enums with 400
+            // 4. Strict query parameter validation rejects invalid dates, inverted ranges, bad pages, and bad enums with 400
             foreach (var badUrl in new[]
             {
                 "/api/events?page=0",

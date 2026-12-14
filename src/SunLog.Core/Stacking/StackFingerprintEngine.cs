@@ -63,8 +63,6 @@ public sealed partial class StackFingerprintEngine
         {
             foreach (var frame in appFrames)
             {
-                if (!string.IsNullOrWhiteSpace(frame.OriginalFileName))
-                    signatureBuilder.Append(frame.OriginalFileName).Append(':');
                 signatureBuilder.Append(NormalizeFunctionName(frame.Function)).Append(';');
             }
         }

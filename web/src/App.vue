@@ -27,6 +27,8 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   Plug,
+  Search,
+  ServerCog,
   Sun,
   Terminal,
   Users,
@@ -43,6 +45,8 @@ import UiSelect from '@/components/ui/UiSelect.vue';
 import UiDialog from '@/components/ui/UiDialog.vue';
 import UiInput from '@/components/ui/UiInput.vue';
 import McpTokenDialog from '@/components/McpTokenDialog.vue';
+import CommandPalette from '@/components/CommandPalette.vue';
+import BrandLogo from '@/components/BrandLogo.vue';
 
 const OverviewView = defineAsyncComponent(() => import('@/views/OverviewView.vue'));
 const IssuesView = defineAsyncComponent(() => import('@/views/IssuesView.vue'));
@@ -50,9 +54,10 @@ const LogsView = defineAsyncComponent(() => import('@/views/LogsView.vue'));
 const ProjectsView = defineAsyncComponent(() => import('@/views/ProjectsView.vue'));
 const AlertsView = defineAsyncComponent(() => import('@/views/AlertsView.vue'));
 const UsersView = defineAsyncComponent(() => import('@/views/UsersView.vue'));
+const SystemView = defineAsyncComponent(() => import('@/views/SystemView.vue'));
 
-type NavKey = 'overview' | 'issues' | 'logs' | 'projects' | 'alerts' | 'users';
-const validTabs = new Set<NavKey>(['overview', 'issues', 'logs', 'projects', 'alerts', 'users']);
+type NavKey = 'overview' | 'issues' | 'logs' | 'projects' | 'alerts' | 'users' | 'system';
+const validTabs = new Set<NavKey>(['overview', 'issues', 'logs', 'projects', 'alerts', 'users', 'system']);
 
 const { theme, toggleTheme } = useTheme();
 
@@ -68,6 +73,7 @@ const AUTH_SYNC_KEY = 'sunlog-auth-sync';
 
 const isAdmin = computed(() => currentUser.value?.role === 'admin');
 const canWrite = computed(() => currentUser.value?.role === 'admin' || currentUser.value?.role === 'developer');
+const mustChangePassword = computed(() => Boolean(authenticated.value && currentUser.value?.mustChangePassword));
 
 // Layout & navigation
 const collapsed = ref(false);
@@ -79,12 +85,15 @@ const selectedIssueId = ref<string>('');
 const selectedTraceId = ref<string>('');
 const selectedServiceName = ref<string>('');
 const initialLogMinLevel = ref<string>('');
+const initialLogEnvironment = ref<string>('');
+const hasMcpToken = ref(false);
 
-// Change password & MCP personal token modals
+// Change password, MCP personal token & Cmd+K command palette modals
 const pwdModalOpen = ref(false);
 const pwdSubmitting = ref(false);
 const pwdForm = reactive({ oldPassword: '', newPassword: '', confirmPassword: '' });
 const mcpModalOpen = ref(false);
+const cmdPaletteOpen = ref(false);
 useModalEscape(() => mobileNavOpen.value, () => { mobileNavOpen.value = false; });
 
 const navItems = computed(() => {
@@ -97,6 +106,7 @@ const navItems = computed(() => {
   ];
   if (isAdmin.value) {
     base.push({ key: 'users', label: '用户与权限', icon: Users });
+    base.push({ key: 'system', label: '系统运维', icon: ServerCog });
   }
   return base;
 });
@@ -117,7 +127,7 @@ const projectOptions = computed(() => {
 
 function enforceTabAccess() {
   if (!currentUser.value) return;
-  if (activeTab.value === 'users' && !isAdmin.value) {
+  if ((activeTab.value === 'users' || activeTab.value === 'system') && !isAdmin.value) {
     activeTab.value = 'overview';
     syncUrl(true);
   }
@@ -133,23 +143,43 @@ function readStateFromUrl() {
   selectedTraceId.value = sp.get('traceId') ?? '';
   selectedServiceName.value = sp.get('service') ?? '';
   initialLogMinLevel.value = sp.get('minLevel') ?? '';
+  initialLogEnvironment.value = sp.get('env') ?? '';
   if (authenticated.value) enforceTabAccess();
 }
 
-function syncUrl(replace = false) {
+function syncUrl(replace = false, syncLogProps = false) {
   if (typeof window === 'undefined') return;
-  const sp = new URLSearchParams();
+  const sp = new URLSearchParams(activeTab.value === 'logs' ? window.location.search : '');
   if (activeTab.value !== 'overview') sp.set('tab', activeTab.value);
+  else sp.delete('tab');
   if (selectedProjectId.value) sp.set('projectId', selectedProjectId.value);
+  else sp.delete('projectId');
   if (activeTab.value === 'issues' && selectedIssueId.value) sp.set('issueId', selectedIssueId.value);
-  if (activeTab.value === 'logs' && selectedTraceId.value) sp.set('traceId', selectedTraceId.value);
-  if (activeTab.value === 'logs' && selectedServiceName.value) sp.set('service', selectedServiceName.value);
-  if (activeTab.value === 'logs' && initialLogMinLevel.value) sp.set('minLevel', initialLogMinLevel.value);
+  else sp.delete('issueId');
+  if (activeTab.value === 'logs' && syncLogProps) {
+    if (selectedTraceId.value) sp.set('traceId', selectedTraceId.value);
+    else sp.delete('traceId');
+    if (selectedServiceName.value) sp.set('service', selectedServiceName.value);
+    else sp.delete('service');
+    if (initialLogMinLevel.value) sp.set('minLevel', initialLogMinLevel.value);
+    else sp.delete('minLevel');
+    if (initialLogEnvironment.value) sp.set('env', initialLogEnvironment.value);
+    else sp.delete('env');
+  }
   const q = sp.toString();
   const next = `${window.location.pathname}${q ? `?${q}` : ''}`;
   if (next === `${window.location.pathname}${window.location.search}`) return;
   if (replace) window.history.replaceState(null, '', next);
   else window.history.pushState(null, '', next);
+}
+
+async function loadMcpStatus() {
+  try {
+    const st = await api.getMcpToken();
+    hasMcpToken.value = Boolean(st.hasToken);
+  } catch {
+    hasMcpToken.value = false;
+  }
 }
 
 async function loadProjects() {
@@ -178,6 +208,7 @@ function closeAllShellOverlays() {
   mobileNavOpen.value = false;
   pwdModalOpen.value = false;
   mcpModalOpen.value = false;
+  cmdPaletteOpen.value = false;
 }
 
 async function checkAuth() {
@@ -188,11 +219,14 @@ async function checkAuth() {
     usingDefaultPassword.value = Boolean(st.usingDefaultPassword);
     if (st.authenticated) {
       enforceTabAccess();
-      await loadProjects();
+      if (!st.user?.mustChangePassword) {
+        await Promise.all([loadProjects(), loadMcpStatus()]);
+      }
       authenticated.value = true;
       sessionExpiredNotified = false;
     } else {
       authenticated.value = false;
+      hasMcpToken.value = false;
       closeAllShellOverlays();
     }
   } catch {
@@ -211,11 +245,33 @@ async function onLoggedIn(payload: { user: UserProfile; usingDefaultPassword?: b
   defaultPwdBannerDismissed.value = false;
   sessionExpiredNotified = false;
   enforceTabAccess();
-  // Load & validate authorized projects BEFORE mounting workspace views (prevents stale ?projectId 403 storm)
-  await loadProjects();
+  // Load & validate authorized projects BEFORE mounting workspace views (skip if forced password change required first)
+  if (!payload.user.mustChangePassword) {
+    await Promise.all([loadProjects(), loadMcpStatus()]);
+  }
   authenticated.value = true;
   broadcastAuthSync('login');
-  toast.success(`欢迎回来，${payload.user.displayName || payload.user.username}`);
+  if (payload.user.mustChangePassword) {
+    toast.info('首次登录或密码已重置，请先修改您的登录密码');
+  } else {
+    toast.success(`欢迎回来，${payload.user.displayName || payload.user.username}`);
+  }
+}
+
+function resetWorkspaceState() {
+  authenticated.value = false;
+  currentUser.value = null;
+  usingDefaultPassword.value = false;
+  projects.value = [];
+  selectedProjectId.value = '';
+  selectedIssueId.value = '';
+  selectedTraceId.value = '';
+  selectedServiceName.value = '';
+  initialLogMinLevel.value = '';
+  initialLogEnvironment.value = '';
+  hasMcpToken.value = false;
+  activeTab.value = 'overview';
+  closeAllShellOverlays();
 }
 
 async function handleLogout() {
@@ -224,17 +280,7 @@ async function handleLogout() {
   } catch {
     // Clear local state regardless of network failure
   } finally {
-    authenticated.value = false;
-    currentUser.value = null;
-    usingDefaultPassword.value = false;
-    projects.value = [];
-    selectedProjectId.value = '';
-    selectedIssueId.value = '';
-    selectedTraceId.value = '';
-    selectedServiceName.value = '';
-    initialLogMinLevel.value = '';
-    activeTab.value = 'overview';
-    closeAllShellOverlays();
+    resetWorkspaceState();
     syncUrl(true);
     broadcastAuthSync('logout');
     toast.info('已安全退出登录');
@@ -257,10 +303,24 @@ async function submitChangePassword() {
   }
   pwdSubmitting.value = true;
   try {
-    await api.changePassword(pwdForm.oldPassword, pwdForm.newPassword);
+    const wasForced = mustChangePassword.value;
+    const res = await api.changePassword(pwdForm.oldPassword, pwdForm.newPassword);
     usingDefaultPassword.value = false;
-    toast.success('密码修改成功，历史设备会话已自动失效');
+    if (res.user) {
+      currentUser.value = res.user;
+    } else if (currentUser.value) {
+      currentUser.value = { ...currentUser.value, mustChangePassword: false };
+    }
+    pwdForm.oldPassword = '';
+    pwdForm.newPassword = '';
+    pwdForm.confirmPassword = '';
     pwdModalOpen.value = false;
+    if (wasForced) {
+      await Promise.all([loadProjects(), loadMcpStatus()]);
+      toast.success('密码修改成功，欢迎进入 SunLog');
+    } else {
+      toast.success('密码修改成功，历史设备会话已自动失效');
+    }
   } catch (err) {
     toastError(err, '修改密码失败');
   } finally {
@@ -269,18 +329,30 @@ async function submitChangePassword() {
 }
 
 function selectNav(key: NavKey) {
-  if (key === 'users' && !isAdmin.value) return;
+  if ((key === 'users' || key === 'system') && !isAdmin.value) return;
   if (key === 'logs') {
     selectedTraceId.value = '';
     selectedServiceName.value = '';
     initialLogMinLevel.value = '';
+    initialLogEnvironment.value = '';
   }
   activeTab.value = key;
   mobileNavOpen.value = false;
-  syncUrl(false);
+  syncUrl(false, key === 'logs');
 }
 
-function openIssue(issueId: string) {
+function onGlobalKeydown(e: KeyboardEvent) {
+  if (!authenticated.value || mustChangePassword.value) return;
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+    e.preventDefault();
+    cmdPaletteOpen.value = !cmdPaletteOpen.value;
+  }
+}
+
+function openIssue(issueId: string, projectId?: string) {
+  if (projectId && projects.value.some((p) => p.id === projectId)) {
+    selectedProjectId.value = projectId;
+  }
   selectedIssueId.value = issueId;
   activeTab.value = 'issues';
   syncUrl(false);
@@ -295,23 +367,54 @@ function jumpTrace(traceId: string) {
   selectedTraceId.value = traceId;
   selectedServiceName.value = '';
   initialLogMinLevel.value = '';
+  initialLogEnvironment.value = '';
   activeTab.value = 'logs';
-  syncUrl(false);
+  syncUrl(false, true);
 }
 
-function jumpLogs(minLevel?: string, serviceName?: string) {
+function jumpLogs(minLevel?: string, serviceName?: string, environment?: string) {
   selectedTraceId.value = '';
   selectedServiceName.value = serviceName ?? '';
   initialLogMinLevel.value = minLevel ?? '';
+  initialLogEnvironment.value = environment ?? '';
   activeTab.value = 'logs';
-  syncUrl(false);
+  syncUrl(false, true);
+}
+
+function jumpLogField(field: 'service' | 'env' | 'release' | 'userId', value: string) {
+  if (field === 'service') {
+    jumpLogs(undefined, value, undefined);
+    return;
+  }
+  if (field === 'env') {
+    jumpLogs(undefined, undefined, value);
+    return;
+  }
+  selectedTraceId.value = '';
+  selectedServiceName.value = '';
+  initialLogMinLevel.value = '';
+  initialLogEnvironment.value = '';
+  activeTab.value = 'logs';
+  if (typeof window !== 'undefined') {
+    const sp = new URLSearchParams();
+    sp.set('tab', 'logs');
+    if (selectedProjectId.value) sp.set('projectId', selectedProjectId.value);
+    sp.set(field, value);
+    window.history.pushState(null, '', `${window.location.pathname}?${sp.toString()}`);
+  }
 }
 
 function clearLogUrlFilters() {
   selectedTraceId.value = '';
   selectedServiceName.value = '';
   initialLogMinLevel.value = '';
-  syncUrl(true);
+  initialLogEnvironment.value = '';
+  if (typeof window !== 'undefined') {
+    const sp = new URLSearchParams();
+    sp.set('tab', 'logs');
+    if (selectedProjectId.value) sp.set('projectId', selectedProjectId.value);
+    window.history.replaceState(null, '', `${window.location.pathname}?${sp.toString()}`);
+  }
 }
 
 function onStorageSync(ev: StorageEvent) {
@@ -338,10 +441,7 @@ watch(pwdModalOpen, (open) => {
 onMounted(() => {
   setUnauthorizedHandler(() => {
     const wasAuth = authenticated.value;
-    authenticated.value = false;
-    currentUser.value = null;
-    usingDefaultPassword.value = false;
-    closeAllShellOverlays();
+    resetWorkspaceState();
     if (wasAuth && !sessionExpiredNotified) {
       sessionExpiredNotified = true;
       toast.warning('登录会话已过期或已被管理员吊销，请重新登录');
@@ -351,11 +451,13 @@ onMounted(() => {
   checkAuth();
   window.addEventListener('popstate', readStateFromUrl);
   window.addEventListener('storage', onStorageSync);
+  window.addEventListener('keydown', onGlobalKeydown);
 });
 
 onBeforeUnmount(() => {
   window.removeEventListener('popstate', readStateFromUrl);
   window.removeEventListener('storage', onStorageSync);
+  window.removeEventListener('keydown', onGlobalKeydown);
 });
 </script>
 
@@ -372,6 +474,41 @@ onBeforeUnmount(() => {
   <!-- Unauthenticated Login Page -->
   <LoginView v-else-if="!authenticated" @logged-in="onLoggedIn" />
 
+  <!-- Mandatory First-Login / Password-Reset Change Gate -->
+  <div v-else-if="mustChangePassword" class="flex min-h-screen items-center justify-center bg-background p-4">
+    <div class="w-full max-w-md rounded-2xl border border-border bg-card p-6 shadow-xl space-y-4">
+      <div class="space-y-1">
+        <div class="flex items-center gap-2">
+          <KeyRound class="h-5 w-5 text-primary" />
+          <h1 class="text-base font-bold text-foreground">首次登录安全验证：请修改登录密码</h1>
+        </div>
+        <p class="text-xs text-muted-foreground">
+          您的账号 <strong class="font-mono text-foreground">@{{ currentUser?.username }}</strong> 为新建账号或刚被管理员重置密码，请先设置新的个人密码（至少 6 位）后进入控制台。
+        </p>
+      </div>
+      <form class="space-y-3.5" @submit.prevent="submitChangePassword">
+        <div class="space-y-1.5">
+          <label class="text-xs font-medium text-foreground">当前初始 / 临时密码 <span class="text-destructive">*</span></label>
+          <UiInput v-model="pwdForm.oldPassword" type="password" placeholder="请输入刚才登录使用的密码" autocomplete="current-password" />
+        </div>
+        <div class="space-y-1.5">
+          <label class="text-xs font-medium text-foreground">新密码（至少 6 位） <span class="text-destructive">*</span></label>
+          <UiInput v-model="pwdForm.newPassword" type="password" placeholder="请输入新的个人登录密码" autocomplete="new-password" />
+        </div>
+        <div class="space-y-1.5">
+          <label class="text-xs font-medium text-foreground">确认新密码 <span class="text-destructive">*</span></label>
+          <UiInput v-model="pwdForm.confirmPassword" type="password" placeholder="请再次输入新密码" autocomplete="new-password" />
+        </div>
+        <div class="flex items-center justify-between gap-2 pt-2">
+          <UiButton type="button" variant="outline" size="sm" @click="handleLogout">
+            <LogOut class="h-3.5 w-3.5" /> 退出登录
+          </UiButton>
+          <UiButton type="submit" size="sm" :loading="pwdSubmitting">保存新密码并进入</UiButton>
+        </div>
+      </form>
+    </div>
+  </div>
+
   <!-- Main shadcn-vue Enterprise Shell -->
   <div v-else class="flex min-h-screen w-full bg-background text-foreground">
     <!-- Desktop Left Navigation Rail (hidden below md) -->
@@ -381,16 +518,11 @@ onBeforeUnmount(() => {
     >
       <!-- Brand Header -->
       <div class="flex h-14 items-center gap-2.5 border-b border-sidebar-border px-3.5">
-        <div class="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-primary/20 bg-primary/10">
-          <svg viewBox="0 0 24 24" class="h-4 w-4" aria-hidden="true">
-            <circle cx="12" cy="12" r="7" fill="none" stroke="var(--primary)" stroke-width="2.4" />
-            <circle cx="12" cy="12" r="2.8" fill="#10b981" />
-          </svg>
-        </div>
+        <BrandLogo size="md" />
         <div v-if="!collapsed" class="min-w-0 flex-1">
           <div class="flex items-center gap-1.5">
             <span class="font-mono text-sm font-bold tracking-tight text-foreground">SunLog</span>
-            <UiBadge variant="blue" class="px-1.5 py-0 text-[10px]">v1.0</UiBadge>
+            <UiBadge variant="blue" class="px-1.5 py-0 text-[10px]">v1.1</UiBadge>
           </div>
           <div class="truncate text-[11px] text-muted-foreground">日志与异常追踪平台</div>
         </div>
@@ -457,12 +589,7 @@ onBeforeUnmount(() => {
         >
           <div class="flex h-14 items-center justify-between border-b border-sidebar-border px-4">
             <div class="flex items-center gap-2">
-              <div class="flex h-7 w-7 items-center justify-center rounded-lg border border-primary/20 bg-primary/10">
-                <svg viewBox="0 0 24 24" class="h-4 w-4" aria-hidden="true">
-                  <circle cx="12" cy="12" r="7" fill="none" stroke="var(--primary)" stroke-width="2.4" />
-                  <circle cx="12" cy="12" r="2.8" fill="#10b981" />
-                </svg>
-              </div>
+              <BrandLogo size="sm" />
               <span class="font-mono text-sm font-bold text-foreground">SunLog</span>
             </div>
             <button
@@ -520,9 +647,37 @@ onBeforeUnmount(() => {
               placeholder="选择项目作用域"
             />
           </div>
+
+          <button
+            type="button"
+            class="hidden h-8 items-center gap-2 rounded-lg border border-border bg-muted/40 px-2.5 text-xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground lg:inline-flex"
+            title="打开全局命令面板（快捷键 Ctrl+K / Cmd+K）"
+            @click="cmdPaletteOpen = true"
+          >
+            <Search class="h-3.5 w-3.5" />
+            <span>搜索异常 / 跳 TraceId…</span>
+            <kbd class="ml-2 rounded border border-border bg-card px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
+              Ctrl K
+            </kbd>
+          </button>
         </div>
 
         <div class="flex shrink-0 items-center gap-1.5 sm:gap-2">
+          <UiButton
+            variant="outline"
+            size="sm"
+            class="h-8 gap-1.5 px-2.5 text-xs"
+            title="配置个人 MCP 凭证，在 Cursor / Claude Code / Antigravity 中直连排障"
+            @click="mcpModalOpen = true"
+          >
+            <Plug class="h-3.5 w-3.5 text-primary" />
+            <span class="hidden sm:inline">MCP 接入</span>
+            <span
+              class="inline-block h-1.5 w-1.5 rounded-full"
+              :class="hasMcpToken ? 'bg-emerald-500' : 'bg-amber-400'"
+            />
+          </UiButton>
+
           <UiButton
             variant="outline"
             size="icon"
@@ -645,9 +800,12 @@ onBeforeUnmount(() => {
           v-else-if="activeTab === 'issues'"
           :project-id="selectedProjectId"
           :initial-issue-id="selectedIssueId"
+          :current-user-id="currentUser?.id || ''"
+          :is-admin="isAdmin"
           :can-write="canWrite"
           @issue-selected="handleIssueSelected"
           @jump-trace="jumpTrace"
+          @jump-log-field="jumpLogField"
         />
         <LogsView
           v-else-if="activeTab === 'logs'"
@@ -655,12 +813,19 @@ onBeforeUnmount(() => {
           :initial-trace-id="selectedTraceId"
           :initial-service-name="selectedServiceName"
           :initial-min-level="initialLogMinLevel"
+          :initial-environment="initialLogEnvironment"
+          :current-user-id="currentUser?.id || ''"
+          :is-admin="isAdmin"
+          :can-write="canWrite"
           @clear-url-filters="clearLogUrlFilters"
         />
         <ProjectsView
           v-else-if="activeTab === 'projects'"
+          :projects="projects"
           :is-admin="isAdmin"
+          :can-write="canWrite"
           @projects-changed="loadProjects"
+          @jump-trace="jumpTrace"
         />
         <AlertsView
           v-else-if="activeTab === 'alerts'"
@@ -668,13 +833,16 @@ onBeforeUnmount(() => {
           :selected-project-id="selectedProjectId"
           :is-admin="isAdmin"
           :can-write="canWrite"
+          @open-issue="openIssue"
         />
         <UsersView
           v-else-if="activeTab === 'users' && isAdmin"
           :projects="projects"
           :current-user-id="currentUser?.id || ''"
           @self-updated="handleSelfProfileUpdated"
+          @self-mcp-revoked="hasMcpToken = false"
         />
+        <SystemView v-else-if="activeTab === 'system' && isAdmin" />
       </main>
     </div>
   </div>
@@ -707,6 +875,27 @@ onBeforeUnmount(() => {
   </UiDialog>
 
   <!-- Per-User Personal MCP Credential Dialog -->
-  <McpTokenDialog v-model:open="mcpModalOpen" :user="currentUser" />
+  <McpTokenDialog
+    v-if="authenticated && !mustChangePassword"
+    v-model:open="mcpModalOpen"
+    :user="currentUser"
+    @changed="hasMcpToken = $event"
+  />
+
+  <!-- Global Cmd/Ctrl+K Command Palette -->
+  <CommandPalette
+    v-if="authenticated && !mustChangePassword"
+    v-model:open="cmdPaletteOpen"
+    :projects="projects"
+    :selected-project-id="selectedProjectId"
+    :is-admin="isAdmin"
+    :theme="theme"
+    @select-nav="selectNav"
+    @select-project="selectedProjectId = $event"
+    @open-issue="openIssue"
+    @jump-trace="jumpTrace"
+    @open-mcp="mcpModalOpen = true"
+    @toggle-theme="toggleTheme"
+  />
   </ConfigProvider>
 </template>

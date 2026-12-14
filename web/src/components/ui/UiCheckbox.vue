@@ -3,34 +3,24 @@ import { CheckboxIndicator, CheckboxRoot } from 'reka-ui';
 import { Check } from 'lucide-vue-next';
 import { cn } from '@/lib/utils';
 
-const props = withDefaults(
-  defineProps<{
-    modelValue: boolean;
-    disabled?: boolean;
-    class?: string;
-    ariaLabel?: string;
-  }>(),
-  {
-    disabled: false
-  }
-);
+const props = defineProps<{
+  modelValue: boolean;
+  class?: string;
+  ariaLabel?: string;
+}>();
 
 const emit = defineEmits<{
   (e: 'update:modelValue', value: boolean): void;
-  (e: 'change', value: boolean): void;
 }>();
 
 function handleChange(v: boolean | 'indeterminate') {
-  const checked = v === true;
-  emit('update:modelValue', checked);
-  emit('change', checked);
+  emit('update:modelValue', v === true);
 }
 </script>
 
 <template>
   <CheckboxRoot
     :model-value="modelValue"
-    :disabled="disabled"
     :aria-label="ariaLabel"
     :class="
       cn(

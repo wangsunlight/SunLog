@@ -38,13 +38,9 @@ public sealed partial class UsersController(ISunLogMetadataStore meta, UserAuthS
         if (!Enum.IsDefined(req.Role))
             return BadRequest(new { error = "无效的系统角色" });
 
-        var displayName = string.IsNullOrWhiteSpace(req.DisplayName) ? username : req.DisplayName.Trim();
-        if (displayName.Length > 128)
-            return BadRequest(new { error = "显示名称不能超过 128 个字符" });
-
-        var email = string.IsNullOrWhiteSpace(req.Email) ? null : req.Email.Trim();
-        if (email is { Length: > 256 })
-            return BadRequest(new { error = "邮箱地址不能超过 256 个字符" });
+        var (displayName, email, profileErr) = ValidateProfileFields(req.DisplayName, req.Email, username);
+        if (profileErr is not null)
+            return BadRequest(new { error = profileErr });
 
         var duplicate = await meta.GetUserByUsernameAsync(username, ct);
         if (duplicate is not null)
@@ -63,11 +59,21 @@ public sealed partial class UsersController(ISunLogMetadataStore meta, UserAuthS
             PasswordHash = PasswordHasher.Hash(req.Password),
             Role = req.Role,
             Enabled = req.Enabled ?? true,
+            MustChangePassword = req.MustChangePassword ?? false,
             ProjectIds = validProjects,
             CreatedAt = DateTimeOffset.UtcNow
         };
 
-        await meta.UpsertUserAsync(account, ct);
+        try
+        {
+            await meta.UpsertUserAsync(account, ct);
+        }
+        catch (Exception ex) when (ex.Message.Contains("UNIQUE", StringComparison.OrdinalIgnoreCase)
+                                || ex.Message.Contains("duplicate", StringComparison.OrdinalIgnoreCase))
+        {
+            return Conflict(new { error = $"用户名「{username}」已存在" });
+        }
+        await RecordAuditAsync(meta, "user.create", "user", account.Id, null, $"创建账号「{account.Username}」（角色：{account.Role}，首次改密：{account.MustChangePassword}）", ct);
         return Created($"/api/users/{account.Id}", account.ToProfile());
     }
 
@@ -95,13 +101,9 @@ public sealed partial class UsersController(ISunLogMetadataStore meta, UserAuthS
                 return BadRequest(new { error = "系统至少需要保留一名启用状态的超级管理员" });
         }
 
-        var displayName = string.IsNullOrWhiteSpace(req.DisplayName) ? existing.DisplayName : req.DisplayName.Trim();
-        if (displayName.Length > 128)
-            return BadRequest(new { error = "显示名称不能超过 128 个字符" });
-
-        var email = req.Email is null ? existing.Email : (string.IsNullOrWhiteSpace(req.Email) ? null : req.Email.Trim());
-        if (email is { Length: > 256 })
-            return BadRequest(new { error = "邮箱地址不能超过 256 个字符" });
+        var (displayName, email, profileErr) = ValidateProfileFields(req.DisplayName, req.Email ?? existing.Email, existing.DisplayName);
+        if (profileErr is not null)
+            return BadRequest(new { error = profileErr });
 
         List<string> nextProjects;
         if (nextRole == UserRole.Admin)
@@ -126,10 +128,12 @@ public sealed partial class UsersController(ISunLogMetadataStore meta, UserAuthS
             Email = email,
             Role = nextRole,
             Enabled = nextEnabled,
+            MustChangePassword = req.MustChangePassword ?? existing.MustChangePassword,
             ProjectIds = nextProjects
         };
 
         await meta.UpsertUserAsync(updated, ct);
+        await RecordAuditAsync(meta, "user.update", "user", updated.Id, null, $"更新账号「{updated.Username}」（角色：{updated.Role}，启用：{updated.Enabled}）", ct);
         var hasMcp = await meta.GetUserMcpTokenByUserIdAsync(updated.Id, ct) is not null;
         return Ok(updated.ToProfile() with { HasMcpToken = hasMcp });
     }
@@ -145,18 +149,25 @@ public sealed partial class UsersController(ISunLogMetadataStore meta, UserAuthS
         var existing = await meta.GetUserByIdAsync(id, ct);
         if (existing is null) return NotFound();
 
-        var updated = existing with { PasswordHash = PasswordHasher.Hash(req.NewPassword) };
+        var isSelf = string.Equals(CurrentUser.Id, existing.Id, StringComparison.OrdinalIgnoreCase);
+        var requireChange = req.MustChangePassword ?? !isSelf;
+        var updated = existing with
+        {
+            PasswordHash = PasswordHasher.Hash(req.NewPassword),
+            MustChangePassword = requireChange
+        };
         await meta.UpsertUserAsync(updated, ct);
+        await RecordAuditAsync(meta, "user.reset_password", "user", updated.Id, null, $"重置了账号「{updated.Username}」的登录密码（强制改密：{requireChange}）", ct);
 
         // If admin reset their own password, refresh their session cookie so they are not immediately logged out
-        if (string.Equals(CurrentUser.Id, existing.Id, StringComparison.OrdinalIgnoreCase))
+        if (isSelf)
         {
             var freshToken = authService.IssueToken(updated);
             AppendSessionCookie(freshToken);
             return Ok(new { ok = true, token = freshToken });
         }
 
-        return Ok(new { ok = true });
+        return Ok(new { ok = true, mustChangePassword = requireChange });
     }
 
     [HttpDelete("{id}")]
@@ -178,6 +189,7 @@ public sealed partial class UsersController(ISunLogMetadataStore meta, UserAuthS
         }
 
         await meta.DeleteUserAsync(id, ct);
+        await RecordAuditAsync(meta, "user.delete", "user", existing.Id, null, $"删除账号「{existing.Username}」", ct);
         return NoContent();
     }
 
@@ -186,8 +198,28 @@ public sealed partial class UsersController(ISunLogMetadataStore meta, UserAuthS
     {
         if (!IsAdmin) return ForbiddenJson();
 
+        var target = await meta.GetUserByIdAsync(id, ct);
+        if (target is null) return NotFound(new { error = "目标用户不存在" });
+
         await meta.DeleteUserMcpTokenByUserIdAsync(id, ct);
+        await RecordAuditAsync(meta, "user.revoke_mcp_token", "user", target.Id, null, $"吊销了用户「{target.Username}」的个人 MCP 凭证", ct);
         return NoContent();
+    }
+
+    private static (string DisplayName, string? Email, string? Error) ValidateProfileFields(
+        string? rawDisplayName,
+        string? rawEmail,
+        string fallbackDisplayName)
+    {
+        var displayName = string.IsNullOrWhiteSpace(rawDisplayName) ? fallbackDisplayName : rawDisplayName.Trim();
+        if (displayName.Length > 128)
+            return (displayName, null, "显示名称不能超过 128 个字符");
+
+        var email = string.IsNullOrWhiteSpace(rawEmail) ? null : rawEmail.Trim();
+        if (email is { Length: > 256 })
+            return (displayName, null, "邮箱地址不能超过 256 个字符");
+
+        return (displayName, email, null);
     }
 
     private async Task<(List<string> ProjectIds, string? Error)> NormalizeProjectIdsAsync(

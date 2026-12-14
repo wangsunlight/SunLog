@@ -10,7 +10,6 @@ const props = withDefaults(
     type?: string;
     placeholder?: string;
     disabled?: boolean;
-    readonly?: boolean;
     clearable?: boolean;
     min?: number;
     max?: number;
@@ -23,7 +22,6 @@ const props = withDefaults(
     modelValue: '',
     type: 'text',
     disabled: false,
-    readonly: false,
     clearable: false
   }
 );
@@ -45,27 +43,31 @@ function handleClear() {
 </script>
 
 <template>
-  <div :class="cn('relative flex items-center', props.class)">
-    <div v-if="$slots.prefix" class="pointer-events-none absolute left-2.5 flex items-center text-muted-foreground">
+  <div
+    :class="
+      cn(
+        'flex h-8 w-full min-w-0 items-center gap-1.5 rounded-md border border-input bg-card px-2.5 text-[13px] text-foreground shadow-2xs transition-colors focus-within:border-ring focus-within:ring-2 focus-within:ring-ring/35',
+        disabled ? 'cursor-not-allowed opacity-50' : '',
+        props.class
+      )
+    "
+  >
+    <span v-if="$slots.prefix" class="pointer-events-none flex shrink-0 items-center text-muted-foreground">
       <slot name="prefix" />
-    </div>
+    </span>
     <input
       v-bind="$attrs"
       :type="type"
       :value="modelValue"
       :placeholder="placeholder"
       :disabled="disabled"
-      :readonly="readonly"
       :min="min"
       :max="max"
       :maxlength="maxlength"
       :autocomplete="autocomplete"
       :class="
         cn(
-          'flex h-8 w-full rounded-md border border-input bg-card px-3 py-1 text-[13px] text-foreground shadow-2xs transition-colors placeholder:text-muted-foreground/75 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40 focus-visible:border-ring disabled:cursor-not-allowed disabled:opacity-50',
-          $slots.prefix ? 'pl-8' : '',
-          clearable && String(modelValue).length > 0 ? 'pr-7' : '',
-          $slots.suffix ? 'pr-8' : '',
+          'h-full w-full min-w-0 flex-1 bg-transparent text-[13px] leading-normal text-foreground outline-none placeholder:text-muted-foreground/75 disabled:cursor-not-allowed',
           props.inputClass
         )
       "
@@ -76,13 +78,13 @@ function handleClear() {
       v-if="clearable && String(modelValue).length > 0 && !disabled"
       type="button"
       aria-label="清除"
-      class="absolute right-2 flex h-4 w-4 items-center justify-center rounded-full text-muted-foreground hover:bg-muted hover:text-foreground"
+      class="flex h-4 w-4 shrink-0 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
       @click="handleClear"
     >
       <X class="h-3 w-3" />
     </button>
-    <div v-else-if="$slots.suffix" class="absolute right-2.5 flex items-center text-muted-foreground">
+    <span v-if="$slots.suffix" class="shrink-0 whitespace-nowrap text-muted-foreground">
       <slot name="suffix" />
-    </div>
+    </span>
   </div>
 </template>

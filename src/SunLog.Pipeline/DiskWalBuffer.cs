@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
 using SunLog.Core.Models;
@@ -31,27 +32,31 @@ public sealed class DiskWalBuffer
         Directory.CreateDirectory(_directory);
         var scopePrefix = string.IsNullOrWhiteSpace(scopeTag) ? string.Empty : $"s_{scopeTag}-";
         var path = Path.Combine(_directory, $"wal-{scopePrefix}{DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()}-{Guid.NewGuid():N}.jsonl");
-        await using var fs = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None, 32 * 1024, useAsync: true);
-        await using var sw = new StreamWriter(fs, Encoding.UTF8);
-
         var written = 0;
-        foreach (var ev in batch)
         {
-            try
+            await using var fs = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None, 32 * 1024, useAsync: true);
+            await using var sw = new StreamWriter(fs, Encoding.UTF8);
+
+            foreach (var ev in batch)
             {
-                var line = JsonSerializer.Serialize(ev, SunLogJson.Default);
-                await sw.WriteLineAsync(line.AsMemory(), ct);
-                written++;
+                try
+                {
+                    var line = JsonSerializer.Serialize(ev, SunLogJson.Default);
+                    await sw.WriteLineAsync(line.AsMemory(), ct);
+                    written++;
+                }
+                catch
+                {
+                    // Isolate poison event serialization failure; never fail the entire WAL segment.
+                }
             }
-            catch
-            {
-                // Isolate poison event serialization failure; never fail the entire WAL segment.
-            }
+
+            await sw.FlushAsync(ct);
         }
 
-        await sw.FlushAsync(ct);
         if (written == 0)
         {
+            // Streams are now closed & released, so deleting the 0-byte segment succeeds on Windows too.
             CommitSegment(path);
             return null;
         }
@@ -75,12 +80,22 @@ public sealed class DiskWalBuffer
     public async Task<List<(string Path, List<LogEvent> Events)>> ReadPendingSegmentsAsync(string? scopeTag = null, CancellationToken ct = default)
     {
         var results = new List<(string, List<LogEvent>)>();
+        await foreach (var seg in EnumeratePendingSegmentsAsync(scopeTag, ct))
+            results.Add(seg);
+        return results;
+    }
+
+    public async IAsyncEnumerable<(string Path, List<LogEvent> Events)> EnumeratePendingSegmentsAsync(
+        string? scopeTag = null,
+        [EnumeratorCancellation] CancellationToken ct = default)
+    {
         if (!_enabled || !Directory.Exists(_directory))
-            return results;
+            yield break;
 
         var files = Directory.GetFiles(_directory, "wal-*.jsonl").OrderBy(f => f, StringComparer.Ordinal).ToArray();
         foreach (var file in files)
         {
+            ct.ThrowIfCancellationRequested();
             var fileName = Path.GetFileName(file);
             if (fileName.StartsWith("wal-s_", StringComparison.Ordinal))
             {
@@ -119,11 +134,9 @@ public sealed class DiskWalBuffer
             }
 
             if (events.Count > 0)
-                results.Add((file, events));
+                yield return (file, events);
             else if (!readFailed)
                 CommitSegment(file);
         }
-
-        return results;
     }
 }

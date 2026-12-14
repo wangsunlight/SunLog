@@ -8,7 +8,6 @@ using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using SunLog.Core.Models;
-using SunLog.Core.Security;
 using SunLog.Core.Serialization;
 using SunLog.Core.Stacking;
 using SunLog.Core.Storage;
@@ -176,7 +175,7 @@ public sealed class ReliabilityAndIsolationTests
 
             // 20 identical upserts in ONE batch must dispatch AT MOST ONCE!
             var upserts = Enumerable.Range(0, 20)
-                .Select(_ => new StackUpsertResult(stack, IsNew: false, IsRegressed: false))
+                .Select(_ => new StackUpsertResult(stack, IsNew: false))
                 .ToList();
 
             await alertEngine.EvaluateAsync(upserts);

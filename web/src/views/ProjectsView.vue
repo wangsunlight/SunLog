@@ -1,21 +1,22 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue';
+import { computed, reactive, ref } from 'vue';
 import { toast } from 'vue-sonner';
 import {
+  BookOpen,
   Copy,
   Eye,
   EyeOff,
   FolderKanban,
   KeyRound,
-  Loader2,
   Pencil,
   Plus,
   RefreshCw,
   Search,
   Trash2
 } from 'lucide-vue-next';
-import { api, formatDateTime, type ProjectInfo, type SourceMapArtifact } from '@/api';
-import { copyWithToast, toastError } from '@/lib/meta';
+import { api, formatDateTime, type ProjectInfo } from '@/api';
+import { isMaskedKey } from '@/lib/format';
+import { copyWithToast, toastError, type BadgeVariant } from '@/lib/meta';
 import UiCard from '@/components/ui/UiCard.vue';
 import UiButton from '@/components/ui/UiButton.vue';
 import UiBadge from '@/components/ui/UiBadge.vue';
@@ -23,22 +24,34 @@ import UiInput from '@/components/ui/UiInput.vue';
 import UiSelect from '@/components/ui/UiSelect.vue';
 import UiDialog from '@/components/ui/UiDialog.vue';
 import UiConfirmDialog from '@/components/ui/UiConfirmDialog.vue';
+import ProjectOnboardingSheet from '@/components/ProjectOnboardingSheet.vue';
 
 const props = defineProps<{
+  projects: ProjectInfo[];
   isAdmin: boolean;
+  canWrite: boolean;
 }>();
 
 const emit = defineEmits<{
   (e: 'projects-changed'): void;
+  (e: 'jump-trace', traceId: string): void;
 }>();
 
-const loading = ref(false);
-const projects = ref<ProjectInfo[]>([]);
-const sourceMaps = ref<SourceMapArtifact[]>([]);
 const searchQuery = ref('');
 const platformFilter = ref('');
 const revealedKeys = reactive<Record<string, boolean>>({});
-const rotatingId = ref<string | null>(null);
+const rotatingIds = ref(new Set<string>());
+const onboardingOpen = ref(false);
+const onboardingProjectId = ref<string | null>(null);
+
+const onboardingProject = computed(() =>
+  onboardingProjectId.value ? (props.projects.find((p) => p.id === onboardingProjectId.value) ?? null) : null
+);
+
+function openOnboarding(proj: ProjectInfo) {
+  onboardingProjectId.value = proj.id;
+  onboardingOpen.value = true;
+}
 
 // Create / Edit Dialog
 const modalOpen = ref(false);
@@ -48,10 +61,12 @@ const form = reactive<{
   name: string;
   platform: string;
   retentionDays: string | number;
+  dailyEventQuota: string | number;
 }>({
   name: '',
   platform: 'dotnet',
-  retentionDays: 30
+  retentionDays: 30,
+  dailyEventQuota: 0
 });
 
 // Confirm Dialogs (Rotate Key / Delete Project)
@@ -85,7 +100,7 @@ const platformFilterOptions = computed(() => [
   ...platformOptions
 ]);
 
-function platformVariant(p: string): 'blue' | 'amber' | 'emerald' | 'cyan' | 'violet' | 'muted' {
+function platformVariant(p: string): BadgeVariant {
   switch (p) {
     case 'dotnet':
     case 'go': return 'blue';
@@ -99,17 +114,9 @@ function platformVariant(p: string): 'blue' | 'amber' | 'emerald' | 'cyan' | 'vi
   }
 }
 
-const sourceMapCountByProject = computed(() => {
-  const counts: Record<string, number> = {};
-  for (const sm of sourceMaps.value) {
-    counts[sm.projectId] = (counts[sm.projectId] || 0) + 1;
-  }
-  return counts;
-});
-
 const filteredProjects = computed(() => {
   const q = searchQuery.value.trim().toLowerCase();
-  return projects.value.filter((p) => {
+  return props.projects.filter((p) => {
     if (platformFilter.value && p.platform !== platformFilter.value) return false;
     if (!q) return true;
     return (
@@ -121,36 +128,18 @@ const filteredProjects = computed(() => {
   });
 });
 
-async function loadData() {
-  loading.value = true;
-  try {
-    const [pList, smList] = await Promise.all([api.getProjects(), api.getSourceMaps().catch(() => [])]);
-    projects.value = pList;
-    sourceMaps.value = smList;
-  } catch (err) {
-    toastError(err, '加载项目列表失败');
-  } finally {
-    loading.value = false;
-  }
-}
-
-function isMaskedKey(key: string): boolean {
-  return !key || key.includes('***') || key.includes('•••');
-}
-
 function displayKey(project: ProjectInfo): string {
   if (isMaskedKey(project.apiKey)) return project.apiKey || '已隐藏';
   if (revealedKeys[project.id]) return project.apiKey;
-  return `${project.apiKey.slice(0, 8)}••••••••••••${project.apiKey.slice(-4)}`;
+  return `${project.apiKey.slice(0, 8)}••••${project.apiKey.slice(-4)}`;
 }
-
-const copyText = (text: string, label: string) => copyWithToast(text, label);
 
 function openCreateModal() {
   editingProject.value = null;
   form.name = '';
   form.platform = 'dotnet';
   form.retentionDays = 30;
+  form.dailyEventQuota = 0;
   modalOpen.value = true;
 }
 
@@ -159,6 +148,7 @@ function openEditModal(project: ProjectInfo) {
   form.name = project.name;
   form.platform = project.platform;
   form.retentionDays = project.retentionDays;
+  form.dailyEventQuota = project.dailyEventQuota ?? 0;
   modalOpen.value = true;
 }
 
@@ -175,25 +165,33 @@ async function handleSave() {
     return;
   }
   const days = Math.round(parsedDays);
+  const rawQuota = String(form.dailyEventQuota ?? '0').trim();
+  const parsedQuota = rawQuota === '' ? 0 : Number(rawQuota);
+  if (!Number.isFinite(parsedQuota) || parsedQuota < 0) {
+    toast.warning('每日事件配额必须为大于等于 0 的整数（0 表示不限制）');
+    return;
+  }
+  const quota = Math.round(parsedQuota);
   modalSubmitting.value = true;
   try {
     if (editingProject.value) {
       await api.updateProject(editingProject.value.id, {
         name: trimmedName,
         platform: form.platform,
-        retentionDays: days
+        retentionDays: days,
+        dailyEventQuota: quota
       });
       toast.success('项目配置已更新');
     } else {
       await api.createProject({
         name: trimmedName,
         platform: form.platform,
-        retentionDays: days
+        retentionDays: days,
+        dailyEventQuota: quota
       });
       toast.success(`项目「${trimmedName}」创建成功`);
     }
     modalOpen.value = false;
-    await loadData();
     emit('projects-changed');
   } catch (err) {
     toastError(err, '保存项目失败');
@@ -220,28 +218,27 @@ async function executeConfirm() {
   confirmState.working = true;
   try {
     if (confirmState.mode === 'rotate') {
-      rotatingId.value = project.id;
-      const updated = await api.rotateProjectKey(project.id);
-      const idx = projects.value.findIndex((p) => p.id === project.id);
-      if (idx >= 0) projects.value[idx] = updated;
+      const next = new Set(rotatingIds.value);
+      next.add(project.id);
+      rotatingIds.value = next;
+      await api.rotateProjectKey(project.id);
       revealedKeys[project.id] = true;
       toast.success('API Key 已轮换，请及时更新应用配置');
     } else {
       await api.deleteProject(project.id);
       toast.success(`已删除项目「${project.name}」`);
-      await loadData();
     }
     confirmState.open = false;
     emit('projects-changed');
   } catch (err) {
     toastError(err, '操作失败');
   } finally {
-    rotatingId.value = null;
+    const next = new Set(rotatingIds.value);
+    next.delete(project.id);
+    rotatingIds.value = next;
     confirmState.working = false;
   }
 }
-
-onMounted(loadData);
 </script>
 
 <template>
@@ -255,8 +252,8 @@ onMounted(loadData);
         </p>
       </div>
       <div class="flex items-center gap-2">
-        <UiButton variant="outline" size="sm" :loading="loading" @click="loadData">
-          <RefreshCw v-if="!loading" class="h-3.5 w-3.5" />
+        <UiButton variant="outline" size="sm" @click="emit('projects-changed')">
+          <RefreshCw class="h-3.5 w-3.5" />
           刷新
         </UiButton>
         <UiButton v-if="isAdmin" size="sm" @click="openCreateModal">
@@ -288,59 +285,54 @@ onMounted(loadData);
       </div>
 
       <div class="relative overflow-x-auto">
-        <div v-if="loading" class="absolute inset-0 z-10 flex items-center justify-center bg-card/60 backdrop-blur-[1px]">
-          <Loader2 class="h-5 w-5 animate-spin text-primary" />
-        </div>
-
-        <table class="w-full min-w-[960px] border-collapse text-left text-xs">
+        <table class="w-full min-w-[820px] border-collapse text-left text-xs">
           <thead>
             <tr class="border-b border-border bg-muted/40 text-[11px] font-medium text-muted-foreground">
-              <th class="w-[240px] px-4 py-2.5">项目名称</th>
-              <th class="w-[170px] px-3 py-2.5">项目 ID</th>
-              <th class="w-[330px] px-3 py-2.5">API Key（上报凭证）</th>
-              <th class="w-[115px] px-3 py-2.5">日志保留</th>
-              <th class="w-[105px] px-3 py-2.5">SourceMap</th>
-              <th class="w-[155px] px-3 py-2.5">创建时间</th>
-              <th v-if="isAdmin" class="w-[135px] px-4 py-2.5 text-right">操作</th>
+              <th class="px-3.5 py-2.5">项目名称</th>
+              <th class="px-2.5 py-2.5">项目 ID</th>
+              <th class="px-2.5 py-2.5">API Key（上报凭证）</th>
+              <th class="px-2.5 py-2.5 whitespace-nowrap">保留</th>
+              <th class="hidden 2xl:table-cell px-2.5 py-2.5 whitespace-nowrap">创建时间</th>
+              <th class="px-3.5 py-2.5 text-right whitespace-nowrap">操作</th>
             </tr>
           </thead>
           <tbody class="divide-y divide-border/70">
-            <tr v-if="filteredProjects.length === 0 && !loading">
-              <td :colspan="isAdmin ? 7 : 6" class="py-14 text-center text-muted-foreground">暂无匹配项目</td>
+            <tr v-if="filteredProjects.length === 0">
+              <td colspan="6" class="py-14 text-center text-muted-foreground">暂无匹配项目</td>
             </tr>
             <tr v-for="proj in filteredProjects" :key="proj.id" class="transition-colors hover:bg-muted/35">
-              <td class="px-4 py-3">
-                <div class="flex items-center gap-2.5">
-                  <div class="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-primary/20 bg-primary/10 text-primary">
-                    <FolderKanban class="h-4 w-4" />
+              <td class="max-w-[220px] px-3.5 py-3">
+                <div class="flex items-center gap-2">
+                  <div class="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-primary/20 bg-primary/10 text-primary">
+                    <FolderKanban class="h-3.5 w-3.5" />
                   </div>
                   <div class="min-w-0">
                     <div class="flex items-center gap-1.5">
                       <span class="truncate font-medium text-foreground">{{ proj.name }}</span>
-                      <UiBadge :variant="platformVariant(proj.platform)">{{ proj.platform }}</UiBadge>
+                      <UiBadge :variant="platformVariant(proj.platform)" class="shrink-0">{{ proj.platform }}</UiBadge>
                     </div>
                     <div class="truncate font-mono text-[11px] text-muted-foreground">slug: {{ proj.slug }}</div>
                   </div>
                 </div>
               </td>
 
-              <td class="px-3 py-3">
+              <td class="px-2.5 py-3 whitespace-nowrap">
                 <div class="flex items-center gap-1">
-                  <code class="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] text-foreground">{{ proj.id }}</code>
-                  <UiButton variant="ghost" size="icon-sm" title="复制项目 ID" @click="copyText(proj.id, '项目 ID')">
+                  <code class="max-w-[120px] truncate rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] text-foreground" :title="proj.id">{{ proj.id }}</code>
+                  <UiButton variant="ghost" size="icon-sm" title="复制项目 ID" @click="copyWithToast(proj.id, '项目 ID')">
                     <Copy class="h-3.5 w-3.5 text-muted-foreground" />
                   </UiButton>
                 </div>
               </td>
 
-              <td class="px-3 py-3">
+              <td class="px-2.5 py-3 whitespace-nowrap">
                 <div v-if="isMaskedKey(proj.apiKey)">
                   <UiBadge variant="muted">只读权限已隐藏密钥</UiBadge>
                 </div>
-                <div v-else class="flex items-center gap-1">
+                <div v-else class="flex items-center gap-0.5">
                   <code
-                    class="rounded bg-muted px-2 py-0.5 font-mono text-[11px] text-foreground"
-                    :class="revealedKeys[proj.id] ? 'select-all' : 'max-w-[195px] truncate'"
+                    class="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] text-foreground"
+                    :class="revealedKeys[proj.id] ? 'max-w-[165px] overflow-x-auto select-all' : 'max-w-[135px] truncate'"
                     :title="revealedKeys[proj.id] ? proj.apiKey : '点击右侧眼睛图标查看完整密钥'"
                   >
                     {{ displayKey(proj) }}
@@ -354,7 +346,7 @@ onMounted(loadData);
                     <EyeOff v-if="revealedKeys[proj.id]" class="h-3.5 w-3.5 text-muted-foreground" />
                     <Eye v-else class="h-3.5 w-3.5 text-muted-foreground" />
                   </UiButton>
-                  <UiButton variant="ghost" size="icon-sm" title="复制 API Key" @click="copyText(proj.apiKey, 'API Key')">
+                  <UiButton variant="ghost" size="icon-sm" title="复制 API Key" @click="copyWithToast(proj.apiKey, 'API Key')">
                     <Copy class="h-3.5 w-3.5 text-muted-foreground" />
                   </UiButton>
                   <UiButton
@@ -362,43 +354,47 @@ onMounted(loadData);
                     variant="ghost"
                     size="icon-sm"
                     title="轮换 API Key"
-                    :loading="rotatingId === proj.id"
+                    :loading="rotatingIds.has(proj.id)"
                     @click="askRotateKey(proj)"
                   >
-                    <KeyRound v-if="rotatingId !== proj.id" class="h-3.5 w-3.5 text-muted-foreground" />
+                    <KeyRound v-if="!rotatingIds.has(proj.id)" class="h-3.5 w-3.5 text-muted-foreground" />
                   </UiButton>
                 </div>
               </td>
 
-              <td class="px-3 py-3">
-                <UiBadge variant="blue">{{ proj.retentionDays }} 天</UiBadge>
+              <td class="px-2.5 py-3 whitespace-nowrap">
+                <div class="flex flex-col items-start gap-1">
+                  <UiBadge variant="blue">{{ proj.retentionDays }} 天</UiBadge>
+                  <span v-if="(proj.dailyEventQuota ?? 0) > 0" class="font-mono text-[10px] text-amber-600 dark:text-amber-400">
+                    日限 {{ (proj.dailyEventQuota ?? 0).toLocaleString() }}
+                  </span>
+                </div>
               </td>
 
-              <td class="px-3 py-3">
-                <UiBadge :variant="(sourceMapCountByProject[proj.id] || 0) > 0 ? 'emerald' : 'muted'">
-                  {{ sourceMapCountByProject[proj.id] || 0 }} 份
-                </UiBadge>
-              </td>
-
-              <td class="px-3 py-3 font-mono text-[11px] text-muted-foreground">
+              <td class="hidden 2xl:table-cell px-2.5 py-3 whitespace-nowrap font-mono text-[11px] text-muted-foreground">
                 {{ formatDateTime(proj.createdAt) }}
               </td>
 
-              <td v-if="isAdmin" class="px-4 py-3 text-right">
+              <td class="px-3.5 py-3 text-right whitespace-nowrap">
                 <div class="inline-flex items-center gap-1">
-                  <UiButton variant="ghost" size="xs" @click="openEditModal(proj)">
-                    <Pencil class="h-3 w-3" /> 编辑
+                  <UiButton variant="outline" size="xs" @click="openOnboarding(proj)">
+                    <BookOpen class="h-3 w-3" /> 接入指南
                   </UiButton>
-                  <UiButton
-                    variant="ghost"
-                    size="xs"
-                    class="text-destructive hover:bg-destructive/10 hover:text-destructive"
-                    :disabled="proj.id === 'proj-default' || proj.id === 'default'"
-                    :title="proj.id === 'proj-default' ? '默认项目不可删除' : '删除项目'"
-                    @click="askDelete(proj)"
-                  >
-                    <Trash2 class="h-3 w-3" /> 删除
-                  </UiButton>
+                  <template v-if="isAdmin">
+                    <UiButton variant="ghost" size="xs" @click="openEditModal(proj)">
+                      <Pencil class="h-3 w-3" /> 编辑
+                    </UiButton>
+                    <UiButton
+                      variant="ghost"
+                      size="xs"
+                      class="text-destructive hover:bg-destructive/10 hover:text-destructive"
+                      :disabled="proj.id === 'proj-default'"
+                      :title="proj.id === 'proj-default' ? '默认项目不可删除' : '删除项目'"
+                      @click="askDelete(proj)"
+                    >
+                      <Trash2 class="h-3 w-3" /> 删除
+                    </UiButton>
+                  </template>
                 </div>
               </td>
             </tr>
@@ -434,6 +430,18 @@ onMounted(loadData);
           </UiInput>
           <p class="text-[11px] text-muted-foreground">每个项目的过期清理任务将按此天数独立执行（1 ~ 3650 天）</p>
         </div>
+        <div class="space-y-1.5">
+          <label class="text-xs font-medium text-foreground">每日事件配额（0 为不限制）</label>
+          <UiInput
+            v-model="form.dailyEventQuota"
+            type="number"
+            :min="0"
+            :max="1000000000"
+          >
+            <template #suffix><span class="text-xs text-muted-foreground">条/日</span></template>
+          </UiInput>
+          <p class="text-[11px] text-muted-foreground">按 UTC 自然日统计，超额后返回 HTTP 429 保护磁盘与其他生产项目</p>
+        </div>
       </form>
       <template #footer>
         <UiButton variant="outline" size="sm" @click="modalOpen = false">取消</UiButton>
@@ -448,12 +456,20 @@ onMounted(loadData);
       :description="
         confirmState.mode === 'rotate'
           ? '轮换后旧密钥将立即失效，使用该密钥上报的应用需同步更新配置。'
-          : '删除后该项目下所有日志事件、异常聚合、告警规则、SourceMap 及成员授权将被永久清除，且无法恢复。'
+          : '删除后该项目下所有日志事件、异常聚合、告警规则及成员授权将被永久清除，且无法恢复。'
       "
       :confirm-text="confirmState.mode === 'rotate' ? '确认轮换' : '确认删除'"
       :destructive="confirmState.mode === 'delete'"
       :loading="confirmState.working"
       @confirm="executeConfirm"
+    />
+
+    <!-- Interactive Onboarding Guide Sheet -->
+    <ProjectOnboardingSheet
+      v-model:open="onboardingOpen"
+      :project="onboardingProject"
+      :can-write="canWrite"
+      @jump-trace="emit('jump-trace', $event)"
     />
   </div>
 </template>

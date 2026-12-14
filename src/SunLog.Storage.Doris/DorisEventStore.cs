@@ -6,11 +6,9 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
-using System.Text.RegularExpressions;
 using Dapper;
 using MySqlConnector;
 using SunLog.Core.Models;
-using SunLog.Core.Serialization;
 using SunLog.Storage.Common;
 
 namespace SunLog.Storage.Doris;
@@ -18,9 +16,9 @@ namespace SunLog.Storage.Doris;
 /// <summary>
 /// Enterprise Apache Doris OLAP event store:
 /// - Writes via native HTTP Stream Load (PUT /api/{db}/sunlog_events/_stream_load with JSON array + 307 BE redirect)
-/// - Queries via MySQL wire protocol (FE port 9030) leveraging Doris Inverted Index &amp; Duplicate Key model.
+/// - Queries via MySQL wire protocol (FE port 9030) leveraging Doris Inverted Index &amp; UNIQUE KEY Merge-on-Write model.
 /// </summary>
-public sealed partial class DorisEventStore : DapperOlapStore
+public sealed class DorisEventStore : DapperOlapStore
 {
     private static readonly JsonSerializerOptions StreamLoadJsonOptions = new()
     {
@@ -30,6 +28,7 @@ public sealed partial class DorisEventStore : DapperOlapStore
     private readonly string _mysqlQueryConnectionString;
     private readonly string _streamLoadBaseUrl;
     private readonly string _database;
+    private readonly string _targetFingerprint;
     private readonly string _user;
     private readonly string _password;
     private readonly HttpClient _http;
@@ -45,12 +44,16 @@ public sealed partial class DorisEventStore : DapperOlapStore
     {
         _mysqlQueryConnectionString = mysqlQueryConnectionString ?? throw new ArgumentNullException(nameof(mysqlQueryConnectionString));
         _streamLoadBaseUrl = streamLoadBaseUrl.TrimEnd('/');
-        _database = ValidateIdentifier(string.IsNullOrWhiteSpace(database) ? "sunlog" : database.Trim());
+        _database = StorageHelpers.ValidateIdentifier(string.IsNullOrWhiteSpace(database) ? "sunlog" : database.Trim(), "Doris");
+        var csb = new MySqlConnectionStringBuilder(_mysqlQueryConnectionString);
+        _targetFingerprint = StorageHelpers.ComputeTargetFingerprint("doris", $"{csb.Server}:{csb.Port}/{_database}");
         _user = string.IsNullOrWhiteSpace(user) ? "root" : user;
         _password = password ?? string.Empty;
         _ownsHttp = httpClient is null;
         _http = httpClient ?? new HttpClient(new HttpClientHandler { AllowAutoRedirect = false }) { Timeout = TimeSpan.FromSeconds(30) };
     }
+
+    public override string TargetFingerprint => _targetFingerprint;
 
     protected override void Dispose(bool disposing)
     {
@@ -58,19 +61,9 @@ public sealed partial class DorisEventStore : DapperOlapStore
         base.Dispose(disposing);
     }
 
-    private static string ValidateIdentifier(string name)
-    {
-        if (!SafeIdentifierRegex().IsMatch(name))
-            throw new ArgumentException($"Invalid Doris database identifier: '{name}'.", nameof(name));
-        return name;
-    }
-
-    [GeneratedRegex(@"^[a-zA-Z0-9_]{1,64}$", RegexOptions.Compiled)]
-    private static partial Regex SafeIdentifierRegex();
-
     public static string BuildCreateTableDdl(string database = "sunlog")
     {
-        var db = ValidateIdentifier(database);
+        var db = StorageHelpers.ValidateIdentifier(database, "Doris");
         return $"""
             CREATE TABLE IF NOT EXISTS `{db}`.`sunlog_events` (
                 `project_id` VARCHAR(64) NOT NULL,
@@ -110,33 +103,35 @@ public sealed partial class DorisEventStore : DapperOlapStore
     public static string BuildStreamLoadJsonPayload(IReadOnlyList<LogEvent> events)
     {
         // Truncate VARCHAR columns to match DDL so strict_mode=true & max_filter_ratio=0 never reject batches
-        static string? Trunc(string? s, int max) => s is not null && s.Length > max ? s[..max] : s;
-
-        var rows = events.Select(ev => new
+        var rows = events.Select(ev =>
         {
-            project_id = Trunc(ev.ProjectId, 64)!,
-            timestamp_utc = ev.Timestamp.UtcDateTime.ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture),
-            event_type = (int)ev.EventType,
-            level = (int)ev.Level,
-            id = Trunc(ev.Id, 128)!,
-            timestamp_ms = ev.Timestamp.ToUnixTimeMilliseconds(),
-            service_name = Trunc(ev.ServiceName, 128)!,
-            environment = Trunc(ev.Environment, 64)!,
-            release_version = Trunc(ev.Release, 64)!,
-            stack_hash = Trunc(ev.StackHash, 64)!,
-            trace_id = Trunc(ev.TraceId, 128),
-            span_id = Trunc(ev.SpanId, 64),
-            duration_ms = ev.DurationMs,
-            user_id = Trunc(ev.UserId, 128),
-            user_email = Trunc(ev.UserEmail, 256),
-            message = ev.Message,
-            exception_type = Trunc(ev.ExceptionType, 256),
-            stack_trace = ev.StackTrace,
-            stack_frames_json = JsonSerializer.Serialize(ev.StackFrames, SunLogJson.Default),
-            breadcrumbs_json = JsonSerializer.Serialize(ev.Breadcrumbs, SunLogJson.Default),
-            http_json = ev.Http is null ? null : JsonSerializer.Serialize(ev.Http, SunLogJson.Default),
-            tags_json = JsonSerializer.Serialize(ev.Tags, SunLogJson.Default),
-            properties_json = JsonSerializer.Serialize(ev.Properties, SunLogJson.Default)
+            var json = StorageHelpers.SerializeEventJson(ev);
+            return new
+            {
+                project_id = StorageHelpers.Truncate(ev.ProjectId, 64)!,
+                timestamp_utc = ev.Timestamp.UtcDateTime.ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture),
+                event_type = (int)ev.EventType,
+                level = (int)ev.Level,
+                id = StorageHelpers.Truncate(ev.Id, 128)!,
+                timestamp_ms = ev.Timestamp.ToUnixTimeMilliseconds(),
+                service_name = StorageHelpers.Truncate(ev.ServiceName, 128)!,
+                environment = StorageHelpers.Truncate(ev.Environment, 64)!,
+                release_version = StorageHelpers.Truncate(ev.Release, 64)!,
+                stack_hash = StorageHelpers.Truncate(ev.StackHash, 64)!,
+                trace_id = StorageHelpers.Truncate(ev.TraceId, 128),
+                span_id = StorageHelpers.Truncate(ev.SpanId, 64),
+                duration_ms = ev.DurationMs,
+                user_id = StorageHelpers.Truncate(ev.UserId, 128),
+                user_email = StorageHelpers.Truncate(ev.UserEmail, 256),
+                message = ev.Message,
+                exception_type = StorageHelpers.Truncate(ev.ExceptionType, 256),
+                stack_trace = ev.StackTrace,
+                stack_frames_json = json.StackFrames,
+                breadcrumbs_json = json.Breadcrumbs,
+                http_json = json.Http,
+                tags_json = json.Tags,
+                properties_json = json.Properties
+            };
         });
         return JsonSerializer.Serialize(rows, StreamLoadJsonOptions);
     }
@@ -271,9 +266,9 @@ public sealed partial class DorisEventStore : DapperOlapStore
 
     public override async Task<long> PurgeOlderThanAsync(DateTimeOffset cutoffUtc, string? projectId = null, CancellationToken ct = default)
     {
-        // Doris DUPLICATE KEY requires the key column timestamp_utc in DELETE predicates.
+        // Doris UNIQUE KEY requires the key column timestamp_utc in DELETE predicates.
         var scope = string.IsNullOrWhiteSpace(projectId) ? "" : " AND project_id = @projectId";
-        var cutoff = cutoffUtc.UtcDateTime.ToString("yyyy-MM-dd HH:mm:ss.fff", System.Globalization.CultureInfo.InvariantCulture);
+        var cutoff = cutoffUtc.UtcDateTime.ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture);
         await using var db = await OpenAsync(ct);
         return await db.ExecuteAsync(Command($"DELETE FROM {EventTable} WHERE timestamp_utc < @cutoff{scope}",
             ct, new { cutoff, projectId }));

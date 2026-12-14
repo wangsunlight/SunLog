@@ -42,27 +42,6 @@ const emit = defineEmits<{
   (e: 'update:modelValue', value: string | number): void;
 }>();
 
-const isNumeric = computed(() => typeof props.modelValue === 'number');
-
-const internalValue = computed<string>({
-  get: () => {
-    const s = String(props.modelValue ?? '');
-    return s === '' ? EMPTY_SENTINEL : s;
-  },
-  set: (v: string) => {
-    if (v === EMPTY_SENTINEL) {
-      emit('update:modelValue', '');
-      return;
-    }
-    if (isNumeric.value) {
-      const n = Number(v);
-      emit('update:modelValue', Number.isNaN(n) ? v : n);
-    } else {
-      emit('update:modelValue', v);
-    }
-  }
-});
-
 const normalizedOptions = computed(() =>
   props.options.map((opt) => ({
     label: opt.label,
@@ -70,6 +49,25 @@ const normalizedOptions = computed(() =>
     itemValue: String(opt.value) === '' ? EMPTY_SENTINEL : String(opt.value)
   }))
 );
+
+const internalValue = computed<string>({
+  get: () => {
+    const s = String(props.modelValue ?? '');
+    return s === '' ? EMPTY_SENTINEL : s;
+  },
+  set: (v: string) => {
+    const hit = normalizedOptions.value.find((o) => o.itemValue === v);
+    if (hit) {
+      emit('update:modelValue', hit.rawValue);
+      return;
+    }
+    if (v === EMPTY_SENTINEL) {
+      emit('update:modelValue', '');
+      return;
+    }
+    emit('update:modelValue', typeof props.modelValue === 'number' && !Number.isNaN(Number(v)) ? Number(v) : v);
+  }
+});
 
 const activeLabel = computed(() => {
   const hit = normalizedOptions.value.find((o) => o.itemValue === internalValue.value);
@@ -90,7 +88,7 @@ const activeLabel = computed(() => {
       "
     >
       <SelectValue :placeholder="placeholder" class="truncate">
-        <span class="truncate">{{ activeLabel || placeholder }}</span>
+        <span :class="cn('truncate', !activeLabel && 'text-muted-foreground')">{{ activeLabel || placeholder }}</span>
       </SelectValue>
       <ChevronDown class="h-3.5 w-3.5 shrink-0 text-muted-foreground opacity-70" />
     </SelectTrigger>

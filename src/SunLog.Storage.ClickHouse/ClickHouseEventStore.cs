@@ -1,28 +1,28 @@
 using System.Data.Common;
-using System.Text.Json;
-using System.Text.RegularExpressions;
 using ClickHouse.Client.ADO;
 using ClickHouse.Client.Copy;
 using Dapper;
 using SunLog.Core.Models;
-using SunLog.Core.Serialization;
 using SunLog.Storage.Common;
 
 namespace SunLog.Storage.ClickHouse;
 
 /// <summary>
-/// High-scale ClickHouse OLAP event store (MergeTree + daily partition + BloomFilter + ClickHouseBulkCopy).
+/// High-scale ClickHouse OLAP event store (ReplacingMergeTree + daily partition + BloomFilter + ClickHouseBulkCopy).
 /// </summary>
-public sealed partial class ClickHouseEventStore : DapperOlapStore
+public sealed class ClickHouseEventStore : DapperOlapStore
 {
     private readonly string _connectionString;
     private readonly string _database;
+    private readonly string _targetFingerprint;
     private readonly HttpClient? _httpClient;
 
     public ClickHouseEventStore(string connectionString, string database = "sunlog") : base("clickhouse")
     {
         _connectionString = connectionString ?? throw new ArgumentNullException(nameof(connectionString));
-        _database = ValidateIdentifier(string.IsNullOrWhiteSpace(database) ? "sunlog" : database.Trim());
+        _database = StorageHelpers.ValidateIdentifier(string.IsNullOrWhiteSpace(database) ? "sunlog" : database.Trim(), "ClickHouse");
+        var csb = new ClickHouseConnectionStringBuilder(_connectionString);
+        _targetFingerprint = StorageHelpers.ComputeTargetFingerprint("clickhouse", $"{csb.Host}:{csb.Port}/{_database}");
     }
 
     public ClickHouseEventStore(string connectionString, string database, HttpClient httpClient)
@@ -31,19 +31,11 @@ public sealed partial class ClickHouseEventStore : DapperOlapStore
         _httpClient = httpClient ?? throw new ArgumentNullException(nameof(httpClient));
     }
 
-    private static string ValidateIdentifier(string name)
-    {
-        if (!SafeIdentifierRegex().IsMatch(name))
-            throw new ArgumentException($"Invalid ClickHouse database identifier: '{name}'.", nameof(name));
-        return name;
-    }
-
-    [GeneratedRegex(@"^[a-zA-Z0-9_]{1,64}$", RegexOptions.Compiled)]
-    private static partial Regex SafeIdentifierRegex();
+    public override string TargetFingerprint => _targetFingerprint;
 
     public static string BuildCreateTableDdl(string database = "sunlog")
     {
-        var db = ValidateIdentifier(database);
+        var db = StorageHelpers.ValidateIdentifier(database, "ClickHouse");
         return $"""
             CREATE TABLE IF NOT EXISTS {db}.sunlog_events (
                 id String,
@@ -118,19 +110,23 @@ public sealed partial class ClickHouseEventStore : DapperOlapStore
         };
 
         await bulk.InitAsync();
-        var rows = events.Select(ev => new object[]
+        var rows = events.Select(ev =>
         {
-            ev.Id, ev.Timestamp.ToUnixTimeMilliseconds(), ev.Timestamp.UtcDateTime,
-            ev.ProjectId, (int)ev.Level, (int)ev.EventType,
-            ev.ServiceName, ev.Environment, ev.Release, ev.StackHash,
-            ev.TraceId ?? string.Empty, ev.SpanId ?? string.Empty, ev.DurationMs,
-            ev.UserId ?? string.Empty, ev.UserEmail ?? string.Empty,
-            ev.Message, ev.ExceptionType ?? string.Empty, ev.StackTrace ?? string.Empty,
-            JsonSerializer.Serialize(ev.StackFrames, SunLogJson.Default),
-            JsonSerializer.Serialize(ev.Breadcrumbs, SunLogJson.Default),
-            ev.Http is null ? string.Empty : JsonSerializer.Serialize(ev.Http, SunLogJson.Default),
-            JsonSerializer.Serialize(ev.Tags, SunLogJson.Default),
-            JsonSerializer.Serialize(ev.Properties, SunLogJson.Default)
+            var json = StorageHelpers.SerializeEventJson(ev);
+            return new object[]
+            {
+                ev.Id, ev.Timestamp.ToUnixTimeMilliseconds(), ev.Timestamp.UtcDateTime,
+                ev.ProjectId, (int)ev.Level, (int)ev.EventType,
+                ev.ServiceName, ev.Environment, ev.Release, ev.StackHash,
+                ev.TraceId ?? string.Empty, ev.SpanId ?? string.Empty, ev.DurationMs,
+                ev.UserId ?? string.Empty, ev.UserEmail ?? string.Empty,
+                ev.Message, ev.ExceptionType ?? string.Empty, ev.StackTrace ?? string.Empty,
+                json.StackFrames,
+                json.Breadcrumbs,
+                json.Http ?? string.Empty,
+                json.Tags,
+                json.Properties
+            };
         });
 
         await bulk.WriteToServerAsync(rows, ct);

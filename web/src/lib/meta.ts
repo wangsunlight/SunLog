@@ -4,9 +4,8 @@ import { copyTextToClipboard } from '@/lib/utils';
 
 export type BadgeVariant = 'blue' | 'cyan' | 'emerald' | 'amber' | 'rose' | 'violet' | 'muted';
 
-export function statusMeta(s: string): { text: string; variant: 'violet' | 'emerald' | 'muted' | 'rose' } {
+export function statusMeta(s: string): { text: string; variant: 'emerald' | 'muted' | 'rose' } {
   switch (s) {
-    case 'regressed': return { text: '已回归', variant: 'violet' };
     case 'fixed': return { text: '已修复', variant: 'emerald' };
     case 'ignored': return { text: '已忽略', variant: 'muted' };
     default: return { text: '待处理', variant: 'rose' };

@@ -13,7 +13,7 @@ RUN mkdir -p /src/src/SunLog.Server/wwwroot && npm run build
 # =============================================================================
 FROM mcr.microsoft.com/dotnet/sdk:10.0-alpine AS dotnet-build
 WORKDIR /src
-COPY Directory.Build.props Directory.Packages.props SunLog.sln ./
+COPY Directory.Build.props Directory.Packages.props ./
 COPY src/ src/
 RUN rm -rf ./src/SunLog.Server/wwwroot
 COPY --from=web-build /src/src/SunLog.Server/wwwroot ./src/SunLog.Server/wwwroot
@@ -28,7 +28,7 @@ FROM mcr.microsoft.com/dotnet/aspnet:10.0-alpine AS runtime
 WORKDIR /app
 
 RUN apk add --no-cache icu-libs curl \
-    && mkdir -p /app/data/wal /app/data/sourcemaps \
+    && mkdir -p /app/data/wal \
     && chown -R $APP_UID:$APP_UID /app/data
 
 ENV DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=false \

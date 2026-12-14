@@ -231,17 +231,7 @@ public sealed class AuditRound3RegressionTests
             var batchResp = await http.PostAsJsonAsync("/mcp", hugeBatch);
             Assert.Equal(HttpStatusCode.BadRequest, batchResp.StatusCode);
 
-            // 2. Upload SourceMap then ingest frontend error -> GET /api/events/{id} returns symbolicated frames!
-            const string mapJson = """
-            {"version":3,"sources":["src/Checkout.ts"],"sourcesContent":["export function checkout() {\n  throw new Error('boom');\n}"],"names":["checkout"],"mappings":";AAAA"}
-            """;
-            using (var smReq = new HttpRequestMessage(HttpMethod.Post, "/api/v1/sourcemaps?release=2.0.0&fileName=app-hash.js.map"))
-            {
-                smReq.Headers.Add("X-SunLog-Key", "sl_demo_default_key_sunlog");
-                smReq.Content = new StringContent(mapJson, Encoding.UTF8, "application/json");
-                Assert.Equal(HttpStatusCode.Created, (await http.SendAsync(smReq)).StatusCode);
-            }
-
+            // 2. Ingest frontend error -> GET /api/events/{id} returns parsed V8 frames!
             using (var ingestReq = new HttpRequestMessage(HttpMethod.Post, "/api/v1/ingest"))
             {
                 ingestReq.Headers.Add("X-SunLog-Key", "sl_demo_default_key_sunlog");
@@ -251,7 +241,7 @@ public sealed class AuditRound3RegressionTests
                     {
                         id = "fe-sm-1", level = "error", eventType = "frontend", serviceName = "web",
                         environment = "staging", release = "2.0.0", message = "boom",
-                        stackTrace = "at new a (https://cdn.example.com/assets/app-hash.js:2:1)"
+                        stackTrace = "at new CheckoutFlow (https://cdn.example.com/assets/app-hash.js:2:1)"
                     },
                     new
                     {
@@ -266,7 +256,7 @@ public sealed class AuditRound3RegressionTests
 
             var evDetail = await http.GetFromJsonAsync<LogEvent>("/api/events/proj-default:fe-sm-1", SunLogJson.Default);
             Assert.NotNull(evDetail);
-            Assert.Contains(evDetail!.StackFrames, f => f.OriginalFileName == "src/Checkout.ts" && !string.IsNullOrEmpty(f.SourceContext));
+            Assert.Contains(evDetail!.StackFrames, f => f.Function == "new CheckoutFlow" && f.FileName == "https://cdn.example.com/assets/app-hash.js");
 
             // 3. Export endpoint honors exact level & environment filters
             var exportedJson = await http.GetStringAsync("/api/events/export?format=json&level=warning&environment=production");

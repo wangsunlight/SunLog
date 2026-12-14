@@ -39,8 +39,8 @@ useModalEscape(() => props.open, close);
           )
         "
       >
-        <div class="flex shrink-0 items-center justify-between gap-3 border-b border-border px-5 py-3.5">
-          <div class="min-w-0">
+        <div class="flex shrink-0 flex-wrap items-center justify-between gap-x-3 gap-y-2 border-b border-border px-5 py-3.5">
+          <div class="min-w-0 flex-1">
             <h3 class="truncate text-sm font-semibold text-foreground">{{ title }}</h3>
             <p v-if="description" class="truncate text-xs text-muted-foreground">
               {{ description }}

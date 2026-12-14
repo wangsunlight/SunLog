@@ -19,7 +19,7 @@ public sealed class SunLogClient : IAsyncDisposable, IDisposable
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
     };
 
-    private static readonly AsyncLocal<ConcurrentQueue<SunLogBreadcrumb>?> RequestBreadcrumbs = new();
+    private readonly AsyncLocal<ConcurrentQueue<SunLogBreadcrumb>?> _requestBreadcrumbs = new();
 
     private readonly SunLogClientOptions _options;
     private readonly HttpClient _httpClient;
@@ -41,6 +41,8 @@ public sealed class SunLogClient : IAsyncDisposable, IDisposable
     private long _admittedCount;
     private long _notAdmittedCount;
     private long _unconfirmedAdmissionCount;
+
+    public SunLogClientOptions Options => _options;
 
     public long EnqueuedCount => Volatile.Read(ref _enqueuedCount);
 
@@ -75,16 +77,16 @@ public sealed class SunLogClient : IAsyncDisposable, IDisposable
 
     public void BeginScopeBreadcrumbs()
     {
-        RequestBreadcrumbs.Value = new ConcurrentQueue<SunLogBreadcrumb>();
+        _requestBreadcrumbs.Value = new ConcurrentQueue<SunLogBreadcrumb>();
     }
 
     public void AddBreadcrumb(string category, string message, string level = "info", Dictionary<string, string>? data = null)
     {
-        var q = RequestBreadcrumbs.Value;
+        var q = _requestBreadcrumbs.Value;
         if (q is null)
         {
             q = new ConcurrentQueue<SunLogBreadcrumb>();
-            RequestBreadcrumbs.Value = q;
+            _requestBreadcrumbs.Value = q;
         }
 
         q.Enqueue(new SunLogBreadcrumb
@@ -109,11 +111,12 @@ public sealed class SunLogClient : IAsyncDisposable, IDisposable
         Dictionary<string, object?>? properties = null,
         string? userId = null,
         string? userEmail = null,
-        double durationMs = 0)
+        double durationMs = 0,
+        string? traceId = null)
     {
         if (exception is null) return;
 
-        var payload = BuildBasePayload("error", "error", message ?? exception.Message, tags, properties, userId, userEmail, durationMs);
+        var payload = BuildBasePayload("error", "error", message ?? exception.Message, tags, properties, userId, userEmail, durationMs, traceId);
         payload.ExceptionType = exception.GetType().FullName ?? exception.GetType().Name;
         payload.StackTrace = exception.ToString();
         payload.Http = http;
@@ -130,18 +133,26 @@ public sealed class SunLogClient : IAsyncDisposable, IDisposable
         double durationMs = 0,
         string? userId = null,
         SunLogHttpContext? http = null,
-        Exception? exception = null)
+        Exception? exception = null,
+        string? traceId = null,
+        string? exceptionType = null)
     {
         if (!IsLevelEnabled(level)) return;
 
         var normalizedLevel = NormalizeLevel(level);
         var eventType = exception is not null || normalizedLevel is "error" or "fatal" ? "error" : "log";
-        var payload = BuildBasePayload(normalizedLevel, eventType, message, tags, properties, userId, null, durationMs);
+        var payload = BuildBasePayload(normalizedLevel, eventType, message, tags, properties, userId, null, durationMs, traceId);
         payload.Http = http;
         if (exception is not null)
         {
-            payload.ExceptionType = exception.GetType().FullName ?? exception.GetType().Name;
+            payload.ExceptionType = exceptionType ?? exception.GetType().FullName ?? exception.GetType().Name;
             payload.StackTrace = exception.ToString();
+            payload.Breadcrumbs = SnapshotBreadcrumbs();
+        }
+        else if (normalizedLevel is "error" or "fatal")
+        {
+            if (!string.IsNullOrWhiteSpace(exceptionType))
+                payload.ExceptionType = exceptionType;
             payload.Breadcrumbs = SnapshotBreadcrumbs();
         }
 
@@ -195,11 +206,12 @@ public sealed class SunLogClient : IAsyncDisposable, IDisposable
         Dictionary<string, object?>? properties,
         string? userId,
         string? userEmail,
-        double durationMs)
+        double durationMs,
+        string? traceIdOverride = null)
     {
         var mergedTags = new Dictionary<string, string>(_options.DefaultTags, StringComparer.OrdinalIgnoreCase)
         {
-            ["sdk"] = "sunlog-dotnet/1.0.0",
+            ["sdk"] = "sunlog-dotnet/1.1.0",
             ["machine"] = System.Environment.MachineName
         };
         if (tags is not null)
@@ -210,6 +222,9 @@ public sealed class SunLogClient : IAsyncDisposable, IDisposable
 
         var activity = Activity.Current;
         var isW3c = activity is { IdFormat: ActivityIdFormat.W3C };
+        var resolvedTraceId = !string.IsNullOrWhiteSpace(traceIdOverride)
+            ? traceIdOverride
+            : (isW3c ? activity!.TraceId.ToString() : null);
         return new SunLogPayload
         {
             Timestamp = DateTimeOffset.UtcNow,
@@ -218,7 +233,7 @@ public sealed class SunLogClient : IAsyncDisposable, IDisposable
             ServiceName = _options.ServiceName,
             Environment = _options.Environment,
             Release = _options.Release,
-            TraceId = isW3c ? activity!.TraceId.ToString() : null,
+            TraceId = resolvedTraceId,
             SpanId = isW3c ? activity!.SpanId.ToString() : null,
             DurationMs = durationMs,
             UserId = userId,
@@ -231,9 +246,9 @@ public sealed class SunLogClient : IAsyncDisposable, IDisposable
         };
     }
 
-    private static List<SunLogBreadcrumb> SnapshotBreadcrumbs()
+    private List<SunLogBreadcrumb> SnapshotBreadcrumbs()
     {
-        var q = RequestBreadcrumbs.Value;
+        var q = _requestBreadcrumbs.Value;
         return q is null ? [] : q.ToList();
     }
 
@@ -241,6 +256,21 @@ public sealed class SunLogClient : IAsyncDisposable, IDisposable
     {
         if (Volatile.Read(ref _disposed) != 0)
             return;
+
+        if (_options.BeforeSend is { } beforeSend)
+        {
+            try
+            {
+                var transformed = beforeSend(payload);
+                if (transformed is null)
+                    return;
+                payload = transformed;
+            }
+            catch
+            {
+                // Never allow user BeforeSend hook exceptions to disrupt host application execution
+            }
+        }
 
         var cap = Math.Max(100, _options.QueueCapacity);
         if (Volatile.Read(ref _currentQueued) >= cap && _queue.TryDequeue(out _))
@@ -301,22 +331,23 @@ public sealed class SunLogClient : IAsyncDisposable, IDisposable
 
         byte[] bodyBytes = jsonBytes;
         var isGzip = false;
-
-        if (_options.EnableGzip && jsonBytes.Length >= 512)
-        {
-            using var ms = new MemoryStream();
-            await using (var gzip = new GZipStream(ms, CompressionLevel.Fastest, leaveOpen: true))
-            {
-                await gzip.WriteAsync(jsonBytes, ct);
-            }
-            bodyBytes = ms.ToArray();
-            isGzip = true;
-        }
-
         var retries = Math.Clamp(maxRetriesOverride ?? _options.MaxRetries, 0, 5);
         var sent = false;
+        var httpAttempted = false;
+        var requeued = false;
         try
         {
+            if (_options.EnableGzip && jsonBytes.Length >= 512)
+            {
+                using var ms = new MemoryStream();
+                await using (var gzip = new GZipStream(ms, CompressionLevel.Fastest, leaveOpen: true))
+                {
+                    await gzip.WriteAsync(jsonBytes, ct);
+                }
+                bodyBytes = ms.ToArray();
+                isGzip = true;
+            }
+
             for (var attempt = 0; attempt <= retries; attempt++)
             {
                 try
@@ -331,6 +362,7 @@ public sealed class SunLogClient : IAsyncDisposable, IDisposable
                         content.Headers.ContentEncoding.Add("gzip");
                     req.Content = content;
 
+                    httpAttempted = true;
                     using var resp = await _httpClient.SendAsync(req, ct);
                     if (resp.IsSuccessStatusCode)
                     {
@@ -356,9 +388,20 @@ public sealed class SunLogClient : IAsyncDisposable, IDisposable
                     await Task.Delay(TimeSpan.FromMilliseconds(150 * (attempt + 1) * (attempt + 1)), ct);
             }
         }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested && !httpAttempted && Volatile.Read(ref _disposed) == 0)
+        {
+            // Cancelled before any HTTP request went out: safely restore events to the queue so nothing vanishes untracked
+            foreach (var item in batch)
+            {
+                _queue.Enqueue(item);
+                Interlocked.Increment(ref _currentQueued);
+            }
+            requeued = true;
+            throw;
+        }
         finally
         {
-            if (!sent)
+            if (!sent && !requeued)
                 Interlocked.Add(ref _droppedCount, validCount);
         }
     }
@@ -564,6 +607,7 @@ public sealed class SunLogClient : IAsyncDisposable, IDisposable
 
     public void Dispose()
     {
-        DisposeAsync().AsTask().GetAwaiter().GetResult();
+        // Offload to thread pool to avoid sync-over-async deadlocks under single-threaded SynchronizationContexts
+        Task.Run(() => DisposeAsync().AsTask()).GetAwaiter().GetResult();
     }
 }

@@ -25,7 +25,8 @@ public sealed class AlertsController(
             return ForbiddenJson();
 
         var rules = await meta.GetAlertRulesAsync(projectId, ct);
-        if (IsAdmin) return Ok(rules);
+        if (IsAdmin)
+            return Ok(rules.Select(MaskRuleSecret).ToList());
 
         var user = CurrentUser;
         if (user.ProjectIds.Count == 0)
@@ -33,11 +34,44 @@ public sealed class AlertsController(
 
         var filtered = rules
             .Where(r => r.ProjectId == "*" || CanAccessProject(r.ProjectId))
-            .Select(r => user.Role == UserRole.Viewer || r.ProjectId == "*"
-                ? r with { WebhookUrl = MaskWebhookUrl(r.WebhookUrl) }
-                : r)
+            .Select(r =>
+            {
+                var masked = MaskRuleSecret(r);
+                return user.Role == UserRole.Viewer || r.ProjectId == "*"
+                    ? masked with { WebhookUrl = MaskWebhookUrl(r.WebhookUrl) }
+                    : masked;
+            })
             .ToList();
         return Ok(filtered);
+    }
+
+    [HttpGet("deliveries")]
+    public async Task<IActionResult> ListDeliveries(
+        [FromQuery] string? projectId,
+        [FromQuery] string? ruleId,
+        [FromQuery] bool? success,
+        [FromQuery] int? page,
+        [FromQuery] int? pageSize,
+        CancellationToken ct)
+    {
+        if (ValidatePagination(page, pageSize, 100) is { } err) return err;
+
+        var (allowed, effectivePid, allowedSet) = ResolveProjectScope(projectId);
+        if (!allowed) return ForbiddenJson();
+        if (allowedSet is { Count: 0 })
+            return Ok(new PagedResult<AlertDeliveryRecord>([], 0, page ?? 1, pageSize ?? 30));
+
+        var result = await meta.QueryAlertDeliveriesAsync(new AlertDeliveryQuery
+        {
+            ProjectId = effectivePid,
+            AllowedProjectIds = effectivePid is null ? allowedSet : null,
+            RuleId = string.IsNullOrWhiteSpace(ruleId) ? null : ruleId.Trim(),
+            Success = success,
+            Page = page ?? 1,
+            PageSize = pageSize ?? 30
+        }, ct);
+
+        return Ok(result);
     }
 
     [HttpPost]
@@ -69,6 +103,21 @@ public sealed class AlertsController(
         if (!urlValid)
             return BadRequest(new { error = urlErr ?? "Webhook 地址无效" });
 
+        var env = string.IsNullOrWhiteSpace(req.Environment) ? null : req.Environment.Trim();
+        if (env is { Length: > 64 })
+            return BadRequest(new { error = "环境筛选长度不能超过 64 个字符" });
+
+        var service = string.IsNullOrWhiteSpace(req.ServiceName) ? null : req.ServiceName.Trim();
+        if (service is { Length: > 128 })
+            return BadRequest(new { error = "服务名筛选长度不能超过 128 个字符" });
+
+        if (req.MinLevel.HasValue && !Enum.IsDefined(req.MinLevel.Value))
+            return BadRequest(new { error = "无效的最低日志级别筛选" });
+
+        var incomingSecret = string.IsNullOrWhiteSpace(req.WebhookSecret) ? null : req.WebhookSecret.Trim();
+        if (incomingSecret is { Length: > 256 })
+            return BadRequest(new { error = "加签密钥长度不能超过 256 个字符" });
+
         var targetProj = string.IsNullOrWhiteSpace(req.ProjectId) ? "*" : req.ProjectId.Trim();
         if (targetProj != "*" && !CanAccessProject(targetProj))
             return ForbiddenJson();
@@ -85,15 +134,16 @@ public sealed class AlertsController(
         AlertRule? existing = null;
         if (!string.IsNullOrWhiteSpace(req.Id))
         {
-            var allRules = await meta.GetAlertRulesAsync(null, ct);
-            existing = allRules.FirstOrDefault(r => r.Id == req.Id);
-            if (existing is null)
-                return NotFound(new { error = "告警规则不存在" });
-            if (existing.ProjectId == "*" && !IsAdmin)
-                return ForbiddenJson("仅超级管理员可修改全局告警规则");
-            if (existing.ProjectId != "*" && !CanAccessProject(existing.ProjectId))
-                return ForbiddenJson();
+            var (loaded, loadErr) = await LoadAuthorizedRuleAsync(req.Id, "仅超级管理员可修改全局告警规则", ct);
+            if (loadErr is not null) return loadErr;
+            existing = loaded;
         }
+
+        var effectiveSecret = req.ClearWebhookSecret
+            ? null
+            : (incomingSecret is not null && !IsMaskedSecret(incomingSecret)
+                ? incomingSecret
+                : existing?.WebhookSecret);
 
         var rule = new AlertRule
         {
@@ -106,12 +156,22 @@ public sealed class AlertsController(
             CooldownMinutes = req.CooldownMinutes,
             ChannelType = channel,
             WebhookUrl = req.WebhookUrl!.Trim(),
+            WebhookSecret = effectiveSecret,
+            Environment = env,
+            MinLevel = req.MinLevel,
+            ServiceName = service,
             Enabled = req.Enabled,
             LastTriggeredAt = existing?.LastTriggeredAt
         };
 
         await meta.UpsertAlertRuleAsync(rule, ct);
-        return Ok(rule);
+        if (existing is not null)
+            await alertEngine.InvalidateRuleCooldownsAsync(rule.Id, ct);
+        else
+            alertEngine.InvalidateRulesCache();
+        await RecordAuditAsync(meta, existing is null ? "alert.create" : "alert.update", "alert", rule.Id, rule.ProjectId == "*" ? null : rule.ProjectId,
+            $"{(existing is null ? "新建" : "更新")}告警规则「{rule.Name}」（渠道：{rule.ChannelType}，范围：{rule.ProjectId}）", ct);
+        return Ok(MaskRuleSecret(rule));
     }
 
     [HttpPatch("{id}/toggle")]
@@ -119,15 +179,15 @@ public sealed class AlertsController(
     {
         if (!CanWriteIssues) return ForbiddenJson();
 
-        var rules = await meta.GetAlertRulesAsync(null, ct);
-        var existing = rules.FirstOrDefault(r => r.Id == id);
-        if (existing is null) return NotFound();
-        if (existing.ProjectId == "*" && !IsAdmin) return ForbiddenJson("仅超级管理员可启停全局告警规则");
-        if (existing.ProjectId != "*" && !CanAccessProject(existing.ProjectId)) return ForbiddenJson();
+        var (existing, err) = await LoadAuthorizedRuleAsync(id, "仅超级管理员可启停全局告警规则", ct);
+        if (err is not null) return err;
 
-        var toggled = existing with { Enabled = !existing.Enabled };
+        var toggled = existing! with { Enabled = !existing.Enabled };
         await meta.UpsertAlertRuleAsync(toggled, ct);
-        return Ok(toggled);
+        alertEngine.InvalidateRulesCache();
+        await RecordAuditAsync(meta, "alert.toggle", "alert", toggled.Id, toggled.ProjectId == "*" ? null : toggled.ProjectId,
+            $"{(toggled.Enabled ? "启用" : "停用")}告警规则「{toggled.Name}」", ct);
+        return Ok(MaskRuleSecret(toggled));
     }
 
     [HttpDelete("{id}")]
@@ -135,14 +195,15 @@ public sealed class AlertsController(
     {
         if (!CanWriteIssues) return ForbiddenJson();
 
-        var rules = await meta.GetAlertRulesAsync(null, ct);
-        var existing = rules.FirstOrDefault(r => r.Id == id);
+        var existing = await meta.GetAlertRuleByIdAsync(id, ct);
         if (existing is null) return NoContent();
         if (existing.ProjectId == "*" && !IsAdmin) return ForbiddenJson("仅超级管理员可删除全局告警规则");
         if (existing.ProjectId != "*" && !CanAccessProject(existing.ProjectId)) return ForbiddenJson();
 
         await meta.DeleteAlertRuleAsync(id, ct);
         await alertEngine.InvalidateRuleCooldownsAsync(id, ct);
+        await RecordAuditAsync(meta, "alert.delete", "alert", existing.Id, existing.ProjectId == "*" ? null : existing.ProjectId,
+            $"删除告警规则「{existing.Name}」", ct);
         return NoContent();
     }
 
@@ -151,15 +212,37 @@ public sealed class AlertsController(
     {
         if (!CanWriteIssues) return ForbiddenJson();
 
-        var rules = await meta.GetAlertRulesAsync(null, ct);
-        var rule = rules.FirstOrDefault(r => r.Id == id);
-        if (rule is null) return NotFound();
-        if (rule.ProjectId == "*" && !IsAdmin) return ForbiddenJson("仅超级管理员可测试全局告警规则");
-        if (rule.ProjectId != "*" && !CanAccessProject(rule.ProjectId)) return ForbiddenJson();
+        var (rule, err) = await LoadAuthorizedRuleAsync(id, "仅超级管理员可测试全局告警规则", ct);
+        if (err is not null) return err;
 
-        var res = await alertEngine.SendTestAlertAsync(rule, ct);
+        var res = await alertEngine.SendTestAlertAsync(rule!, ct);
         return Ok(res);
     }
+
+    private async Task<(AlertRule? Rule, IActionResult? Error)> LoadAuthorizedRuleAsync(
+        string id,
+        string globalDeniedMessage,
+        CancellationToken ct)
+    {
+        var existing = await meta.GetAlertRuleByIdAsync(id, ct);
+        if (existing is null)
+            return (null, NotFound(new { error = "告警规则不存在" }));
+        if (existing.ProjectId == "*" && !IsAdmin)
+            return (null, ForbiddenJson(globalDeniedMessage));
+        if (existing.ProjectId != "*" && !CanAccessProject(existing.ProjectId))
+            return (null, ForbiddenJson());
+        return (existing, null);
+    }
+
+    private const string MaskedSecretPlaceholder = "••••••(已配置)";
+
+    private static AlertRule MaskRuleSecret(AlertRule rule)
+        => string.IsNullOrWhiteSpace(rule.WebhookSecret)
+            ? rule with { WebhookSecret = null }
+            : rule with { WebhookSecret = MaskedSecretPlaceholder };
+
+    private static bool IsMaskedSecret(string value)
+        => string.Equals(value, MaskedSecretPlaceholder, StringComparison.Ordinal);
 
     private static string MaskWebhookUrl(string? url)
     {
