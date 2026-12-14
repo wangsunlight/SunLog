@@ -22,16 +22,13 @@ RUN dotnet restore src/SunLog.Server/SunLog.Server.csproj
 RUN dotnet publish src/SunLog.Server/SunLog.Server.csproj -c Release -o /app/publish --no-restore
 
 # =============================================================================
-# Stage 3: Minimal Non-Root Alpine Runtime Image
+# Stage 3: Minimal Alpine Runtime Image
 # =============================================================================
 FROM mcr.microsoft.com/dotnet/aspnet:10.0-alpine AS runtime
 WORKDIR /app
 
-RUN apk add --no-cache icu-libs curl su-exec \
-    && mkdir -p /app/data/wal \
-    && chown -R $APP_UID:$APP_UID /app/data \
-    && printf '#!/bin/sh\nset -e\nif [ "$(id -u)" = "0" ]; then\n  mkdir -p /app/data/wal\n  chown -R "${APP_UID:-1654}:${APP_UID:-1654}" /app/data\n  exec su-exec "${APP_UID:-1654}:${APP_UID:-1654}" "$@"\nfi\nexec "$@"\n' > /usr/local/bin/docker-entrypoint.sh \
-    && chmod +x /usr/local/bin/docker-entrypoint.sh
+RUN apk add --no-cache icu-libs curl \
+    && mkdir -p /app/data/wal
 
 ENV DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=false \
     ASPNETCORE_URLS=http://0.0.0.0:5100 \
@@ -46,5 +43,4 @@ EXPOSE 5100
 HEALTHCHECK --interval=15s --timeout=3s --start-period=10s --retries=3 \
   CMD curl -fsS http://localhost:5100/health || exit 1
 
-ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
-CMD ["dotnet", "SunLog.Server.dll"]
+ENTRYPOINT ["dotnet", "SunLog.Server.dll"]
