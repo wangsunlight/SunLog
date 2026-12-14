@@ -16,7 +16,7 @@ public sealed class PiiScrubberTests
         // Deserialize via System.Text.Json so Properties contain genuine JsonElement values!
         var rawJson = """
         {
-          "message": "Failed with Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcDEF1234567890 key sk-proj-1234567890abcdefghij db postgres://admin:TopSecret99@db.local:5432/app",
+          "message": "Failed with Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcDEF1234567890 key sk-proj-1234567890abcdefghij stripe sk_live_998877665544332211 db postgres://admin:TopSecret99@db.local:5432/app",
           "stackTrace": "System.Exception: Bad conn Server=db;Password=AdoSecret88; at App.Connect() using sl_1234567890abcdef1234567890abcdef",
           "http": {
             "method": "POST",
@@ -57,6 +57,7 @@ public sealed class PiiScrubberTests
         // Verify ZERO secrets survived anywhere in the entire serialized LogEvent
         Assert.DoesNotContain("TopSecret99", serializedClean);
         Assert.DoesNotContain("sk-proj-1234567890abcdefghij", serializedClean);
+        Assert.DoesNotContain("sk_live_998877665544332211", serializedClean);
         Assert.DoesNotContain("eyJhbGciOiJIUzI1NiJ9", serializedClean);
         Assert.DoesNotContain("AdoSecret88", serializedClean);
         Assert.DoesNotContain("sl_1234567890abcdef1234567890abcdef", serializedClean);

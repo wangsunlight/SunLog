@@ -222,7 +222,7 @@ public sealed partial class PiiScrubber
     [GeneratedRegex(@"Basic\s+[A-Za-z0-9+/]{12,}={0,2}", RegexOptions.IgnoreCase | RegexOptions.Compiled)]
     private static partial Regex BasicAuthRegex();
 
-    [GeneratedRegex(@"\b(?:sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9\-_]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|sl_[A-Za-z0-9_\-]{20,})\b", RegexOptions.Compiled)]
+    [GeneratedRegex(@"\b(?:sk[-_](?:proj[-_]|ant[-_]|live[-_]|test[-_])?[A-Za-z0-9\-_]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|sl_[A-Za-z0-9_\-]{20,})\b", RegexOptions.Compiled)]
     private static partial Regex ApiKeyRegex();
 
     [GeneratedRegex(@"\beyJ[A-Za-z0-9\-_]{10,}\.eyJ[A-Za-z0-9\-_]{10,}\.[A-Za-z0-9\-_]{10,}\b", RegexOptions.Compiled)]

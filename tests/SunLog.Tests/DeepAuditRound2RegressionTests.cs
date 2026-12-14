@@ -30,25 +30,7 @@ namespace SunLog.Tests;
 public sealed class DeepAuditRound2RegressionTests
 {
     private static WebApplicationFactory<Program> CreateFactory(string tempDir, Action<IServiceCollection>? configureServices = null)
-    {
-        Directory.CreateDirectory(tempDir);
-        var dbPath = Path.Combine(tempDir, "r2.db");
-        var walDir = Path.Combine(tempDir, "wal");
-        var mapDir = Path.Combine(tempDir, "sourcemaps");
-
-        return new WebApplicationFactory<Program>().WithWebHostBuilder(builder =>
-        {
-            builder.UseEnvironment("Testing");
-            builder.UseSetting("SunLog:Storage:Provider", "sqlite");
-            builder.UseSetting("SunLog:Storage:ConnectionString", $"Data Source={dbPath};Cache=Shared");
-            builder.UseSetting("SunLog:Pipeline:WalDirectory", walDir);
-            builder.UseSetting("SunLog:Pipeline:FlushIntervalMs", "60000");
-            builder.UseSetting("SunLog:Security:InitialAdminPassword", "admin123");
-            builder.UseSetting("SunLog:Security:SourceMapDirectory", mapDir);
-            if (configureServices is not null)
-                builder.ConfigureServices(configureServices);
-        });
-    }
+        => TestHarness.CreateFactory(tempDir, "r2.db", configureServices: configureServices);
 
     [Fact]
     public async Task P0_WalWriteFailure_FallsBackToDirectStorageCommit_AndCountsDroppedWhenStorageAlsoFails()
@@ -66,12 +48,7 @@ public sealed class DeepAuditRound2RegressionTests
 
             var flakyEvents = new ToggleFailEventStore(store);
             using var http = new HttpClient();
-            var pipeline = new SunLogIngestionPipeline(
-                store, flakyEvents,
-                new SunLogPipelineOptions { EnableDiskWal = true, WalDirectory = blockerFile },
-                new StackFingerprintEngine(), new PiiScrubber(), new LiveTailHub(),
-                new AlertEngine(store, http, NullLogger<AlertEngine>.Instance),
-                NullLogger<SunLogIngestionPipeline>.Instance);
+            var pipeline = TestHarness.CreatePipeline(store, flakyEvents, blockerFile, http);
 
             // Case A: WAL fails, DB is healthy -> logs MUST still persist via direct commit!
             pipeline.EnqueueBatch([new LogEvent { Id = "proj-default:direct-1", ProjectId = "proj-default", Message = "Survived WAL failure" }]);
@@ -113,24 +90,14 @@ public sealed class DeepAuditRound2RegressionTests
 
             // DB A resolves its scope tag, then experiences outage and writes a pending WAL segment to sharedWal
             var flakyA = new ToggleFailEventStore(dbA) { FailWrites = true };
-            var pipeA1 = new SunLogIngestionPipeline(
-                dbA, flakyA,
-                new SunLogPipelineOptions { EnableDiskWal = true, WalDirectory = sharedWal },
-                new StackFingerprintEngine(), new PiiScrubber(), new LiveTailHub(),
-                new AlertEngine(dbA, http, NullLogger<AlertEngine>.Instance),
-                NullLogger<SunLogIngestionPipeline>.Instance);
+            var pipeA1 = TestHarness.CreatePipeline(dbA, flakyA, sharedWal, http);
 
             pipeA1.EnqueueBatch([new LogEvent { Id = "proj-default:dbA-event-1", ProjectId = "proj-default", Message = "Only belongs to DB A" }]);
             await pipeA1.FlushNowAsync();
             Assert.NotEmpty(Directory.GetFiles(sharedWal, "*.jsonl"));
 
             // DB B starts using the EXACT SAME sharedWal directory and replays pending WAL!
-            var pipeB = new SunLogIngestionPipeline(
-                dbB, dbB,
-                new SunLogPipelineOptions { EnableDiskWal = true, WalDirectory = sharedWal },
-                new StackFingerprintEngine(), new PiiScrubber(), new LiveTailHub(),
-                new AlertEngine(dbB, http, NullLogger<AlertEngine>.Instance),
-                NullLogger<SunLogIngestionPipeline>.Instance);
+            var pipeB = TestHarness.CreatePipeline(dbB, dbB, sharedWal, http);
 
             var replayedByB = await pipeB.ReplayPendingWalAsync();
             Assert.Equal(0, replayedByB);
@@ -139,12 +106,7 @@ public sealed class DeepAuditRound2RegressionTests
             Assert.NotEmpty(Directory.GetFiles(sharedWal, "*.jsonl"));
 
             // DB A comes back online -> recovers its own WAL cleanly and deletes the segment!
-            var pipeA2 = new SunLogIngestionPipeline(
-                dbA, dbA,
-                new SunLogPipelineOptions { EnableDiskWal = true, WalDirectory = sharedWal },
-                new StackFingerprintEngine(), new PiiScrubber(), new LiveTailHub(),
-                new AlertEngine(dbA, http, NullLogger<AlertEngine>.Instance),
-                NullLogger<SunLogIngestionPipeline>.Instance);
+            var pipeA2 = TestHarness.CreatePipeline(dbA, dbA, sharedWal, http);
 
             var replayedByA = await pipeA2.ReplayPendingWalAsync();
             Assert.Equal(1, replayedByA);
@@ -227,12 +189,7 @@ public sealed class DeepAuditRound2RegressionTests
             var flakyMeta = new FailStackOnceMetadataStore(store);
 
             using var http = new HttpClient();
-            var pipe1 = new SunLogIngestionPipeline(
-                flakyMeta, store,
-                new SunLogPipelineOptions { EnableDiskWal = true, WalDirectory = walDir },
-                new StackFingerprintEngine(), new PiiScrubber(), new LiveTailHub(),
-                new AlertEngine(flakyMeta, http, NullLogger<AlertEngine>.Instance),
-                NullLogger<SunLogIngestionPipeline>.Instance);
+            var pipe1 = TestHarness.CreatePipeline(flakyMeta, store, walDir, http);
 
             // Occurrence 1 succeeds (TotalOccurrences = 1)
             pipe1.EnqueueBatch([new LogEvent
@@ -258,12 +215,7 @@ public sealed class DeepAuditRound2RegressionTests
 
             // Simulate FULL PROCESS RESTART (brand-new pipeline instance with empty in-memory caches!)
             flakyMeta.FailStack = false;
-            var pipe2 = new SunLogIngestionPipeline(
-                store, store,
-                new SunLogPipelineOptions { EnableDiskWal = true, WalDirectory = walDir },
-                new StackFingerprintEngine(), new PiiScrubber(), new LiveTailHub(),
-                new AlertEngine(store, http, NullLogger<AlertEngine>.Instance),
-                NullLogger<SunLogIngestionPipeline>.Instance);
+            var pipe2 = TestHarness.CreatePipeline(store, store, walDir, http);
 
             await pipe2.ReplayPendingWalAsync();
             Assert.Empty(Directory.GetFiles(walDir, "*.jsonl"));
@@ -568,112 +520,42 @@ public sealed class DeepAuditRound2RegressionTests
         }
     }
 
-    private sealed class ToggleFailEventStore(ISunLogEventStore inner) : ISunLogEventStore
+    private sealed class ToggleFailEventStore(ISunLogEventStore inner) : DelegatingEventStore(inner)
     {
         public bool FailWrites { get; set; }
-        public string ProviderName => inner.ProviderName;
-        public Task InitializeAsync(CancellationToken ct = default) => inner.InitializeAsync(ct);
-        public Task<bool> PingAsync(CancellationToken ct = default) => inner.PingAsync(ct);
-        public Task WriteBatchAsync(IReadOnlyList<LogEvent> events, CancellationToken ct = default) => WriteBatchIdempotentAsync(events, ct);
-        public Task<HashSet<string>> WriteBatchIdempotentAsync(IReadOnlyList<LogEvent> events, CancellationToken ct = default)
-            => FailWrites ? throw new IOException("Simulated DB down") : inner.WriteBatchIdempotentAsync(events, ct);
-        public Task<PagedResult<LogEvent>> QueryEventsAsync(EventQuery query, CancellationToken ct = default) => inner.QueryEventsAsync(query, ct);
-        public Task<LogEvent?> GetEventAsync(string eventId, CancellationToken ct = default) => inner.GetEventAsync(eventId, ct);
-        public Task<List<HistogramBucket>> GetHistogramAsync(HistogramQuery query, CancellationToken ct = default) => inner.GetHistogramAsync(query, ct);
-        public Task<(long Total24h, long Errors24h, long Users24h)> GetRecentMetricsAsync(string? projectId, int hours = 24, CancellationToken ct = default) => inner.GetRecentMetricsAsync(projectId, hours, ct);
-        public Task<long> PurgeOlderThanAsync(DateTimeOffset cutoffUtc, string? projectId = null, CancellationToken ct = default) => inner.PurgeOlderThanAsync(cutoffUtc, projectId, ct);
+        public override Task WriteBatchAsync(IReadOnlyList<LogEvent> events, CancellationToken ct = default) => WriteBatchIdempotentAsync(events, ct);
+        public override Task<HashSet<string>> WriteBatchIdempotentAsync(IReadOnlyList<LogEvent> events, CancellationToken ct = default)
+            => FailWrites ? throw new IOException("Simulated DB down") : base.WriteBatchIdempotentAsync(events, ct);
     }
 
-    private sealed class ConcurrentInjectOnQueryStore(ISunLogEventStore inner) : ISunLogEventStore
+    private sealed class ConcurrentInjectOnQueryStore(ISunLogEventStore inner) : DelegatingEventStore(inner)
     {
         public LogEvent? InjectEventAfterFirstExportPage { get; set; }
         private int _injected;
-        public string ProviderName => inner.ProviderName;
-        public Task InitializeAsync(CancellationToken ct = default) => inner.InitializeAsync(ct);
-        public Task<bool> PingAsync(CancellationToken ct = default) => inner.PingAsync(ct);
-        public Task WriteBatchAsync(IReadOnlyList<LogEvent> events, CancellationToken ct = default) => inner.WriteBatchAsync(events, ct);
-        public Task<HashSet<string>> WriteBatchIdempotentAsync(IReadOnlyList<LogEvent> events, CancellationToken ct = default) => inner.WriteBatchIdempotentAsync(events, ct);
 
-        public async Task<PagedResult<LogEvent>> QueryEventsAsync(EventQuery query, CancellationToken ct = default)
+        public override async Task<PagedResult<LogEvent>> QueryEventsAsync(EventQuery query, CancellationToken ct = default)
         {
-            var res = await inner.QueryEventsAsync(query, ct);
+            var res = await base.QueryEventsAsync(query, ct);
             if (InjectEventAfterFirstExportPage is { } ev && query.PageSize == 200 && Interlocked.Exchange(ref _injected, 1) == 0)
             {
-                await inner.WriteBatchIdempotentAsync([ev], ct);
+                await base.WriteBatchIdempotentAsync([ev], ct);
             }
             return res;
         }
-
-        public Task<LogEvent?> GetEventAsync(string eventId, CancellationToken ct = default) => inner.GetEventAsync(eventId, ct);
-        public Task<List<HistogramBucket>> GetHistogramAsync(HistogramQuery query, CancellationToken ct = default) => inner.GetHistogramAsync(query, ct);
-        public Task<(long Total24h, long Errors24h, long Users24h)> GetRecentMetricsAsync(string? projectId, int hours = 24, CancellationToken ct = default) => inner.GetRecentMetricsAsync(projectId, hours, ct);
-        public Task<long> PurgeOlderThanAsync(DateTimeOffset cutoffUtc, string? projectId = null, CancellationToken ct = default) => inner.PurgeOlderThanAsync(cutoffUtc, projectId, ct);
     }
 
-    private sealed class FailDeleteMetadataStore(ISunLogMetadataStore inner) : ISunLogMetadataStore
+    private sealed class FailDeleteMetadataStore(ISunLogMetadataStore inner) : DelegatingMetadataStore(inner)
     {
         public bool FailDelete { get; set; }
-        public string ProviderName => inner.ProviderName;
-        public Task InitializeAsync(CancellationToken ct = default) => inner.InitializeAsync(ct);
-        public Task<bool> PingAsync(CancellationToken ct = default) => inner.PingAsync(ct);
-        public Task<List<ProjectInfo>> GetProjectsAsync(CancellationToken ct = default) => inner.GetProjectsAsync(ct);
-        public Task<ProjectInfo?> GetProjectByIdAsync(string projectId, CancellationToken ct = default) => inner.GetProjectByIdAsync(projectId, ct);
-        public Task<ProjectInfo?> GetProjectByApiKeyAsync(string apiKey, CancellationToken ct = default) => inner.GetProjectByApiKeyAsync(apiKey, ct);
-        public Task<ProjectInfo> UpsertProjectAsync(ProjectInfo project, CancellationToken ct = default) => inner.UpsertProjectAsync(project, ct);
-        public Task DeleteProjectAsync(string projectId, CancellationToken ct = default)
-            => FailDelete ? throw new IOException("Simulated delete failure") : inner.DeleteProjectAsync(projectId, ct);
-        public Task<StackUpsertResult?> UpsertStackOccurrenceAsync(StackOccurrenceUpdate update, CancellationToken ct = default) => inner.UpsertStackOccurrenceAsync(update, ct);
-        public Task<PagedResult<IssueStack>> QueryStacksAsync(StackQuery query, CancellationToken ct = default) => inner.QueryStacksAsync(query, ct);
-        public Task<IssueStack?> GetStackAsync(string stackId, CancellationToken ct = default) => inner.GetStackAsync(stackId, ct);
-        public Task<IssueStack?> GetStackByHashAsync(string projectId, string stackHash, CancellationToken ct = default) => inner.GetStackByHashAsync(projectId, stackHash, ct);
-        public Task UpdateStackStatusAsync(string stackId, IssueStatus status, string? fixedInRelease = null, CancellationToken ct = default) => inner.UpdateStackStatusAsync(stackId, status, fixedInRelease, ct);
-        public Task<(long OpenCount, long RegressedCount)> GetIssueCountsAsync(string? projectId, CancellationToken ct = default) => inner.GetIssueCountsAsync(projectId, ct);
-        public Task<string?> GetSettingAsync(string key, CancellationToken ct = default) => inner.GetSettingAsync(key, ct);
-        public Task SetSettingAsync(string key, string value, CancellationToken ct = default) => inner.SetSettingAsync(key, value, ct);
-        public Task<List<AlertRule>> GetAlertRulesAsync(string? projectId = null, CancellationToken ct = default) => inner.GetAlertRulesAsync(projectId, ct);
-        public Task UpsertAlertRuleAsync(AlertRule rule, CancellationToken ct = default) => inner.UpsertAlertRuleAsync(rule, ct);
-        public Task DeleteAlertRuleAsync(string ruleId, CancellationToken ct = default) => inner.DeleteAlertRuleAsync(ruleId, ct);
-        public Task MarkAlertTriggeredAsync(string ruleId, DateTimeOffset triggeredAt, CancellationToken ct = default) => inner.MarkAlertTriggeredAsync(ruleId, triggeredAt, ct);
-        public Task<List<UserAccount>> GetUsersAsync(CancellationToken ct = default) => inner.GetUsersAsync(ct);
-        public Task<UserAccount?> GetUserByIdAsync(string userId, CancellationToken ct = default) => inner.GetUserByIdAsync(userId, ct);
-        public Task<UserAccount?> GetUserByUsernameAsync(string username, CancellationToken ct = default) => inner.GetUserByUsernameAsync(username, ct);
-        public Task<UserAccount> UpsertUserAsync(UserAccount user, CancellationToken ct = default) => inner.UpsertUserAsync(user, ct);
-        public Task DeleteUserAsync(string userId, CancellationToken ct = default) => inner.DeleteUserAsync(userId, ct);
-        public Task UpdateUserLastLoginAsync(string userId, DateTimeOffset at, CancellationToken ct = default) => inner.UpdateUserLastLoginAsync(userId, at, ct);
-        public Task EnsureDefaultAdminAsync(string initialPassword, CancellationToken ct = default) => inner.EnsureDefaultAdminAsync(initialPassword, ct);
+        public override Task DeleteProjectAsync(string projectId, CancellationToken ct = default)
+            => FailDelete ? throw new IOException("Simulated delete failure") : base.DeleteProjectAsync(projectId, ct);
     }
 
-    private sealed class FailStackOnceMetadataStore(ISunLogMetadataStore inner) : ISunLogMetadataStore
+    private sealed class FailStackOnceMetadataStore(ISunLogMetadataStore inner) : DelegatingMetadataStore(inner)
     {
         public bool FailStack { get; set; }
-        public string ProviderName => inner.ProviderName;
-        public Task InitializeAsync(CancellationToken ct = default) => inner.InitializeAsync(ct);
-        public Task<bool> PingAsync(CancellationToken ct = default) => inner.PingAsync(ct);
-        public Task<List<ProjectInfo>> GetProjectsAsync(CancellationToken ct = default) => inner.GetProjectsAsync(ct);
-        public Task<ProjectInfo?> GetProjectByIdAsync(string projectId, CancellationToken ct = default) => inner.GetProjectByIdAsync(projectId, ct);
-        public Task<ProjectInfo?> GetProjectByApiKeyAsync(string apiKey, CancellationToken ct = default) => inner.GetProjectByApiKeyAsync(apiKey, ct);
-        public Task<ProjectInfo> UpsertProjectAsync(ProjectInfo project, CancellationToken ct = default) => inner.UpsertProjectAsync(project, ct);
-        public Task DeleteProjectAsync(string projectId, CancellationToken ct = default) => inner.DeleteProjectAsync(projectId, ct);
-        public Task<StackUpsertResult?> UpsertStackOccurrenceAsync(StackOccurrenceUpdate update, CancellationToken ct = default)
-            => FailStack ? throw new IOException("Simulated stack DB error") : inner.UpsertStackOccurrenceAsync(update, ct);
-        public Task<PagedResult<IssueStack>> QueryStacksAsync(StackQuery query, CancellationToken ct = default) => inner.QueryStacksAsync(query, ct);
-        public Task<IssueStack?> GetStackAsync(string stackId, CancellationToken ct = default) => inner.GetStackAsync(stackId, ct);
-        public Task<IssueStack?> GetStackByHashAsync(string projectId, string stackHash, CancellationToken ct = default) => inner.GetStackByHashAsync(projectId, stackHash, ct);
-        public Task UpdateStackStatusAsync(string stackId, IssueStatus status, string? fixedInRelease = null, CancellationToken ct = default) => inner.UpdateStackStatusAsync(stackId, status, fixedInRelease, ct);
-        public Task<(long OpenCount, long RegressedCount)> GetIssueCountsAsync(string? projectId, CancellationToken ct = default) => inner.GetIssueCountsAsync(projectId, ct);
-        public Task<string?> GetSettingAsync(string key, CancellationToken ct = default) => inner.GetSettingAsync(key, ct);
-        public Task SetSettingAsync(string key, string value, CancellationToken ct = default) => inner.SetSettingAsync(key, value, ct);
-        public Task<List<AlertRule>> GetAlertRulesAsync(string? projectId = null, CancellationToken ct = default) => inner.GetAlertRulesAsync(projectId, ct);
-        public Task UpsertAlertRuleAsync(AlertRule rule, CancellationToken ct = default) => inner.UpsertAlertRuleAsync(rule, ct);
-        public Task DeleteAlertRuleAsync(string ruleId, CancellationToken ct = default) => inner.DeleteAlertRuleAsync(ruleId, ct);
-        public Task MarkAlertTriggeredAsync(string ruleId, DateTimeOffset triggeredAt, CancellationToken ct = default) => inner.MarkAlertTriggeredAsync(ruleId, triggeredAt, ct);
-        public Task<List<UserAccount>> GetUsersAsync(CancellationToken ct = default) => inner.GetUsersAsync(ct);
-        public Task<UserAccount?> GetUserByIdAsync(string userId, CancellationToken ct = default) => inner.GetUserByIdAsync(userId, ct);
-        public Task<UserAccount?> GetUserByUsernameAsync(string username, CancellationToken ct = default) => inner.GetUserByUsernameAsync(username, ct);
-        public Task<UserAccount> UpsertUserAsync(UserAccount user, CancellationToken ct = default) => inner.UpsertUserAsync(user, ct);
-        public Task DeleteUserAsync(string userId, CancellationToken ct = default) => inner.DeleteUserAsync(userId, ct);
-        public Task UpdateUserLastLoginAsync(string userId, DateTimeOffset at, CancellationToken ct = default) => inner.UpdateUserLastLoginAsync(userId, at, ct);
-        public Task EnsureDefaultAdminAsync(string initialPassword, CancellationToken ct = default) => inner.EnsureDefaultAdminAsync(initialPassword, ct);
+        public override Task<StackUpsertResult?> UpsertStackOccurrenceAsync(StackOccurrenceUpdate update, CancellationToken ct = default)
+            => FailStack ? throw new IOException("Simulated stack DB error") : base.UpsertStackOccurrenceAsync(update, ct);
     }
 
     private sealed class DelayedInFlightHandler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> handler) : HttpMessageHandler

@@ -13,6 +13,7 @@ public sealed class ProjectsController(
     ISunLogMetadataStore meta,
     ISunLogEventStore events,
     SunLogIngestionPipeline pipeline,
+    AlertEngine alertEngine,
     SourceMapSymbolicator symbolicator,
     ILogger<ProjectsController> logger) : SunLogControllerBase
 {
@@ -135,6 +136,7 @@ public sealed class ProjectsController(
             }
         }, ct);
 
+        await alertEngine.InvalidateProjectCooldownsAsync(id, ct);
         symbolicator.DeleteProjectMaps(id);
         return NoContent();
     }

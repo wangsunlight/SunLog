@@ -1,11 +1,12 @@
 using System.Data.Common;
 using System.Globalization;
-using System.Net.Http.Headers;
 using System.Net;
+using System.Net.Http.Headers;
 using System.Security.Cryptography;
+using System.Text;
+using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.RegularExpressions;
-using System.Text;
 using Dapper;
 using MySqlConnector;
 using SunLog.Core.Models;
@@ -21,12 +22,18 @@ namespace SunLog.Storage.Doris;
 /// </summary>
 public sealed partial class DorisEventStore : DapperOlapStore
 {
+    private static readonly JsonSerializerOptions StreamLoadJsonOptions = new()
+    {
+        Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping
+    };
+
     private readonly string _mysqlQueryConnectionString;
     private readonly string _streamLoadBaseUrl;
     private readonly string _database;
     private readonly string _user;
     private readonly string _password;
     private readonly HttpClient _http;
+    private readonly bool _ownsHttp;
 
     public DorisEventStore(
         string mysqlQueryConnectionString,
@@ -41,7 +48,14 @@ public sealed partial class DorisEventStore : DapperOlapStore
         _database = ValidateIdentifier(string.IsNullOrWhiteSpace(database) ? "sunlog" : database.Trim());
         _user = string.IsNullOrWhiteSpace(user) ? "root" : user;
         _password = password ?? string.Empty;
+        _ownsHttp = httpClient is null;
         _http = httpClient ?? new HttpClient(new HttpClientHandler { AllowAutoRedirect = false }) { Timeout = TimeSpan.FromSeconds(30) };
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing && _ownsHttp) _http.Dispose();
+        base.Dispose(disposing);
     }
 
     private static string ValidateIdentifier(string name)
@@ -95,25 +109,28 @@ public sealed partial class DorisEventStore : DapperOlapStore
 
     public static string BuildStreamLoadJsonPayload(IReadOnlyList<LogEvent> events)
     {
+        // Truncate VARCHAR columns to match DDL so strict_mode=true & max_filter_ratio=0 never reject batches
+        static string? Trunc(string? s, int max) => s is not null && s.Length > max ? s[..max] : s;
+
         var rows = events.Select(ev => new
         {
-            project_id = ev.ProjectId,
+            project_id = Trunc(ev.ProjectId, 64)!,
             timestamp_utc = ev.Timestamp.UtcDateTime.ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture),
             event_type = (int)ev.EventType,
             level = (int)ev.Level,
-            id = ev.Id,
+            id = Trunc(ev.Id, 128)!,
             timestamp_ms = ev.Timestamp.ToUnixTimeMilliseconds(),
-            service_name = ev.ServiceName,
-            environment = ev.Environment,
-            release_version = ev.Release,
-            stack_hash = ev.StackHash,
-            trace_id = ev.TraceId,
-            span_id = ev.SpanId,
+            service_name = Trunc(ev.ServiceName, 128)!,
+            environment = Trunc(ev.Environment, 64)!,
+            release_version = Trunc(ev.Release, 64)!,
+            stack_hash = Trunc(ev.StackHash, 64)!,
+            trace_id = Trunc(ev.TraceId, 128),
+            span_id = Trunc(ev.SpanId, 64),
             duration_ms = ev.DurationMs,
-            user_id = ev.UserId,
-            user_email = ev.UserEmail,
+            user_id = Trunc(ev.UserId, 128),
+            user_email = Trunc(ev.UserEmail, 256),
             message = ev.Message,
-            exception_type = ev.ExceptionType,
+            exception_type = Trunc(ev.ExceptionType, 256),
             stack_trace = ev.StackTrace,
             stack_frames_json = JsonSerializer.Serialize(ev.StackFrames, SunLogJson.Default),
             breadcrumbs_json = JsonSerializer.Serialize(ev.Breadcrumbs, SunLogJson.Default),
@@ -121,7 +138,7 @@ public sealed partial class DorisEventStore : DapperOlapStore
             tags_json = JsonSerializer.Serialize(ev.Tags, SunLogJson.Default),
             properties_json = JsonSerializer.Serialize(ev.Properties, SunLogJson.Default)
         });
-        return JsonSerializer.Serialize(rows);
+        return JsonSerializer.Serialize(rows, StreamLoadJsonOptions);
     }
 
     public HttpRequestMessage CreateStreamLoadRequest(string targetUrl, string jsonPayload, string label)

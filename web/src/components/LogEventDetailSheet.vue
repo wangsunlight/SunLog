@@ -1,12 +1,12 @@
 <script setup lang="ts">
 import { computed } from 'vue';
-import { toast } from 'vue-sonner';
 import { Copy, Filter } from 'lucide-vue-next';
 import { formatTimestamp, type LogEvent } from '@/api';
-import { copyTextToClipboard } from '@/lib/utils';
+import { copyWithToast, levelBadgeVariant } from '@/lib/meta';
 import UiSheet from '@/components/ui/UiSheet.vue';
 import UiButton from '@/components/ui/UiButton.vue';
 import UiBadge from '@/components/ui/UiBadge.vue';
+import StackFramesList from '@/components/StackFramesList.vue';
 
 const props = defineProps<{
   open: boolean;
@@ -17,21 +17,6 @@ const emit = defineEmits<{
   (e: 'update:open', value: boolean): void;
   (e: 'filter-trace', traceId: string): void;
 }>();
-
-function levelBadgeVariant(level: string): 'violet' | 'rose' | 'amber' | 'blue' | 'muted' {
-  switch (level) {
-    case 'fatal':
-      return 'violet';
-    case 'error':
-      return 'rose';
-    case 'warning':
-      return 'amber';
-    case 'info':
-      return 'blue';
-    default:
-      return 'muted';
-  }
-}
 
 const prettyJson = computed(() => {
   if (!props.open || !props.event) return '';
@@ -57,18 +42,8 @@ const prettyJson = computed(() => {
   );
 });
 
-async function copySingleJson() {
-  if (!props.event) return;
-  const ok = await copyTextToClipboard(JSON.stringify(props.event, null, 2));
-  if (ok) toast.success('已复制完整脱敏 JSON');
-  else toast.warning('当前浏览器环境不支持自动复制');
-}
-
-async function copyTrace(traceId: string) {
-  const ok = await copyTextToClipboard(traceId);
-  if (ok) toast.success('已复制 TraceId');
-  else toast.warning('当前浏览器环境不支持自动复制');
-}
+const copySingleJson = () => props.event && copyWithToast(JSON.stringify(props.event, null, 2), '完整脱敏 JSON');
+const copyTrace = (traceId: string) => copyWithToast(traceId, 'TraceId');
 </script>
 
 <template>
@@ -148,7 +123,12 @@ async function copyTrace(traceId: string) {
         <pre class="overflow-x-auto whitespace-pre-wrap rounded-lg border border-border bg-muted/40 p-3 font-mono text-xs text-foreground">{{ event.message }}</pre>
       </div>
 
-      <div v-if="event.stackTrace">
+      <div v-if="event.stackFrames?.length">
+        <div class="mb-1.5 text-xs font-semibold text-foreground">结构化调用堆栈</div>
+        <StackFramesList :frames="event.stackFrames" />
+      </div>
+
+      <div v-else-if="event.stackTrace">
         <div class="mb-1.5 text-xs font-semibold text-rose-500">异常堆栈</div>
         <pre class="overflow-x-auto rounded-lg border border-rose-500/30 bg-[#1a0f14] p-3 font-mono text-xs text-rose-100">{{ event.stackTrace }}</pre>
       </div>

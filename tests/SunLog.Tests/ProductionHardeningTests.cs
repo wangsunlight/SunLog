@@ -22,22 +22,11 @@ public sealed class ProductionHardeningTests : IAsyncLifetime
 
     public Task InitializeAsync()
     {
-        Directory.CreateDirectory(_tempDir);
-        var dbPath = Path.Combine(_tempDir, "hardening.db");
-        var walDir = Path.Combine(_tempDir, "wal");
-        var mapDir = Path.Combine(_tempDir, "sourcemaps");
-
-        _factory = new WebApplicationFactory<Program>().WithWebHostBuilder(builder =>
+        _factory = TestHarness.CreateFactory(_tempDir, "hardening.db", new Dictionary<string, string>
         {
-            builder.UseEnvironment("Testing");
-            builder.UseSetting("SunLog:Storage:Provider", "sqlite");
-            builder.UseSetting("SunLog:Storage:ConnectionString", $"Data Source={dbPath};Cache=Shared");
-            builder.UseSetting("SunLog:Pipeline:WalDirectory", walDir);
-            builder.UseSetting("SunLog:Security:InitialAdminPassword", "SuperAdmin#2026");
-            builder.UseSetting("SunLog:Security:RequireApiKey", "true");
-            builder.UseSetting("SunLog:Security:SourceMapDirectory", mapDir);
+            ["SunLog:Security:InitialAdminPassword"] = "SuperAdmin#2026",
+            ["SunLog:Security:RequireApiKey"] = "true"
         });
-
         _http = _factory.CreateClient(new WebApplicationFactoryClientOptions { HandleCookies = true });
         return Task.CompletedTask;
     }

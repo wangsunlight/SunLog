@@ -14,6 +14,7 @@ public sealed class UserAuthService
 {
     public const string CookieName = "sunlog_session";
     public const string HttpContextUserKey = "SunLog.CurrentUser";
+    public const string HttpContextTokenExpiryKey = "SunLog.TokenExpiryUnix";
     public const string McpTokenPrefix = "sl_mcp_";
     private const string SigningSecretSettingKey = "security.token_signing_secret";
 
@@ -52,8 +53,10 @@ public sealed class UserAuthService
             }
 
             var generated = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32));
-            await meta.SetSettingAsync(SigningSecretSettingKey, generated, ct);
-            _signingKey = SHA256.HashData(Encoding.UTF8.GetBytes(generated));
+            await meta.TrySetSettingIfAbsentAsync(SigningSecretSettingKey, generated, ct);
+            // Re-read canonical persisted secret so multi-replica cold starts converge on the same key
+            var canonical = await meta.GetSettingAsync(SigningSecretSettingKey, ct) ?? generated;
+            _signingKey = SHA256.HashData(Encoding.UTF8.GetBytes(canonical));
         }
         catch
         {
@@ -70,24 +73,30 @@ public sealed class UserAuthService
         return $"{payload}.{sig}";
     }
 
-    public (string? UserId, string? Stamp) ValidateAndExtractClaims(string? token)
+    public (string? UserId, string? Stamp, long? ExpiresAtUnix) ValidateAndExtractToken(string? token)
     {
-        if (string.IsNullOrWhiteSpace(token)) return (null, null);
+        if (string.IsNullOrWhiteSpace(token)) return (null, null, null);
         var parts = token.Split('.');
         if (parts.Length != 5 || parts[0] != "v2" || !long.TryParse(parts[2], out var exp))
-            return (null, null);
+            return (null, null, null);
 
         if (DateTimeOffset.UtcNow.ToUnixTimeSeconds() > exp)
-            return (null, null);
+            return (null, null, null);
 
         var payload = $"{parts[0]}.{parts[1]}.{parts[2]}.{parts[3]}";
         var expectedSig = ComputeSignature(payload);
         if (!CryptographicOperations.FixedTimeEquals(
                 Encoding.UTF8.GetBytes(parts[4]),
                 Encoding.UTF8.GetBytes(expectedSig)))
-            return (null, null);
+            return (null, null, null);
 
-        return (parts[1], parts[3]);
+        return (parts[1], parts[3], exp);
+    }
+
+    public (string? UserId, string? Stamp) ValidateAndExtractClaims(string? token)
+    {
+        var (uid, stamp, _) = ValidateAndExtractToken(token);
+        return (uid, stamp);
     }
 
     public static string GenerateMcpToken()
@@ -161,7 +170,7 @@ public sealed class UserAuthService
             return owner;
         }
 
-        var (userId, tokenStamp) = ValidateAndExtractClaims(token);
+        var (userId, tokenStamp, expUnix) = ValidateAndExtractToken(token);
         if (string.IsNullOrWhiteSpace(userId) || string.IsNullOrWhiteSpace(tokenStamp))
             return null;
 
@@ -175,6 +184,9 @@ public sealed class UserAuthService
                 Encoding.UTF8.GetBytes(tokenStamp),
                 Encoding.UTF8.GetBytes(currentStamp)))
             return null;
+
+        if (expUnix.HasValue)
+            request.HttpContext.Items[HttpContextTokenExpiryKey] = expUnix.Value;
 
         return user;
     }

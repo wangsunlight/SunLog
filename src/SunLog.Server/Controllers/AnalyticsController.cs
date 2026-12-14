@@ -22,6 +22,7 @@ public sealed class AnalyticsController(
         var windowHours = hours ?? 24;
         var projects = await meta.GetProjectsAsync(ct);
 
+        var showGlobalPipeline = IsAdmin && effectivePid is null;
         if (allowedSet is not null && effectivePid is null)
         {
             var (total, errors, users) = await events.GetRecentMetricsForProjectsAsync(allowedSet, windowHours, ct);
@@ -34,8 +35,8 @@ public sealed class AnalyticsController(
                 RegressedIssuesCount = regressed,
                 AffectedUsers24h = users,
                 TotalProjects = projects.Count(p => allowedSet.Contains(p.Id)),
-                QueuedInPipeline = pipeline.QueuedCount,
-                TotalIngestedSinceBoot = pipeline.TotalIngested
+                QueuedInPipeline = 0,
+                TotalIngestedSinceBoot = 0
             });
         }
 
@@ -50,8 +51,8 @@ public sealed class AnalyticsController(
             RegressedIssuesCount = regressedIssues,
             AffectedUsers24h = u24,
             TotalProjects = allowedSet is null ? projects.Count : projects.Count(p => allowedSet.Contains(p.Id)),
-            QueuedInPipeline = pipeline.QueuedCount,
-            TotalIngestedSinceBoot = pipeline.TotalIngested
+            QueuedInPipeline = showGlobalPipeline ? pipeline.QueuedCount : 0,
+            TotalIngestedSinceBoot = showGlobalPipeline ? pipeline.TotalIngested : 0
         });
     }
 

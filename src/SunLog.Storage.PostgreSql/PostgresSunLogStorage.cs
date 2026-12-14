@@ -64,9 +64,10 @@ public sealed class PostgresSunLogStorage : DapperRelationalStore
 
         CREATE TABLE IF NOT EXISTS sunlog_stack_events (
             event_id TEXT PRIMARY KEY,
-            project_id TEXT NOT NULL
+            project_id TEXT NOT NULL,
+            created_at_ms BIGINT NOT NULL DEFAULT 0
         );
-        CREATE INDEX IF NOT EXISTS idx_pg_stack_events_project ON sunlog_stack_events(project_id);
+        CREATE INDEX IF NOT EXISTS idx_pg_stack_events_project ON sunlog_stack_events(project_id, created_at_ms);
 
         CREATE TABLE IF NOT EXISTS sunlog_alert_rules (
             id TEXT PRIMARY KEY,
@@ -168,31 +169,37 @@ public sealed class PostgresSunLogStorage : DapperRelationalStore
             {
                 foreach (var ev in events.DistinctBy(e => e.Id, StringComparer.Ordinal))
                 {
+                    // PostgreSQL UTF-8 TEXT and JSONB forbid embedded NUL (\0) bytes
+                    static string? Clean(string? s) => s is null || !s.Contains('\0') ? s : s.Replace("\0", string.Empty);
+                    static string CleanJson(string s) => s.Contains("\\u0000", StringComparison.OrdinalIgnoreCase)
+                        ? s.Replace("\\u0000", string.Empty, StringComparison.OrdinalIgnoreCase)
+                        : s;
+
                     await writer.StartRowAsync(ct);
-                    await writer.WriteAsync(ev.Id, NpgsqlDbType.Text, ct);
+                    await writer.WriteAsync(Clean(ev.Id)!, NpgsqlDbType.Text, ct);
                     await writer.WriteAsync(ev.Timestamp.ToUnixTimeMilliseconds(), NpgsqlDbType.Bigint, ct);
                     await writer.WriteAsync(ev.Timestamp.UtcDateTime, NpgsqlDbType.TimestampTz, ct);
-                    await writer.WriteAsync(ev.ProjectId, NpgsqlDbType.Text, ct);
+                    await writer.WriteAsync(Clean(ev.ProjectId)!, NpgsqlDbType.Text, ct);
                     await writer.WriteAsync((int)ev.Level, NpgsqlDbType.Integer, ct);
                     await writer.WriteAsync((int)ev.EventType, NpgsqlDbType.Integer, ct);
-                    await writer.WriteAsync(ev.ServiceName, NpgsqlDbType.Text, ct);
-                    await writer.WriteAsync(ev.Environment, NpgsqlDbType.Text, ct);
-                    await writer.WriteAsync(ev.Release, NpgsqlDbType.Text, ct);
-                    await writer.WriteAsync(ev.StackHash, NpgsqlDbType.Text, ct);
-                    await writer.WriteAsync(ev.TraceId, NpgsqlDbType.Text, ct);
-                    await writer.WriteAsync(ev.SpanId, NpgsqlDbType.Text, ct);
+                    await writer.WriteAsync(Clean(ev.ServiceName)!, NpgsqlDbType.Text, ct);
+                    await writer.WriteAsync(Clean(ev.Environment)!, NpgsqlDbType.Text, ct);
+                    await writer.WriteAsync(Clean(ev.Release)!, NpgsqlDbType.Text, ct);
+                    await writer.WriteAsync(Clean(ev.StackHash)!, NpgsqlDbType.Text, ct);
+                    await writer.WriteAsync(Clean(ev.TraceId), NpgsqlDbType.Text, ct);
+                    await writer.WriteAsync(Clean(ev.SpanId), NpgsqlDbType.Text, ct);
                     await writer.WriteAsync(ev.DurationMs, NpgsqlDbType.Double, ct);
-                    await writer.WriteAsync(ev.UserId, NpgsqlDbType.Text, ct);
-                    await writer.WriteAsync(ev.UserEmail, NpgsqlDbType.Text, ct);
-                    await writer.WriteAsync(ev.Message, NpgsqlDbType.Text, ct);
-                    await writer.WriteAsync(ev.ExceptionType, NpgsqlDbType.Text, ct);
-                    await writer.WriteAsync(ev.StackTrace, NpgsqlDbType.Text, ct);
-                    await writer.WriteAsync(JsonSerializer.Serialize(ev.StackFrames, SunLogJson.Default), NpgsqlDbType.Jsonb, ct);
-                    await writer.WriteAsync(JsonSerializer.Serialize(ev.Breadcrumbs, SunLogJson.Default), NpgsqlDbType.Jsonb, ct);
+                    await writer.WriteAsync(Clean(ev.UserId), NpgsqlDbType.Text, ct);
+                    await writer.WriteAsync(Clean(ev.UserEmail), NpgsqlDbType.Text, ct);
+                    await writer.WriteAsync(Clean(ev.Message)!, NpgsqlDbType.Text, ct);
+                    await writer.WriteAsync(Clean(ev.ExceptionType), NpgsqlDbType.Text, ct);
+                    await writer.WriteAsync(Clean(ev.StackTrace), NpgsqlDbType.Text, ct);
+                    await writer.WriteAsync(CleanJson(JsonSerializer.Serialize(ev.StackFrames, SunLogJson.Default)), NpgsqlDbType.Jsonb, ct);
+                    await writer.WriteAsync(CleanJson(JsonSerializer.Serialize(ev.Breadcrumbs, SunLogJson.Default)), NpgsqlDbType.Jsonb, ct);
                     if (ev.Http is null) await writer.WriteNullAsync(ct);
-                    else await writer.WriteAsync(JsonSerializer.Serialize(ev.Http, SunLogJson.Default), NpgsqlDbType.Jsonb, ct);
-                    await writer.WriteAsync(JsonSerializer.Serialize(ev.Tags, SunLogJson.Default), NpgsqlDbType.Jsonb, ct);
-                    await writer.WriteAsync(JsonSerializer.Serialize(ev.Properties, SunLogJson.Default), NpgsqlDbType.Jsonb, ct);
+                    else await writer.WriteAsync(CleanJson(JsonSerializer.Serialize(ev.Http, SunLogJson.Default)), NpgsqlDbType.Jsonb, ct);
+                    await writer.WriteAsync(CleanJson(JsonSerializer.Serialize(ev.Tags, SunLogJson.Default)), NpgsqlDbType.Jsonb, ct);
+                    await writer.WriteAsync(CleanJson(JsonSerializer.Serialize(ev.Properties, SunLogJson.Default)), NpgsqlDbType.Jsonb, ct);
                 }
                 await writer.CompleteAsync(ct);
             }

@@ -15,6 +15,14 @@ var builder = fallbackWebRoot is not null
     })
     : WebApplication.CreateBuilder(args);
 
+if (!builder.Environment.IsEnvironment("Testing")
+    && string.IsNullOrWhiteSpace(builder.Configuration[WebHostDefaults.ServerUrlsKey])
+    && string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("ASPNETCORE_URLS"))
+    && string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("DOTNET_URLS")))
+{
+    builder.WebHost.UseUrls("http://0.0.0.0:5100");
+}
+
 builder.Services.AddSunLogServer(builder.Configuration);
 
 var app = builder.Build();

@@ -69,10 +69,9 @@ public static class ProtocolDecoders
         var trimmed = body.Trim();
         if (string.IsNullOrEmpty(trimmed)) return (list, 0);
 
-        if (trimmed.StartsWith('['))
+        void CollectArray(JsonElement arr)
         {
-            using var doc = JsonDocument.Parse(trimmed);
-            foreach (var elem in doc.RootElement.EnumerateArray())
+            foreach (var elem in arr.EnumerateArray())
             {
                 try
                 {
@@ -80,11 +79,14 @@ public static class ProtocolDecoders
                     if (item is not null) list.Add(NormalizeEvent(item, projectId));
                     else rejected++;
                 }
-                catch
-                {
-                    rejected++;
-                }
+                catch { rejected++; }
             }
+        }
+
+        if (trimmed.StartsWith('['))
+        {
+            using var doc = JsonDocument.Parse(trimmed);
+            CollectArray(doc.RootElement);
             return (list, rejected);
         }
 
@@ -95,36 +97,21 @@ public static class ProtocolDecoders
                 using var doc = JsonDocument.Parse(trimmed);
                 if (doc.RootElement.TryGetProperty("events", out var evArr) && evArr.ValueKind == JsonValueKind.Array)
                 {
-                    foreach (var elem in evArr.EnumerateArray())
-                    {
-                        try
-                        {
-                            var item = elem.Deserialize<LogEvent>(SunLogJson.Default);
-                            if (item is not null) list.Add(NormalizeEvent(item, projectId));
-                            else rejected++;
-                        }
-                        catch
-                        {
-                            rejected++;
-                        }
-                    }
+                    CollectArray(evArr);
                     return (list, rejected);
                 }
 
                 var single = doc.RootElement.Deserialize<LogEvent>(SunLogJson.Default);
-                if (single is not null)
-                    list.Add(NormalizeEvent(single, projectId));
+                if (single is not null) list.Add(NormalizeEvent(single, projectId));
                 return (list, rejected);
             }
-            catch (JsonException)
+            catch (JsonException) when (trimmed.Contains('\n'))
             {
-                if (!trimmed.Contains('\n'))
-                    throw;
+                // Fall through to NDJSON line-by-line decoding
             }
         }
 
-        var lines = trimmed.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-        foreach (var line in lines)
+        foreach (var line in trimmed.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
         {
             try
             {
@@ -132,10 +119,7 @@ public static class ProtocolDecoders
                 if (item is not null) list.Add(NormalizeEvent(item, projectId));
                 else rejected++;
             }
-            catch
-            {
-                rejected++;
-            }
+            catch { rejected++; }
         }
 
         if (list.Count == 0 && rejected > 0)

@@ -160,13 +160,13 @@ public abstract class DapperEventStore : ISunLogEventStore
                 var ft = BuildMySqlBooleanQuery(term);
                 if (!string.IsNullOrEmpty(ft))
                 {
-                    f.Add("(MATCH(message, exception_type) AGAINST(@ft IN BOOLEAN MODE) OR service_name LIKE @q ESCAPE '\\\\' OR trace_id LIKE @q ESCAPE '\\\\')");
+                    f.Add("(MATCH(message, exception_type) AGAINST(@ft IN BOOLEAN MODE) OR service_name LIKE @q ESCAPE '\\\\' OR trace_id LIKE @q ESCAPE '\\\\' OR CAST(tags_json AS CHAR) LIKE @q ESCAPE '\\\\')");
                     f.Parameters.Add("ft", ft);
                     f.Parameters.Add("q", $"%{EscapeLike(term)}%");
                 }
                 else
                 {
-                    f.Add("(message LIKE @q ESCAPE '\\\\' OR exception_type LIKE @q ESCAPE '\\\\' OR service_name LIKE @q ESCAPE '\\\\' OR trace_id LIKE @q ESCAPE '\\\\')");
+                    f.Add("(message LIKE @q ESCAPE '\\\\' OR exception_type LIKE @q ESCAPE '\\\\' OR service_name LIKE @q ESCAPE '\\\\' OR trace_id LIKE @q ESCAPE '\\\\' OR CAST(tags_json AS CHAR) LIKE @q ESCAPE '\\\\')");
                     f.Parameters.Add("q", $"%{EscapeLike(term)}%");
                 }
                 break;
@@ -174,7 +174,7 @@ public abstract class DapperEventStore : ISunLogEventStore
             case "postgres":
             {
                 // Matches idx_pg_events_fts GIN index expression character-for-character so Postgres uses an index scan
-                f.Add("(to_tsvector('simple', coalesce(message,'') || ' ' || coalesce(exception_type,'')) @@ plainto_tsquery('simple', @ft) OR service_name ILIKE @q ESCAPE '\\' OR trace_id ILIKE @q ESCAPE '\\')");
+                f.Add("(to_tsvector('simple', coalesce(message,'') || ' ' || coalesce(exception_type,'')) @@ plainto_tsquery('simple', @ft) OR service_name ILIKE @q ESCAPE '\\' OR trace_id ILIKE @q ESCAPE '\\' OR tags_json::text ILIKE @q ESCAPE '\\')");
                 f.Parameters.Add("ft", term);
                 f.Parameters.Add("q", $"%{EscapeLike(term)}%");
                 break;
@@ -182,12 +182,12 @@ public abstract class DapperEventStore : ISunLogEventStore
             case "clickhouse":
             {
                 var p = f.Bind("q", term);
-                f.Add($"(positionCaseInsensitive(message, {p}) > 0 OR positionCaseInsensitive(exception_type, {p}) > 0 OR positionCaseInsensitive(service_name, {p}) > 0 OR positionCaseInsensitive(trace_id, {p}) > 0)");
+                f.Add($"(positionCaseInsensitive(message, {p}) > 0 OR positionCaseInsensitive(exception_type, {p}) > 0 OR positionCaseInsensitive(service_name, {p}) > 0 OR positionCaseInsensitive(trace_id, {p}) > 0 OR positionCaseInsensitive(tags_json, {p}) > 0)");
                 break;
             }
             case "doris":
             {
-                f.Add("(message MATCH_ANY @term OR exception_type LIKE @q OR service_name LIKE @q OR trace_id LIKE @q)");
+                f.Add("(message MATCH_ANY @term OR exception_type LIKE @q OR service_name LIKE @q OR trace_id LIKE @q OR tags_json LIKE @q)");
                 f.Parameters.Add("term", term);
                 f.Parameters.Add("q", $"%{EscapeLike(term)}%");
                 break;
@@ -201,7 +201,7 @@ public abstract class DapperEventStore : ISunLogEventStore
         }
     }
 
-    private static string EscapeLike(string value)
+    protected static string EscapeLike(string value)
         => value.Replace("\\", "\\\\").Replace("%", "\\%").Replace("_", "\\_");
 
     private static string BuildMySqlBooleanQuery(string term)
@@ -209,7 +209,8 @@ public abstract class DapperEventStore : ISunLogEventStore
         // Strip MySQL FULLTEXT boolean mode control characters to prevent syntax errors on user input
         var cleaned = new string(term.Select(ch => ch is '+' or '-' or '>' or '<' or '(' or ')' or '~' or '*' or '"' or '@' ? ' ' : ch).ToArray());
         var tokens = cleaned.Split([' ', '\t', '\r', '\n'], StringSplitOptions.RemoveEmptyEntries);
-        if (tokens.Length == 0) return string.Empty;
+        // MySQL ngram default ngram_token_size=2 ignores 1-rune tokens; fall back to LIKE for short terms
+        if (tokens.Length == 0 || tokens.Any(t => t.EnumerateRunes().Count() < 2)) return string.Empty;
         return string.Join(' ', tokens.Select(t => $"+{t}*"));
     }
 

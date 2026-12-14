@@ -69,6 +69,8 @@ public abstract partial class DapperRelationalStore(string providerName)
                 await db.ExecuteAsync(Command(SchemaSql, ct));
             }
 
+            await EnsureStackEventsTimestampColumnAsync(db, ct);
+
             if (await db.ExecuteScalarAsync<long>(Command("SELECT COUNT(*) FROM sunlog_projects", ct)) == 0)
             {
                 await SaveProjectAsync(db, new ProjectInfo
@@ -128,6 +130,12 @@ public abstract partial class DapperRelationalStore(string providerName)
                     (SELECT id FROM sunlog_events WHERE project_id = @projectId)
                     """, ct, args, tx));
             }
+            var names = SettingColumns;
+            var esc = ProviderName == "mysql" ? "\\\\" : "\\";
+            await db.ExecuteAsync(Command(
+                $"DELETE FROM sunlog_settings WHERE {names.Key} LIKE @cdPattern ESCAPE '{esc}'",
+                ct, new { cdPattern = $"alert_cd:%:{EscapeLike(projectId)}:%" }, tx));
+
             foreach (var statement in new[]
             {
                 "DELETE FROM sunlog_user_projects WHERE project_id = @projectId",
@@ -140,6 +148,16 @@ public abstract partial class DapperRelationalStore(string providerName)
             })
                 await db.ExecuteAsync(Command(statement, ct, args, tx));
             return true;
+        }, ct);
+
+    public Task<long> PurgeStackEventsOlderThanAsync(DateTimeOffset cutoffUtc, string? projectId = null, CancellationToken ct = default)
+        => WriteAsync(async db =>
+        {
+            var f = new SqlFilter();
+            f.Equal("project_id", projectId);
+            f.Add("created_at_ms > 0");
+            f.Add($"created_at_ms < {f.Bind("cutoff", cutoffUtc.ToUnixTimeMilliseconds())}");
+            return (long)await db.ExecuteAsync(Command($"DELETE FROM sunlog_stack_events{f.Where}", ct, f.Parameters));
         }, ct);
 
     public override Task<long> PurgeOlderThanAsync(DateTimeOffset cutoffUtc, string? projectId = null, CancellationToken ct = default)
@@ -174,6 +192,41 @@ public abstract partial class DapperRelationalStore(string providerName)
             INSERT INTO sunlog_settings ({names.Key}, {names.Value}) VALUES (@key, @value)
             {OnConflict(names.Key, names.Value)}
             """, new { key, value }, ct);
+    }
+
+    public Task<bool> TrySetSettingIfAbsentAsync(string key, string value, CancellationToken ct = default)
+    {
+        var names = SettingColumns;
+        var sql = ProviderName == "mysql"
+            ? $"INSERT IGNORE INTO sunlog_settings ({names.Key}, {names.Value}) VALUES (@key, @value)"
+            : $"INSERT INTO sunlog_settings ({names.Key}, {names.Value}) VALUES (@key, @value) ON CONFLICT ({names.Key}) DO NOTHING";
+        return WriteAsync(async db => await db.ExecuteAsync(Command(sql, ct, new { key, value })) > 0, ct);
+    }
+
+    public Task DeleteSettingsByPrefixAsync(string prefix, CancellationToken ct = default)
+    {
+        if (string.IsNullOrEmpty(prefix)) return Task.CompletedTask;
+        var names = SettingColumns;
+        var esc = ProviderName == "mysql" ? "\\\\" : "\\";
+        return ExecuteWriteAsync(
+            $"DELETE FROM sunlog_settings WHERE {names.Key} LIKE @pattern ESCAPE '{esc}'",
+            new { pattern = $"{EscapeLike(prefix)}%" }, ct);
+    }
+
+    private async Task EnsureStackEventsTimestampColumnAsync(DbConnection db, CancellationToken ct)
+    {
+        // Idempotently add created_at_ms to pre-existing sunlog_stack_events tables so TTL purge works on upgraded DBs
+        try
+        {
+            var ddl = ProviderName == "sqlite"
+                ? "ALTER TABLE sunlog_stack_events ADD COLUMN created_at_ms INTEGER NOT NULL DEFAULT 0"
+                : "ALTER TABLE sunlog_stack_events ADD COLUMN created_at_ms BIGINT NOT NULL DEFAULT 0";
+            await db.ExecuteAsync(Command(ddl, ct));
+        }
+        catch
+        {
+            // Column already exists
+        }
     }
 
     public async Task<List<AlertRule>> GetAlertRulesAsync(string? projectId = null, CancellationToken ct = default)

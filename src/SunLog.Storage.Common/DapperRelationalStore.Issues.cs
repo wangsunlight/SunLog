@@ -24,8 +24,9 @@ public abstract partial class DapperRelationalStore
         if (!string.IsNullOrWhiteSpace(query.Search))
         {
             var op = ProviderName == "postgres" ? "ILIKE" : "LIKE";
-            filter.Add($"(title {op} @q OR culprit {op} @q OR exception_type {op} @q)");
-            filter.Parameters.Add("q", $"%{query.Search.Trim()}%");
+            var esc = ProviderName == "mysql" ? "\\\\" : "\\";
+            filter.Add($"(title {op} @q ESCAPE '{esc}' OR culprit {op} @q ESCAPE '{esc}' OR exception_type {op} @q ESCAPE '{esc}')");
+            filter.Parameters.Add("q", $"%{EscapeLike(query.Search.Trim())}%");
         }
         var order = query.SortBy switch
         {
@@ -103,14 +104,15 @@ public abstract partial class DapperRelationalStore
         {
             if (!string.IsNullOrWhiteSpace(update.SampleEventId))
             {
-                const string cols = "INTO sunlog_stack_events (event_id, project_id) VALUES (@eventId, @projectId)";
+                const string cols = "INTO sunlog_stack_events (event_id, project_id, created_at_ms) VALUES (@eventId, @projectId, @createdAtMs)";
                 var claimSql = ProviderName == "mysql"
                     ? "INSERT IGNORE " + cols
                     : "INSERT " + cols + " ON CONFLICT DO NOTHING";
                 var claimed = await db.ExecuteAsync(Command(claimSql, ct, new
                 {
                     eventId = Limit(update.SampleEventId, 128),
-                    projectId = Limit(update.ProjectId, 64)
+                    projectId = Limit(update.ProjectId, 64),
+                    createdAtMs = update.OccurredAt.ToUnixTimeMilliseconds()
                 }, tx));
                 if (claimed == 0)
                     return null;
@@ -133,10 +135,16 @@ public abstract partial class DapperRelationalStore
                 FirstRelease = update.Release, LastRelease = update.Release,
                 SampleEventId = update.SampleEventId, AffectedUsers = string.IsNullOrWhiteSpace(update.UserId) ? 0 : 1
             };
-            await InsertStackAsync(db, tx, created, ct);
-            if (!string.IsNullOrWhiteSpace(update.UserId))
-                await RecordUserAsync(db, tx, created.Id, update.UserId, ct);
-            return new StackUpsertResult(created, true, false, update.OccurredAt);
+            if (await TryInsertStackAsync(db, tx, created, ct))
+            {
+                if (!string.IsNullOrWhiteSpace(update.UserId))
+                    await RecordUserAsync(db, tx, created.Id, update.UserId, ct);
+                return new StackUpsertResult(created, true, false, update.OccurredAt);
+            }
+
+            // Concurrent writer created the same (project_id, stack_hash) first: lock and update it cleanly
+            existing = await FindStackAsync(db, tx, update.ProjectId, update.StackHash, ct)
+                ?? throw new InvalidOperationException($"Concurrent issue stack disappeared for {update.ProjectId}/{update.StackHash}");
         }
 
         var regressed = existing.Status == IssueStatus.Fixed
@@ -180,14 +188,16 @@ public abstract partial class DapperRelationalStore
     private string? Limit(string? value, int max)
         => ProviderName == "mysql" && value?.Length > max ? value[..max] : value;
 
-    private Task InsertStackAsync(DbConnection db, DbTransaction tx, IssueStack issue, CancellationToken ct)
+    private async Task<bool> TryInsertStackAsync(DbConnection db, DbTransaction tx, IssueStack issue, CancellationToken ct)
     {
-        return db.ExecuteAsync(Command("""
-            INSERT INTO sunlog_issue_stacks (id, project_id, stack_hash, title, exception_type, culprit,
+        var prefix = ProviderName == "mysql" ? "INSERT IGNORE INTO" : "INSERT INTO";
+        var suffix = ProviderName == "mysql" ? "" : " ON CONFLICT (project_id, stack_hash) DO NOTHING";
+        var affected = await db.ExecuteAsync(Command($"""
+            {prefix} sunlog_issue_stacks (id, project_id, stack_hash, title, exception_type, culprit,
                 service_name, environment, status, level, first_seen_at, last_seen_at, first_release, last_release,
                 total_occurrences, affected_users, sample_event_id)
             VALUES (@Id, @ProjectId, @StackHash, @title, @exceptionType, @culprit, @serviceName, @environment,
-                @Status, @Level, @seen, @seen, @firstRelease, @lastRelease, 1, @AffectedUsers, @SampleEventId)
+                @Status, @Level, @seen, @seen, @firstRelease, @lastRelease, 1, @AffectedUsers, @SampleEventId){suffix}
             """, ct, new
             {
                 issue.Id, issue.ProjectId, issue.StackHash, title = Limit(issue.Title, 500),
@@ -197,6 +207,7 @@ public abstract partial class DapperRelationalStore
                 firstRelease = Limit(issue.FirstRelease, 64), lastRelease = Limit(issue.LastRelease, 64),
                 issue.AffectedUsers, issue.SampleEventId
             }, tx));
+        return affected > 0;
     }
 
     private async Task<bool> RecordUserAsync(DbConnection db, DbTransaction tx, string stackId, string userKey, CancellationToken ct)

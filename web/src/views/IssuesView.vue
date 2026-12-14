@@ -18,13 +18,12 @@ import {
   formatDateTime,
   formatRelativeTime,
   formatTimestamp,
-  isUnauthorizedError,
   type IssueDetailResponse,
   type IssueStack,
   type IssueStatus,
   type LogEvent
 } from '@/api';
-import { copyTextToClipboard } from '@/lib/utils';
+import { copyWithToast, statusMeta, toastError } from '@/lib/meta';
 import UiCard from '@/components/ui/UiCard.vue';
 import UiButton from '@/components/ui/UiButton.vue';
 import UiBadge from '@/components/ui/UiBadge.vue';
@@ -33,11 +32,11 @@ import UiSelect from '@/components/ui/UiSelect.vue';
 import UiSegmented from '@/components/ui/UiSegmented.vue';
 import UiCheckbox from '@/components/ui/UiCheckbox.vue';
 import LogEventDetailSheet from '@/components/LogEventDetailSheet.vue';
+import StackFramesList from '@/components/StackFramesList.vue';
 
 const props = defineProps<{
   projectId: string;
   initialIssueId?: string;
-  refreshTrigger: number;
   canWrite: boolean;
 }>();
 
@@ -133,6 +132,7 @@ async function loadIssues(resetPage = false) {
         else {
           selectedId.value = '';
           detail.value = null;
+          emit('issue-selected', '');
         }
       }
     } else if (selectedId.value && res.items.some((x) => x.id === selectedId.value)) {
@@ -142,12 +142,11 @@ async function loadIssues(resetPage = false) {
     } else {
       selectedId.value = '';
       detail.value = null;
+      emit('issue-selected', '');
     }
   } catch (err) {
     if (seq !== listSeq) return;
-    if (!isUnauthorizedError(err)) {
-      toast.error(`加载异常列表失败: ${err instanceof Error ? err.message : String(err)}`);
-    }
+    toastError(err, String(err), '加载异常列表失败');
   } finally {
     if (seq === listSeq) loadingList.value = false;
   }
@@ -165,9 +164,7 @@ async function selectIssue(id: string, silentIfMissing = false): Promise<boolean
     return true;
   } catch (err) {
     if (seq !== detailSeq) return false;
-    if (!isUnauthorizedError(err) && !silentIfMissing) {
-      toast.error(`加载异常详情失败: ${err instanceof Error ? err.message : String(err)}`);
-    }
+    if (!silentIfMissing) toastError(err, String(err), '加载异常详情失败');
     return false;
   } finally {
     if (seq === detailSeq) loadingDetail.value = false;
@@ -206,9 +203,7 @@ async function changeStatus(status: IssueStatus) {
       issues.value = issues.value.map((i) => (i.id === updated.id ? updated : i));
     }
   } catch (err) {
-    if (!isUnauthorizedError(err)) {
-      toast.error(err instanceof Error ? err.message : '更新状态失败');
-    }
+    toastError(err, '更新状态失败');
   } finally {
     statusUpdating.value = false;
   }
@@ -231,30 +226,15 @@ async function applyBulkStatus(status: IssueStatus) {
     toast.success(`已批量更新 ${res.updated} 项异常状态`);
     await loadIssues(false);
   } catch (err) {
-    if (!isUnauthorizedError(err)) {
-      toast.error(err instanceof Error ? err.message : '批量操作失败');
-    }
+    toastError(err, '批量操作失败');
   } finally {
     bulkWorking.value = false;
   }
 }
 
-async function copyShareLink() {
-  const ok = await copyTextToClipboard(window.location.href);
-  if (ok) toast.success('当前异常深链已复制');
-  else toast.error('当前浏览器环境不支持自动复制');
-}
+const copyShareLink = () => copyWithToast(window.location.href, '当前异常深链');
 
-function statusMeta(s: string): { text: string; variant: 'violet' | 'emerald' | 'muted' | 'rose' } {
-  switch (s) {
-    case 'regressed': return { text: '已回归', variant: 'violet' };
-    case 'fixed': return { text: '已修复', variant: 'emerald' };
-    case 'ignored': return { text: '已忽略', variant: 'muted' };
-    default: return { text: '待处理', variant: 'rose' };
-  }
-}
-
-watch(() => [props.projectId, props.refreshTrigger, statusFilter.value, sortBy.value], () => loadIssues(true));
+watch(() => [props.projectId, statusFilter.value, sortBy.value], () => loadIssues(true));
 watch(() => props.initialIssueId, (id) => {
   if (id && id !== selectedId.value) {
     initialIssueApplied = true;
@@ -484,33 +464,7 @@ onMounted(() => loadIssues(false));
                     <span>结构化调用堆栈</span>
                     <UiBadge variant="emerald">已自动 PII 脱敏</UiBadge>
                   </div>
-                  <div
-                    v-if="detail.sampleEvent.stackFrames?.length"
-                    class="divide-y divide-border overflow-hidden rounded-lg border border-border font-mono text-xs"
-                  >
-                    <div
-                      v-for="(frame, idx) in detail.sampleEvent.stackFrames"
-                      :key="idx"
-                      class="space-y-2 px-3.5 py-2.5"
-                      :class="frame.inApp ? 'bg-primary/[0.04] dark:bg-primary/10' : ''"
-                    >
-                      <div class="flex flex-wrap items-center justify-between gap-2">
-                        <div class="flex min-w-0 items-center gap-1.5">
-                          <UiBadge v-if="frame.inApp" variant="blue">业务代码</UiBadge>
-                          <UiBadge v-if="frame.originalFileName" variant="emerald">SourceMap 已还原</UiBadge>
-                          <span class="truncate font-semibold text-foreground">{{ frame.function }}</span>
-                        </div>
-                        <span v-if="frame.originalFileName || frame.fileName" class="text-[11px] text-muted-foreground">
-                          {{ frame.originalFileName || frame.fileName }}<template v-if="frame.originalLineNumber || frame.lineNumber">:{{ frame.originalLineNumber || frame.lineNumber }}</template>
-                        </span>
-                      </div>
-                      <pre
-                        v-if="frame.sourceContext"
-                        class="overflow-x-auto rounded-md p-2.5 text-[11px] text-slate-200"
-                        style="background: var(--terminal)"
-                      >{{ frame.sourceContext }}</pre>
-                    </div>
-                  </div>
+                  <StackFramesList v-if="detail.sampleEvent.stackFrames?.length" :frames="detail.sampleEvent.stackFrames" />
                   <pre
                     v-else-if="detail.sampleEvent.stackTrace"
                     class="overflow-x-auto rounded-lg p-3 font-mono text-xs text-slate-200"

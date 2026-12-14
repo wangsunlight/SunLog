@@ -89,9 +89,10 @@ public sealed class SqliteSunLogStorage : DapperRelationalStore
 
         CREATE TABLE IF NOT EXISTS sunlog_stack_events (
             event_id TEXT PRIMARY KEY,
-            project_id TEXT NOT NULL
+            project_id TEXT NOT NULL,
+            created_at_ms INTEGER NOT NULL DEFAULT 0
         );
-        CREATE INDEX IF NOT EXISTS idx_stack_events_project ON sunlog_stack_events(project_id);
+        CREATE INDEX IF NOT EXISTS idx_stack_events_project ON sunlog_stack_events(project_id, created_at_ms);
 
         CREATE TABLE IF NOT EXISTS sunlog_alert_rules (
             id TEXT PRIMARY KEY,

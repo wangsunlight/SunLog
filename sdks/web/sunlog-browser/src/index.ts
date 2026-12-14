@@ -193,19 +193,54 @@ export class SunLogBrowser {
   public flush(useBeacon = false): void {
     if (this.queue.length === 0) return;
     const batch = this.queue.splice(0, this.queue.length);
+    for (const chunk of this.splitForTransport(batch, useBeacon)) {
+      this.sendPayload(chunk.body, chunk.byteSize, useBeacon);
+    }
+  }
+
+  private splitForTransport(batch: SunLogFrontendEvent[], useBeacon: boolean): Array<{ body: string; byteSize: number }> {
     const body = safeStringify(batch);
+    const byteSize = this.measureUtf8Bytes(body);
+    const maxBeaconBytes = 55_000;
+    if (!useBeacon || byteSize <= maxBeaconBytes || batch.length <= 1) {
+      return [{ body, byteSize }];
+    }
 
-    // Measure actual UTF-8 byte length (Chinese text is 3 bytes/char; browsers enforce a 64 KiB byte ceiling)
-    const blob = typeof Blob !== 'undefined' ? new Blob([body], { type: 'text/plain;charset=UTF-8' }) : null;
-    const byteSize = blob ? blob.size : body.length * 3;
+    // Split oversized unload batches into <55 KiB beacon-safe chunks so browsers don't abort unload flush
+    const chunks: Array<{ body: string; byteSize: number }> = [];
+    let current: SunLogFrontendEvent[] = [];
+    let currentBytes = 2; // "[]"
+    for (const ev of batch) {
+      const evJson = safeStringify(ev);
+      const evBytes = this.measureUtf8Bytes(evJson) + 1;
+      if (current.length > 0 && currentBytes + evBytes > maxBeaconBytes) {
+        const chunkBody = safeStringify(current);
+        chunks.push({ body: chunkBody, byteSize: this.measureUtf8Bytes(chunkBody) });
+        current = [];
+        currentBytes = 2;
+      }
+      current.push(ev);
+      currentBytes += evBytes;
+    }
+    if (current.length > 0) {
+      const chunkBody = safeStringify(current);
+      chunks.push({ body: chunkBody, byteSize: this.measureUtf8Bytes(chunkBody) });
+    }
+    return chunks;
+  }
+
+  private measureUtf8Bytes(text: string): number {
+    if (typeof Blob !== 'undefined') return new Blob([text]).size;
+    return text.length * 3;
+  }
+
+  private sendPayload(body: string, byteSize: number, useBeacon: boolean): void {
     const fitsBeaconOrKeepalive = byteSize < 60_000;
-
-    if (useBeacon && fitsBeaconOrKeepalive && blob && typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
+    if (useBeacon && fitsBeaconOrKeepalive && typeof Blob !== 'undefined' && typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
+      const blob = new Blob([body], { type: 'text/plain;charset=UTF-8' });
       const urlWithKey = `${this.ingestUrl}?apiKey=${encodeURIComponent(this.options.apiKey)}`;
       // Use CORS-safelisted text/plain MIME so cross-origin unload beacons never fail preflight
-      if (navigator.sendBeacon(urlWithKey, blob)) {
-        return;
-      }
+      if (navigator.sendBeacon(urlWithKey, blob)) return;
     }
 
     if (typeof fetch === 'function') {
@@ -291,6 +326,10 @@ export class SunLogBrowser {
   }
 
   private enqueue(ev: SunLogFrontendEvent): void {
+    const maxQueueSize = Math.max(200, this.options.batchSize * 10);
+    if (this.queue.length >= maxQueueSize) {
+      this.queue.shift();
+    }
     this.queue.push(ev);
     if (this.queue.length >= this.options.batchSize || ev.level === 'error' || ev.level === 'fatal') {
       this.flush(false);
@@ -390,8 +429,9 @@ export class SunLogBrowser {
           this.addBreadcrumb('fetch', `${method} ${rawUrl} -> ${resp.status} (${durationMs}ms)`, resp.ok ? 'info' : 'warning');
 
           if (resp.status >= 500) {
+            const cleanUrl = rawUrl.split(/[?#]/)[0];
             this.enqueue(
-              this.createEvent('error', 'frontend', `HTTP ${resp.status} on ${method} ${rawUrl}`, {
+              this.createEvent('error', 'frontend', `HTTP ${resp.status} on ${method} ${cleanUrl}`, {
                 exceptionType: 'HttpFetchError',
                 method,
                 url: rawUrl,

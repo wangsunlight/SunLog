@@ -1,16 +1,23 @@
 using System.Text.Json;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.RateLimiting;
+using SunLog.Server.Extensions;
+using SunLog.Server.Ingestion;
 using SunLog.Server.Mcp;
 
 namespace SunLog.Server.Controllers;
 
 /// <summary>
 /// Built-in Streamable HTTP Model Context Protocol (MCP) server endpoint with strict user-scoped RBAC.
-/// Implements MCP Streamable HTTP semantics: POST JSON-RPC 2.0 (single or batch), GET -> 405, DELETE -> 204.
+/// Implements MCP Streamable HTTP semantics: POST JSON-RPC 2.0 (single or bounded batch), GET -> 405, DELETE -> 204.
 /// </summary>
 [Route("mcp")]
+[EnableRateLimiting(SunLogServerExtensions.McpRateLimitPolicy)]
 public sealed class McpController(SunLogMcpHandler mcpHandler) : SunLogControllerBase
 {
+    private const long MaxMcpPayloadBytes = 512 * 1024;
+    private const int MaxBatchRequests = 20;
+
     [HttpGet]
     public IActionResult GetStreamNotSupported()
     {
@@ -24,11 +31,25 @@ public sealed class McpController(SunLogMcpHandler mcpHandler) : SunLogControlle
     [HttpPost]
     public async Task<IActionResult> HandleJsonRpc(CancellationToken ct)
     {
+        if (Request.ContentLength > MaxMcpPayloadBytes)
+            return StatusCode(StatusCodes.Status413PayloadTooLarge);
+
         try
         {
-            using var doc = await JsonDocument.ParseAsync(Request.Body, cancellationToken: ct);
+            var body = await ProtocolDecoders.ReadRequestBodyTextAsync(Request, MaxMcpPayloadBytes, ct);
+            using var doc = JsonDocument.Parse(body);
             if (doc.RootElement.ValueKind == JsonValueKind.Array)
             {
+                if (doc.RootElement.GetArrayLength() > MaxBatchRequests)
+                {
+                    return BadRequest(new
+                    {
+                        jsonrpc = "2.0",
+                        id = (object?)null,
+                        error = new { code = -32600, message = $"Invalid Request: batch size exceeds maximum of {MaxBatchRequests}." }
+                    });
+                }
+
                 var results = new List<object>();
                 foreach (var item in doc.RootElement.EnumerateArray())
                 {
@@ -51,6 +72,10 @@ public sealed class McpController(SunLogMcpHandler mcpHandler) : SunLogControlle
 
             var response = await mcpHandler.HandleJsonRpcAsync(doc.RootElement, CurrentUser, ct);
             return response is null ? StatusCode(StatusCodes.Status202Accepted) : Ok(response);
+        }
+        catch (PayloadTooLargeException)
+        {
+            return StatusCode(StatusCodes.Status413PayloadTooLarge);
         }
         catch (JsonException ex)
         {

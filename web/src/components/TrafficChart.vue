@@ -66,80 +66,32 @@ function renderChart() {
   const errorData = props.buckets.map((b) => b.errorCount);
 
   const isArea = props.mode === 'area';
+  const makeArea = (name: string, color: string, fillTop: string, data: number[], width = 2, dashed = false) => ({
+    name,
+    type: 'line',
+    smooth: 0.35,
+    showSymbol: false,
+    lineStyle: { width, color, ...(dashed ? { type: 'dashed' as const } : {}) },
+    itemStyle: { color },
+    areaStyle: {
+      color: new echarts.graphic.LinearGradient(0, 0, 0, 1, [
+        { offset: 0, color: fillTop },
+        { offset: 1, color: 'rgba(37,99,235,0.0)' }
+      ])
+    },
+    data
+  });
 
   const series = isArea
     ? [
-        {
-          name: '常规日志',
-          type: 'line',
-          smooth: 0.35,
-          showSymbol: false,
-          lineStyle: { width: 2, color: infoColor },
-          itemStyle: { color: infoColor },
-          areaStyle: {
-            color: new echarts.graphic.LinearGradient(0, 0, 0, 1, [
-              { offset: 0, color: isDark ? 'rgba(59,130,246,0.28)' : 'rgba(37,99,235,0.16)' },
-              { offset: 1, color: 'rgba(37,99,235,0.0)' }
-            ])
-          },
-          data: normalData
-        },
-        {
-          name: '警告 Warn',
-          type: 'line',
-          smooth: 0.35,
-          showSymbol: false,
-          lineStyle: { width: 2, color: warnColor, type: 'dashed' },
-          itemStyle: { color: warnColor },
-          areaStyle: {
-            color: new echarts.graphic.LinearGradient(0, 0, 0, 1, [
-              { offset: 0, color: isDark ? 'rgba(245,158,11,0.22)' : 'rgba(245,158,11,0.14)' },
-              { offset: 1, color: 'rgba(245,158,11,0.0)' }
-            ])
-          },
-          data: warnData
-        },
-        {
-          name: '错误 Error/Fatal',
-          type: 'line',
-          smooth: 0.35,
-          showSymbol: false,
-          lineStyle: { width: 2.2, color: errColor },
-          itemStyle: { color: errColor },
-          areaStyle: {
-            color: new echarts.graphic.LinearGradient(0, 0, 0, 1, [
-              { offset: 0, color: isDark ? 'rgba(239,68,68,0.3)' : 'rgba(239,68,68,0.18)' },
-              { offset: 1, color: 'rgba(239,68,68,0.0)' }
-            ])
-          },
-          data: errorData
-        }
+        makeArea('常规日志', infoColor, isDark ? 'rgba(59,130,246,0.28)' : 'rgba(37,99,235,0.16)', normalData),
+        makeArea('警告 Warn', warnColor, isDark ? 'rgba(245,158,11,0.22)' : 'rgba(245,158,11,0.14)', warnData, 2, true),
+        makeArea('错误 Error/Fatal', errColor, isDark ? 'rgba(239,68,68,0.3)' : 'rgba(239,68,68,0.18)', errorData, 2.2)
       ]
     : [
-        {
-          name: '常规日志',
-          type: 'bar',
-          stack: 'total',
-          barMaxWidth: 16,
-          itemStyle: { color: infoColor, borderRadius: [0, 0, 2, 2] },
-          data: normalData
-        },
-        {
-          name: '警告 Warn',
-          type: 'bar',
-          stack: 'total',
-          barMaxWidth: 16,
-          itemStyle: { color: warnColor },
-          data: warnData
-        },
-        {
-          name: '错误 Error/Fatal',
-          type: 'bar',
-          stack: 'total',
-          barMaxWidth: 16,
-          itemStyle: { color: errColor, borderRadius: [3, 3, 0, 0] },
-          data: errorData
-        }
+        { name: '常规日志', type: 'bar', stack: 'total', barMaxWidth: 16, itemStyle: { color: infoColor, borderRadius: [0, 0, 2, 2] }, data: normalData },
+        { name: '警告 Warn', type: 'bar', stack: 'total', barMaxWidth: 16, itemStyle: { color: warnColor }, data: warnData },
+        { name: '错误 Error/Fatal', type: 'bar', stack: 'total', barMaxWidth: 16, itemStyle: { color: errColor, borderRadius: [3, 3, 0, 0] }, data: errorData }
       ];
 
   chart.setOption(

@@ -152,14 +152,7 @@ public sealed partial class UsersController(ISunLogMetadataStore meta, UserAuthS
         if (string.Equals(CurrentUser.Id, existing.Id, StringComparison.OrdinalIgnoreCase))
         {
             var freshToken = authService.IssueToken(updated);
-            Response.Cookies.Append(UserAuthService.CookieName, freshToken, new CookieOptions
-            {
-                HttpOnly = true,
-                Secure = Request.IsHttps,
-                SameSite = SameSiteMode.Lax,
-                Path = "/",
-                Expires = DateTimeOffset.UtcNow.AddDays(7)
-            });
+            AppendSessionCookie(freshToken);
             return Ok(new { ok = true, token = freshToken });
         }
 

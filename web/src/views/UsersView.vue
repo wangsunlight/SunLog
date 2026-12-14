@@ -12,7 +12,8 @@ import {
   Trash2,
   UserPlus
 } from 'lucide-vue-next';
-import { api, formatDateTime, isUnauthorizedError, type ProjectInfo, type UserProfile, type UserRole } from '@/api';
+import { api, formatDateTime, type ProjectInfo, type UserProfile, type UserRole } from '@/api';
+import { roleMeta, toastError } from '@/lib/meta';
 import UiCard from '@/components/ui/UiCard.vue';
 import UiButton from '@/components/ui/UiButton.vue';
 import UiBadge from '@/components/ui/UiBadge.vue';
@@ -90,12 +91,6 @@ const roleFilterOptions = [
   ...roleOptions
 ];
 
-const roleMeta: Record<UserRole, { label: string; variant: 'blue' | 'cyan' | 'muted' }> = {
-  admin: { label: '超级管理员', variant: 'blue' },
-  developer: { label: '研发成员', variant: 'cyan' },
-  viewer: { label: '只读成员', variant: 'muted' }
-};
-
 const projectMap = computed(() => {
   const m: Record<string, string> = {};
   for (const p of props.projects) m[p.id] = p.name;
@@ -124,9 +119,7 @@ async function loadUsers() {
   try {
     users.value = await api.getUsers();
   } catch (err) {
-    if (!isUnauthorizedError(err)) {
-      toast.error(err instanceof Error ? err.message : '加载用户列表失败');
-    }
+    toastError(err, '加载用户列表失败');
   } finally {
     loading.value = false;
   }
@@ -196,9 +189,7 @@ async function handleSaveUser() {
     modalOpen.value = false;
     await loadUsers();
   } catch (err) {
-    if (!isUnauthorizedError(err)) {
-      toast.error(err instanceof Error ? err.message : '保存用户失败');
-    }
+    toastError(err, '保存用户失败');
   } finally {
     modalSubmitting.value = false;
   }
@@ -212,9 +203,7 @@ async function handleToggleEnabled(user: UserProfile, checked: boolean) {
     if (idx >= 0) users.value[idx] = updated;
     toast.success(checked ? `已启用账号 ${user.username}` : `已停用账号 ${user.username}（现有会话立即失效）`);
   } catch (err) {
-    if (!isUnauthorizedError(err)) {
-      toast.error(err instanceof Error ? err.message : '更新账号状态失败');
-    }
+    toastError(err, '更新账号状态失败');
   } finally {
     togglingId.value = null;
   }
@@ -243,9 +232,7 @@ async function handleResetPassword() {
     toast.success(`已重置账号「${resetTarget.value.username}」密码`);
     resetModalOpen.value = false;
   } catch (err) {
-    if (!isUnauthorizedError(err)) {
-      toast.error(err instanceof Error ? err.message : '重置密码失败');
-    }
+    toastError(err, '重置密码失败');
   } finally {
     resetSubmitting.value = false;
   }
@@ -277,9 +264,7 @@ async function confirmDeleteUser() {
     deleteDialog.open = false;
     await loadUsers();
   } catch (err) {
-    if (!isUnauthorizedError(err)) {
-      toast.error(err instanceof Error ? err.message : '操作失败');
-    }
+    toastError(err, '操作失败');
   } finally {
     deleteDialog.working = false;
   }
@@ -384,7 +369,7 @@ onMounted(loadUsers);
 
               <td class="px-3 py-3">
                 <UiBadge :variant="roleMeta[user.role]?.variant || 'muted'">
-                  {{ roleMeta[user.role]?.label || user.role }}
+                  {{ roleMeta[user.role]?.text || user.role }}
                 </UiBadge>
               </td>
 

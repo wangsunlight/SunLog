@@ -35,7 +35,8 @@ public sealed class IngestionController(
             var body = await ProtocolDecoders.ReadRequestBodyTextAsync(Request, securityOptions.MaxIngestPayloadBytes, ct);
             var (events, rejected) = ProtocolDecoders.DecodeNativePayloadTolerant(body, project.Id);
             var accepted = pipeline.EnqueueBatch(events);
-            return Accepted(new { accepted, received = events.Count + rejected, rejected, projectId = project.Id });
+            var totalRejected = rejected + (events.Count - accepted);
+            return Accepted(new { accepted, received = events.Count + rejected, rejected = totalRejected, projectId = project.Id });
         }
         catch (PayloadTooLargeException)
         {

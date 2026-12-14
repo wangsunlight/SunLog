@@ -16,27 +16,13 @@ namespace SunLog.Tests;
 public sealed class UserAuthAndRbacTests
 {
     private static WebApplicationFactory<Program> CreateFactory(string tempDir)
-    {
-        Directory.CreateDirectory(tempDir);
-        return new WebApplicationFactory<Program>().WithWebHostBuilder(b =>
+        => TestHarness.CreateFactory(tempDir, "rbac.db", new Dictionary<string, string>
         {
-            b.UseEnvironment("Testing");
-            b.UseSetting("SunLog:Storage:Provider", "sqlite");
-            b.UseSetting("SunLog:Storage:ConnectionString", $"Data Source={Path.Combine(tempDir, "rbac.db")};Cache=Shared");
-            b.UseSetting("SunLog:Pipeline:WalDirectory", Path.Combine(tempDir, "wal"));
-            b.UseSetting("SunLog:Security:TokenSecret", "test-rbac-secret-32-chars-minimum!");
+            ["SunLog:Security:TokenSecret"] = "test-rbac-secret-32-chars-minimum!"
         });
-    }
 
-    private static async Task<(string Token, UserProfile User)> LoginAsync(HttpClient client, string username, string password)
-    {
-        var resp = await client.PostAsJsonAsync("/api/auth/login", new { username, password });
-        Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
-        using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
-        var token = doc.RootElement.GetProperty("token").GetString()!;
-        var user = JsonSerializer.Deserialize<UserProfile>(doc.RootElement.GetProperty("user").GetRawText(), SunLogJson.Default)!;
-        return (token, user);
-    }
+    private static Task<(string Token, UserProfile User)> LoginAsync(HttpClient client, string username, string password)
+        => TestHarness.LoginAsync(client, username, password);
 
     [Fact]
     public async Task DefaultAdmin_Login_Me_And_ChangePassword_Works()

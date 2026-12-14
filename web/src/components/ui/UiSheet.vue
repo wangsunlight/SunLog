@@ -1,8 +1,7 @@
 <script setup lang="ts">
-import { onBeforeUnmount, watch } from 'vue';
 import { X } from 'lucide-vue-next';
 import { cn } from '@/lib/utils';
-import { pushModalEscape } from '@/lib/modalStack';
+import { useModalEscape } from '@/lib/modalStack';
 
 const props = defineProps<{
   open: boolean;
@@ -11,34 +10,9 @@ const props = defineProps<{
   class?: string;
 }>();
 
-const emit = defineEmits<{
-  (e: 'update:open', value: boolean): void;
-}>();
-
-let releaseEsc: (() => void) | null = null;
-
-function close() {
-  emit('update:open', false);
-}
-
-watch(
-  () => props.open,
-  (isOpen) => {
-    if (isOpen) {
-      releaseEsc?.();
-      releaseEsc = pushModalEscape(close);
-    } else {
-      releaseEsc?.();
-      releaseEsc = null;
-    }
-  },
-  { immediate: true }
-);
-
-onBeforeUnmount(() => {
-  releaseEsc?.();
-  releaseEsc = null;
-});
+const emit = defineEmits<{ (e: 'update:open', value: boolean): void }>();
+const close = () => emit('update:open', false);
+useModalEscape(() => props.open, close);
 </script>
 
 <template>

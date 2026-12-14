@@ -15,9 +15,6 @@ FROM mcr.microsoft.com/dotnet/sdk:10.0-alpine AS dotnet-build
 WORKDIR /src
 COPY Directory.Build.props Directory.Packages.props SunLog.sln ./
 COPY src/ src/
-COPY sdks/dotnet/ sdks/dotnet/
-COPY samples/ samples/
-COPY tests/ tests/
 RUN rm -rf ./src/SunLog.Server/wwwroot
 COPY --from=web-build /src/src/SunLog.Server/wwwroot ./src/SunLog.Server/wwwroot
 

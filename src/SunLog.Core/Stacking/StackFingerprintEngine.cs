@@ -63,6 +63,8 @@ public sealed partial class StackFingerprintEngine
         {
             foreach (var frame in appFrames)
             {
+                if (!string.IsNullOrWhiteSpace(frame.OriginalFileName))
+                    signatureBuilder.Append(frame.OriginalFileName).Append(':');
                 signatureBuilder.Append(NormalizeFunctionName(frame.Function)).Append(';');
             }
         }
@@ -139,7 +141,8 @@ public sealed partial class StackFingerprintEngine
     public static string NormalizeMessage(string? message)
     {
         if (string.IsNullOrWhiteSpace(message)) return string.Empty;
-        var s = GuidRegex().Replace(message, "<guid>");
+        var s = UrlQueryStringRegex().Replace(message, "$1");
+        s = GuidRegex().Replace(s, "<guid>");
         s = IsoTimestampRegex().Replace(s, "<ts>");
         s = HexAddressRegex().Replace(s, "<hex>");
         s = IpAddressRegex().Replace(s, "<ip>");
@@ -186,11 +189,14 @@ public sealed partial class StackFingerprintEngine
     [GeneratedRegex(@"^(?:at|在)\s+(?<fn>.+?)(?:\s+(?:in|位置)\s+(?<file>.+?):(?:line|行号)\s+(?<line>\d+))?$", RegexOptions.Compiled)]
     private static partial Regex DotNetFrameRegex();
 
-    [GeneratedRegex(@"^at\s+(?:async\s+)?(?:(?<fn>[^\s(]+)\s+\()?(?<file>[^\s)]+):(?<line>\d+):(?<col>\d+)\)?$", RegexOptions.Compiled)]
+    [GeneratedRegex(@"^at\s+(?:async\s+)?(?:(?<fn>[^()]+?)\s+\((?<file>[^\s()]+):(?<line>\d+):(?<col>\d+)\)|(?<file>[^\s()]+):(?<line>\d+):(?<col>\d+))$", RegexOptions.Compiled)]
     private static partial Regex JsFrameRegex();
 
     [GeneratedRegex(@"^(?<fn>[^@\s]*)@(?<file>[^\s]+):(?<line>\d+):(?<col>\d+)$", RegexOptions.Compiled)]
     private static partial Regex FirefoxSafariFrameRegex();
+
+    [GeneratedRegex(@"(https?://[^\s?#]+|/[\w./:-]+)\?[^\s""']+", RegexOptions.IgnoreCase | RegexOptions.Compiled)]
+    private static partial Regex UrlQueryStringRegex();
 
     [GeneratedRegex(@"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b", RegexOptions.Compiled)]
     private static partial Regex GuidRegex();

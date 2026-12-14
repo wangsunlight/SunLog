@@ -4,33 +4,111 @@
 
 **高性能、多存储可扩展、开箱即用的开源日志与异常追踪平台**
 
-*基于 .NET 10 + Vue 3 构建 · 默认零配置 SQLite · 支持 MySQL / PostgreSQL / ClickHouse / Apache Doris · 自研 .NET & 前端 SDK · 内置 MCP Server*
+*基于 .NET 10 + Vue 3 构建 · 默认零配置 SQLite · 支持 MySQL / PostgreSQL / ClickHouse / Apache Doris · 自研 .NET & 前端 SDK · 内置 Streamable HTTP MCP Server*
 
-[English README](./README.md) · [10 秒 Docker 一键启动](#-10-秒-docker-一键部署) · [五大存储引擎](#-五大可插拔存储引擎矩阵) · [SDK 极速接入](#-一分钟-sdk-接入) · [内置 MCP Server](#-内置-mcp-server直连开发-ide)
+[![.NET 10](https://img.shields.io/badge/.NET-10.0-512BD4?logo=dotnet)](https://dotnet.microsoft.com/)
+[![Vue 3](https://img.shields.io/badge/Vue-3.5-4FC08D?logo=vuedotjs)](https://vuejs.org/)
+[![MCP Ready](https://img.shields.io/badge/MCP-Streamable%20HTTP-2563EB)](./README.zh-CN.md#-内置-mcp-server直连开发-ide)
+[![License](https://img.shields.io/badge/License-Apache%202.0-10B981)](./LICENSE)
+
+[English README](./README.md) · [界面截图](#-控制台实机截图) · [10 秒部署](#-10-秒-docker-一键部署) · [五大存储引擎](#-五大可插拔存储引擎矩阵) · [SDK 接入](#-一分钟-sdk-与标准协议接入) · [内置 MCP](#-内置-mcp-server直连开发-ide) · [安全配置](#-生产环境变量与安全基线)
 
 </div>
 
 ---
 
-## ✨ 核心特性
+<p align="center">
+  <img src="./docs/screenshots/overview-light.png" alt="SunLog 总览仪表盘（清爽浅色模式）" width="100%" />
+</p>
 
-相比传统自建部署动辄需要 Elasticsearch + Redis + Kafka + 8GB 内存的重型方案，**SunLog** 将 ASP.NET Core 后端与 Vue 3 中文控制台打包为**单一轻量级容器**，从个人/中小团队零配置 SQLite 起步，业务增长后无需改写任何业务代码即可平滑扩展至亿级 OLAP 数仓：
+## ✨ 为什么选择 SunLog？
 
-- **单容器一键部署**：内置 Vue 3 + **shadcn-vue**（Reka UI + Tailwind CSS v4）+ ECharts 现代开发者风格控制台（默认清爽浅色 + Linear 暗夜极客主题一键秒切），内置直观的 **原始日志终端流 Tab** 与结构化表格双视图，`docker compose up -d` 10 秒可用。
-- **完整用户体系与项目级 RBAC 权限隔离**：默认开启认证鉴权（首次启动自动初始化 `admin / admin123`），采用 PBKDF2-SHA256 加盐哈希与 HMAC-SHA256 会话签名，支持 **超级管理员 / 研发成员 / 只读成员** 三级角色与细粒度项目访问授权（全面覆盖控制台接口与 `/mcp`）。
-- **五大数据库插件化存储（支持单库与混合 OLAP 模式）**：
-  - **SQLite 3**（默认零配置）：WAL 并发模式 + FTS5 全文检索。
-  - **MySQL 8+**：InnoDB + `FULLTEXT KEY` + 批量多行极速写入。
+传统自建日志与异常追踪方案动辄需要 Elasticsearch + Redis + Kafka + 8GB+ 内存。**SunLog** 将 ASP.NET Core 后端、Vue 3 现代中文控制台、前端 SourceMap 还原、告警引擎、RBAC 权限隔离与 MCP Server 全部打包为**单一轻量级容器**，个人或中小团队从零配置 SQLite 10 秒起步，业务增长后无需修改业务代码即可平滑切换至 PostgreSQL、MySQL、ClickHouse 或 Apache Doris：
+
+- **单容器现代控制台**：内置 Vue 3 + **shadcn-vue**（Reka UI + Tailwind CSS v4）+ ECharts 开发者控制台（清爽浅色默认 + Linear 暗夜极客主题一键秒切），提供等宽 **原始日志终端流 Tab**（`tail -f` 风格 + SSE 实时流）与结构化表格双视图。
+- **完整用户体系与项目级 RBAC 权限隔离**：默认启用认证鉴权，PBKDF2-SHA256 加盐密码哈希 + HMAC-SHA256 会话令牌，支持 **超级管理员 / 研发成员 / 只读成员** 三级角色与 SQL 下推的项目级隔离（全覆盖控制台 API 与 `/mcp`）。
+- **五大可插拔存储引擎（单库一体化 & 混合 OLAP）**：
+  - **SQLite 3**（默认零配置）：WAL 并发模式 + FTS5 Trigram 全文检索。
+  - **MySQL 8+**：InnoDB + `FULLTEXT KEY`（单字检索自动降级 `LIKE`）+ 批量多行极速写入。
   - **PostgreSQL 15+**：Npgsql Binary `COPY` 极速导入 + `JSONB` + `GIN` 全文索引。
-  - **ClickHouse**：`ReplacingMergeTree` 按天分区 + `FINAL` 去重 + `tokenbf_v1` 索引 + `ClickHouseBulkCopy`。
-  - **Apache Doris**：`UNIQUE KEY` Merge-on-Write + 原生 HTTP Stream Load（自动处理 307 FE→BE 重定向）+ 倒排全文索引 + MySQL 协议查询。
-- **Exceptionless 级智能堆栈指纹聚合**：自动剥离 C# 异步状态机噪声（`<CreateAsync>d__14.MoveNext()`）、动态 GUID/订单号与前端 V8 框架帧，自动聚合重复报错并精准监测 **已修复 → 版本回归（Regressed）**。
-- **高吞吐、不丢数据、零侵入管线**：无锁有界内存队列 + 本地磁盘 WAL 持久化 + 微批写入 + Gzip 压缩传输 + 尾部智能采样 + 入库前 **PII 敏感凭据自动脱敏**（自动擦除 JWT、API Key、Bearer Token 与数据库连接密码）。
+  - **ClickHouse**：`ReplacingMergeTree` 按天分区 + 批次范围 `FINAL` 去重 + `tokenbf_v1` 索引 + `ClickHouseBulkCopy`。
+  - **Apache Doris**：`UNIQUE KEY` Merge-on-Write + 原生 HTTP Stream Load（自动处理 FE→BE 307 重定向）+ 倒排全文索引 + MySQL 协议查询。
+- **智能堆栈指纹聚合与前端 SourceMap v3 还原**：自动归一化 C# 异步状态机噪声（`<CreateAsync>d__14.MoveNext()`）、动态 GUID/订单号、URL 查询参数与 V8 JS 栈帧（`new Foo` / `[as alias]`），在指纹聚合前即通过 SourceMap 还原 `.vue`/`.ts` 源码上下文，精准检测 **已修复 → 版本回归（Regressed）**。
+- **高吞吐、不丢数据、零侵入管线**：无锁有界内存队列 + 分库隔离磁盘 WAL（含坏行隔离熔断）+ 微批写入 + Gzip 压缩 + 尾部智能采样 + 入库前 **PII 敏感凭据自动脱敏**（自动擦除 JWT、Bearer/Basic 鉴权、OpenAI/Stripe/GitHub/AWS 密钥、数据库连接密码与 URL 敏感参数）。
 - **自研双端零依赖 SDK + 全协议兼容**：
-  - 自研 `.NET SDK`（`SunLog.Sdk` + `SunLog.Sdk.AspNetCore`，零第三方 NuGet 依赖，两行代码接入）。
-  - 自研前端 `@sunlog/browser`（支持 Vue 3 插件，自动采集组件报错、Promise 拒绝、点击/路由面包屑与 5xx 请求，页面关闭前通过 `sendBeacon` 可靠上报）。
-  - 开箱兼容 **OpenTelemetry OTLP**（`/v1/logs`）与 **Serilog / Seq CLEF**（`/api/events/raw`）。
-- **内置原生 MCP Server（`/mcp`）**：纯粹的协议桥接（服务端零第三方 LLM 调用、日志不出内网），支持 Cursor / Claude Code / Antigravity 等 IDE 直接读取线上聚合堆栈、SourceMap 还原源码与项目隔离的分布式链路。
+  - `.NET SDK`（`SunLog.Sdk` + `SunLog.Sdk.AspNetCore`，零第三方 NuGet 依赖，两行代码接入）。
+  - 前端 `@sunlog/browser`（Vue 3 插件，零运行时依赖，有界离线队列 + 分片 `sendBeacon` 可靠上报）。
+  - 原生兼容 **OpenTelemetry OTLP**（`/v1/logs`）与 **Serilog / Seq CLEF**（`/api/events/raw`）。
+- **内置 Streamable HTTP MCP Server（`/mcp`）**：纯粹的本地协议桥接（服务端零第三方 LLM 调用、日志不出内网），每位用户可生成专属 `sl_mcp_...` 凭证直连 Cursor / Claude Code / Antigravity，并严格继承所属账号的 RBAC 与项目边界。
+
+---
+
+## 📸 控制台实机截图
+
+<table>
+  <tr>
+    <td width="50%">
+      <strong>总览仪表盘 · Linear 暗夜极客模式</strong><br/>
+      <sub>24 小时 ECharts 面积/柱状时序分布、服务异常热点与高频异常回归状态</sub>
+      <img src="./docs/screenshots/overview-dark.png" alt="SunLog 总览仪表盘（暗夜模式）" width="100%" />
+    </td>
+    <td width="50%">
+      <strong>异常聚合与 Vue 3 SourceMap v3 源码还原</strong><br/>
+      <sub>前端压缩堆栈自动还原至 <code>CheckoutView.vue:6</code> 原始行号、代码片段与用户面包屑</sub>
+      <img src="./docs/screenshots/issues-detail.png" alt="SunLog 异常聚合与 SourceMap 源码还原" width="100%" />
+    </td>
+  </tr>
+  <tr>
+    <td width="50%">
+      <strong>原始日志终端流与自动 PII 脱敏</strong><br/>
+      <sub><code>tail -f</code> 风格终端视图、SSE Live Tail、敏感凭据自动 <code>[REDACTED]</code> 与 Trace 链路胶囊</sub>
+      <img src="./docs/screenshots/logs-raw.png" alt="SunLog 原始日志终端流" width="100%" />
+    </td>
+    <td width="50%">
+      <strong>项目管理与 MCP 个人凭证配置</strong><br/>
+      <sub>独立数据保留策略、API Key 轮换、SourceMap 托管与一键复制 IDE MCP 配置</sub>
+      <img src="./docs/screenshots/mcp-token.png" alt="SunLog MCP 个人凭证弹窗" width="100%" />
+    </td>
+  </tr>
+</table>
+
+<details>
+<summary>展开查看「项目管理」完整界面截图</summary>
+<p align="center">
+  <img src="./docs/screenshots/projects.png" alt="SunLog 项目管理界面" width="100%" />
+</p>
+</details>
+
+---
+
+## 🏗️ 系统架构
+
+```mermaid
+flowchart LR
+    subgraph Sources["应用与遥测数据源"]
+        NET[".NET / ASP.NET Core SDK"]
+        WEB["Browser / Vue 3 SDK"]
+        STD["OTLP /v1/logs & CLEF"]
+    end
+
+    subgraph Server["SunLog Server (.NET 10 单容器)"]
+        ING["摄取网关\n(按 Key/IP 限流 + Gzip)"]
+        PIPE["异步摄取管线\n(内存通道 + 磁盘 WAL + PII 脱敏\n+ SourceMap 还原 + 指纹聚合)"]
+        ALERT["告警引擎\n(SSRF 防护 + 冷却防风暴)"]
+        TAIL["SSE Live Tail 推送"]
+        UI["内置 Vue 3 控制台"]
+        MCP["Streamable HTTP /mcp\n(RBAC + 6 个工具)"]
+    end
+
+    subgraph Storage["可插拔存储层"]
+        META["元数据与聚合库\n(SQLite / MySQL / PostgreSQL)"]
+        EVT["海量日志事件库\n(SQLite / MySQL / PG / ClickHouse / Doris)"]
+    end
+
+    NET & WEB & STD --> ING --> PIPE
+    PIPE --> META & EVT & ALERT & TAIL
+    UI & MCP --> META & EVT
+```
 
 ---
 
@@ -42,13 +120,9 @@ cd SunLog
 docker compose up -d
 ```
 
-浏览器访问 **`http://localhost:5100`**，使用默认管理员账号 **`admin` / `admin123`** 登录（首次登录请及时修改密码），在 **项目管理** 中获取 API Key 并接入 `.NET SDK`、`@sunlog/browser`、OTLP 或 CLEF 上报后即可查看：
-1. 24 小时 ECharts 异常尖峰趋势图与服务热点排行
-2. `.NET` 后端超时、空引用与 `Vue 3` 前端报错自动聚合与去重
-3. 直观的等宽 **原始日志 Tab**（高亮搜索、内联堆栈、实时流、右侧抽屉详情）与跨前后端 `TraceId` 链路联动
-4. 独立项目管理、告警规则、用户角色与项目级权限隔离
+浏览器访问 **`http://localhost:5100`**，使用默认管理员账号 **`admin` / `admin123`** 登录（首次登录请立即修改密码或通过 `SUNLOG_ADMIN_PASSWORD` 指定），在 **项目管理** 中获取 API Key 后接入 `.NET SDK`、`@sunlog/browser`、OTLP 或 CLEF 即可体验全套可观测能力。
 
-> **默认管理员账号**：`admin` / `admin123`（可通过 `SUNLOG_ADMIN_PASSWORD` 覆盖） · **默认示例项目 API Key**：`sl_demo_default_key_sunlog`
+> **默认管理员**：`admin` / `admin123` · **默认示例项目 API Key**：`sl_demo_default_key_sunlog`
 
 ---
 
@@ -58,15 +132,15 @@ docker compose up -d
 
 | 存储引擎 | 部署形态 | 推荐日日志量 | 核心性能特性 | 一键启动命令 |
 | :--- | :--- | :--- | :--- | :--- |
-| **SQLite 3**（默认） | 单库一体化 | ≤ 100 万条/天 | 零外部依赖、WAL + FTS5 全文检索 | `docker compose up -d` |
+| **SQLite 3**（默认） | 单库一体化 | ≤ 100 万条/天 | 零外部依赖、WAL + FTS5 Trigram 全文检索 | `docker compose up -d` |
 | **MySQL 8+** | 单库一体化 | 100 万 ~ 1000 万/天 | InnoDB + `FULLTEXT KEY` + 批量多行入库 | `docker compose -f docker-compose.databases.yml --profile mysql up -d` |
-| **PostgreSQL 15+** | 单库一体化 | 100 万 ~ 3000 万/天 | Npgsql Binary `COPY` + JSONB + GIN 全文索引 | `docker compose -f docker-compose.databases.yml --profile postgres up -d` |
-| **ClickHouse** | 混合 OLAP | 1 亿+ 条/天 | `ReplacingMergeTree` 按天分区 + `FINAL` + BloomFilter + BulkCopy | `docker compose -f docker-compose.databases.yml --profile clickhouse up -d` |
+| **PostgreSQL 15+** | 单库一体化 | 100 万 ~ 3000 万/天 | Npgsql Binary `COPY` + `JSONB` + `GIN` 全文索引 | `docker compose -f docker-compose.databases.yml --profile postgres up -d` |
+| **ClickHouse** | 混合 OLAP | 1 亿+ 条/天 | `ReplacingMergeTree` 按天分区 + 范围 `FINAL` + `tokenbf_v1` + BulkCopy | `docker compose -f docker-compose.databases.yml --profile clickhouse up -d` |
 | **Apache Doris** | 混合 OLAP | 1 亿+ 条/天 | `UNIQUE KEY` Merge-on-Write + HTTP Stream Load + 倒排索引 | `docker compose -f docker-compose.databases.yml --profile doris up -d` |
 
 ---
 
-## 🔌 一分钟 SDK 接入
+## 🔌 一分钟 SDK 与标准协议接入
 
 ### 1. .NET / ASP.NET Core（两行接入）
 
@@ -88,7 +162,7 @@ app.UseSunLog(); // 自动捕获未处理异常、ILogger 日志、HTTP 上下�
 app.Run();
 ```
 
-.NET SDK 的 `SentCount` 统计收到 HTTP 成功响应的日志数。`AdmittedCount` 和 `NotAdmittedCount` 分别统计服务端确认入队和未入队的日志数；成功发送但没有有效回执的日志记为 `UnconfirmedAdmissionCount`。入队不代表已落盘。
+> **SDK 指标说明**：`SentCount` 统计收到 HTTP 成功响应的事件数；`AdmittedCount` / `NotAdmittedCount` 对应服务端入队回执；`UnconfirmedAdmissionCount` 统计成功发送但缺少回执的事件数；`DroppedCount` 统计丢弃或取消的事件数。服务端入队不代表已落盘。
 
 ### 2. Vue 3 / 浏览器前端（`@sunlog/browser`）
 
@@ -107,14 +181,25 @@ app.use(SunLogVuePlugin, {
 app.mount('#app');
 ```
 
-### 3. Serilog / Seq & OpenTelemetry OTLP 零改造接入
+### 3. 前端 SourceMap v3 构建期上传（CI）
+
+```bash
+curl -X POST "http://localhost:5100/api/v1/sourcemaps?release=1.0.0&fileName=app.9f3a2c.js.map" \
+  -H "X-SunLog-Key: <你的项目_API_Key>" \
+  -H "Content-Type: application/json" \
+  --data-binary @dist/assets/app.9f3a2c.js.map
+```
+
+### 4. Serilog / Seq CLEF & OpenTelemetry OTLP 零改造接入
 
 - **Serilog / Seq**：直接复用 `WriteTo.Seq("http://localhost:5100", apiKey: "...")`，服务端原生支持 `POST /api/events/raw`。
 - **OpenTelemetry OTLP**：推送 OTLP HTTP/JSON 日志至 `POST http://localhost:5100/v1/logs`（请求头附带 `X-SunLog-Key`）。
 
 ---
 
-## 🔌 内置 MCP Server（直连开发 IDE）
+## 🤖 内置 MCP Server（直连开发 IDE）
+
+支持 Cursor、Claude Code、Antigravity 等 AI IDE 通过 **Streamable HTTP MCP**（JSON-RPC 2.0）直连本地或内网 SunLog（服务端无任何外部大模型调用）：
 
 ```json
 {
@@ -130,29 +215,38 @@ app.mount('#app');
 }
 ```
 
-> 每位登录用户均可在控制台右上角账号菜单中点击 **「MCP 个人凭证」**（或调用 `POST /api/auth/mcp-token`）创建、轮换或吊销专属的 `sl_mcp_...` 凭证；个人凭证仅限调用 `/mcp` 接口并自动继承所属账号的角色与项目级 RBAC 权限隔离。
+> 每位登录用户均可在控制台右上角账号菜单中点击 **「MCP 个人凭证」**（或调用 `POST /api/auth/mcp-token`）创建、轮换或吊销专属的 `sl_mcp_...` 凭证；数据库仅保存 SHA-256 哈希，凭证仅限调用 `/mcp` 并严格继承账号的角色与项目级 RBAC 权限隔离。
 
-内置 5 个高频工具：`list_issues`、`get_issue_detail`、`search_logs`、`get_trace_timeline`、`resolve_issue`。
+### 内置 6 个核心 MCP 工具
+
+| 工具名称 | 功能说明 |
+| :--- | :--- |
+| `list_projects` | 列出当前用户有权访问的项目清单（仅返回元数据，绝不暴露上报 API Key）。 |
+| `list_issues` | 按项目、状态（`Open`/`Fixed`/`Ignored`/`Regressed`）、服务名与关键词检索聚合异常。 |
+| `get_issue_detail` | 获取指定 Issue 的完整堆栈（含 SourceMap 源码还原）、HTTP 上下文、用户面包屑与关联链路。 |
+| `search_logs` | 按全文关键词、项目、服务名、`traceId` 与最低日志级别检索日志。 |
+| `get_trace_timeline` | 按 `traceId`（可选 `projectId` 隔离）拉取跨前后端与微服务的完整时间线日志。 |
+| `resolve_issue` | 更新异常生命周期状态（`Open`/`Fixed`/`Ignored`）并记录修复版本号以自动监测回归（需研发/管理员权限）。 |
 
 ---
 
-## 🛠️ 本地源码构建与测试
+## 🔒 生产环境变量与安全基线
 
-环境要求：**.NET 10 SDK** 与 **Node.js 20+**。
-
-```bash
-# 1. 构建前端 Vue 3 控制台（输出至 src/SunLog.Server/wwwroot）
-cd web && npm install && npm run build && cd ..
-
-# 2. 构建前端浏览器 SDK
-cd sdks/web/sunlog-browser && npm install && npm run build && cd ../../..
-
-# 3. 运行全套单元测试与端到端集成测试
-dotnet test SunLog.sln -c Release
-
-# 4. 启动服务端（默认监听 http://localhost:5100）
-dotnet run --project src/SunLog.Server
-```
+| 环境变量 | 默认值 | 说明 |
+| :--- | :--- | :--- |
+| `ASPNETCORE_URLS` | `http://0.0.0.0:5100` | Kestrel 监听地址与端口。 |
+| `SUNLOG_STORAGE_PROVIDER` | `sqlite` | 元数据/主存储引擎：`sqlite`、`mysql`、`postgres`。 |
+| `SUNLOG_STORAGE_CONNECTION` | `Data Source=data/sunlog.db;Cache=Shared` | 主存储连接字符串。 |
+| `SUNLOG_EVENT_PROVIDER` | *（同主存储）* | 可选混合 OLAP 事件库：`clickhouse` 或 `doris`。 |
+| `SUNLOG_EVENT_CONNECTION` | *（同主存储）* | 混合 OLAP 事件库连接字符串。 |
+| `SUNLOG_ADMIN_PASSWORD` | `admin123` | 首次初始化超级管理员 `admin` 的默认密码。 |
+| `SUNLOG_TOKEN_SECRET` | *（自动持久化生成）* | 多副本部署建议显式指定固定 HMAC-SHA256 签名密钥。 |
+| `SUNLOG_REQUIRE_API_KEY` | `false` | 生产环境建议设为 `true`，拒绝无 `X-SunLog-Key` 的匿名上报。 |
+| `SUNLOG_CORS_ORIGINS` | *（空）* | 允许浏览器前端 SDK 跨域上报的 Origin 列表（逗号分隔）。 |
+| `SUNLOG_TRUSTED_PROXIES` | *（空）* | 反向代理可信 IP / CIDR 列表，用于准确识别 `X-Forwarded-For` 与 HTTPS Cookie。 |
+| `SUNLOG_ALLOW_PRIVATE_WEBHOOKS` | `false` | 默认拦截内网/回环/IPv6 映射地址防 SSRF；如需向内网机器人推送再设为 `true`。 |
+| `SUNLOG_SOURCEMAP_DIR` | `data/sourcemaps` | 前端 SourceMap `.map` 文件持久化存储目录。 |
+| `SUNLOG_DISABLE_AUTH` | `false` | 关闭鉴权开关——**仅限完全隔离的本地开发调试使用**。 |
 
 ---
 
@@ -168,15 +262,27 @@ dotnet run --project src/SunLog.Server
 | **服务端进程常驻内存（Working Set）** | **84.3 MB** |
 | **单万条事件 + FTS5 索引磁盘占用** | **7.80 MB** |
 
-> 若业务量级突破千万/亿级，只需配置环境变量 `SUNLOG_EVENT_PROVIDER=clickhouse` 或 `doris` 即可平滑切换至列式 OLAP 数仓。
+> 业务量级突破千万/亿级时，只需设置 `SUNLOG_EVENT_PROVIDER=clickhouse` 或 `doris` 即可平滑切换至列式 OLAP 数仓。
 
 ---
 
-## 🔒 生产安全基线与前端 SourceMap 源码还原
+## 🛠️ 本地源码构建与测试
 
-- **默认启用的用户认证与 RBAC 鉴权**：首次启动自动创建超级管理员 `admin`（默认密码 `admin123`，可通过环境变量 `SUNLOG_ADMIN_PASSWORD` 覆盖，并配置 `SUNLOG_TOKEN_SECRET` 固定签名密钥）；支持管理员后台统一创建成员账号、分配角色（超级管理员 / 研发成员 / 只读成员）及细粒度项目访问权限，严格保护所有 `/api/*` 与 `/mcp` 接口（仅本地隔离测试可按需设置 `SUNLOG_DISABLE_AUTH=true`）。
-- **强制 API Key 与限流保护**：配置 `SUNLOG_REQUIRE_API_KEY=true` 禁止匿名上报；内置按 Key / IP 维度的摄取限流与载荷上限保护（超限返回 `429` / `413`），畸形 JSON 返回规范 `400`。
-- **SourceMap v3 源码还原**：CI 构建后调用 `POST /api/v1/sourcemaps?release=1.0.0&fileName=app.js.map` 上传 `.map`，前端压缩报错自动还原至原始 `.vue`/`.ts` 文件路径、精准行号与上下文代码片段。
+环境要求：**.NET 10 SDK** 与 **Node.js 20+**。
+
+```bash
+# 1. 构建前端 Vue 3 控制台（输出至 src/SunLog.Server/wwwroot）
+cd web && npm install && npm run build && cd ..
+
+# 2. 构建前端浏览器 SDK
+cd sdks/web/sunlog-browser && npm install && npm run build && cd ../../..
+
+# 3. 运行全套单元测试、安全回归与端到端集成测试（78 项测试）
+dotnet test SunLog.sln -c Release
+
+# 4. 启动服务端（默认监听 http://localhost:5100）
+dotnet run --project src/SunLog.Server
+```
 
 ---
 

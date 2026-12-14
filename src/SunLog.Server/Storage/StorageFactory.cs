@@ -28,7 +28,7 @@ public static class StorageFactory
             : NormalizeProvider(options.EventProvider);
 
         // If user set Provider directly to an OLAP store (clickhouse / doris), pair with local SQLite metadata store
-        if (primary is "clickhouse" or "doris" && eventOverride is null)
+        if (primary is "clickhouse" or "doris" && (eventOverride is null || string.Equals(eventOverride, primary, StringComparison.OrdinalIgnoreCase)))
         {
             var metaSqlite = new SqliteSunLogStorage("Data Source=data/sunlog-meta.db;Cache=Shared");
             var olapConn = string.IsNullOrWhiteSpace(options.EventConnectionString)

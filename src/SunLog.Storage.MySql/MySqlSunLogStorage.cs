@@ -64,7 +64,8 @@ public sealed class MySqlSunLogStorage : DapperRelationalStore
         CREATE TABLE IF NOT EXISTS sunlog_stack_events (
             event_id VARCHAR(128) PRIMARY KEY,
             project_id VARCHAR(64) NOT NULL,
-            KEY idx_stack_events_project (project_id)
+            created_at_ms BIGINT NOT NULL DEFAULT 0,
+            KEY idx_stack_events_project (project_id, created_at_ms)
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
         CREATE TABLE IF NOT EXISTS sunlog_alert_rules (

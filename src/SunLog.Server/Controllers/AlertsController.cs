@@ -142,6 +142,7 @@ public sealed class AlertsController(
         if (existing.ProjectId != "*" && !CanAccessProject(existing.ProjectId)) return ForbiddenJson();
 
         await meta.DeleteAlertRuleAsync(id, ct);
+        await alertEngine.InvalidateRuleCooldownsAsync(id, ct);
         return NoContent();
     }
 

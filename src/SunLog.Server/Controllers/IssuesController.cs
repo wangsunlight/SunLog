@@ -30,14 +30,8 @@ public sealed class IssuesController(
         if (pageSize.HasValue && (pageSize.Value < 1 || pageSize.Value > 100))
             return BadRequest(new { error = "每页数量 pageSize 必须在 1~100 之间" });
 
-        IssueStatus? parsedStatus = null;
-        if (!string.IsNullOrWhiteSpace(status))
-        {
-            var trimmedStatus = status.Trim();
-            if (int.TryParse(trimmedStatus, out _) || !Enum.TryParse<IssueStatus>(trimmedStatus, true, out var st) || !Enum.IsDefined(st))
-                return BadRequest(new { error = $"无效的异常状态筛选参数 status: '{status}'" });
-            parsedStatus = st;
-        }
+        if (!TryParseOptionalEnum<IssueStatus>(status, out var parsedStatus))
+            return BadRequest(new { error = $"无效的异常状态筛选参数 status: '{status}'" });
 
         var (allowed, effectivePid, allowedSet) = ResolveProjectScope(projectId);
         if (!allowed) return ForbiddenJson();
@@ -88,7 +82,8 @@ public sealed class IssuesController(
             PageSize = 15
         }, ct);
 
-        sample ??= recent.Items.FirstOrDefault();
+        var symbolicatedRecent = recent.Items.Select(symbolicator.SymbolicateEvent).ToList();
+        sample ??= symbolicatedRecent.FirstOrDefault();
         if (sample is not null)
             sample = symbolicator.SymbolicateEvent(sample);
 
@@ -109,7 +104,7 @@ public sealed class IssuesController(
         {
             issue = stack,
             sampleEvent = sample,
-            recentEvents = recent.Items,
+            recentEvents = symbolicatedRecent,
             traceEvents
         });
     }

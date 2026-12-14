@@ -201,9 +201,45 @@ public sealed class AlertEngine
         }
     }
 
+    public async Task InvalidateRuleCooldownsAsync(string ruleId, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(ruleId)) return;
+        var prefix = $"{ruleId}:";
+        RemoveKeysByPredicate(k => k.StartsWith(prefix, StringComparison.OrdinalIgnoreCase));
+        try { await _metadataStore.DeleteSettingsByPrefixAsync($"alert_cd:{prefix}", ct); }
+        catch (Exception ex) { _logger.LogDebug(ex, "Failed to purge persisted cooldowns for rule {RuleId}", ruleId); }
+    }
+
+    public async Task InvalidateProjectCooldownsAsync(string projectId, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(projectId)) return;
+        var token = $":{projectId}:";
+        RemoveKeysByPredicate(k => k.Contains(token, StringComparison.OrdinalIgnoreCase));
+        // Project deletion in relational store also cleans matching alert_cd settings; clean any remaining in-memory entries.
+        await Task.CompletedTask;
+    }
+
+    private void RemoveKeysByPredicate(Func<string, bool> match)
+    {
+        foreach (var k in _spikeWindows.Keys)
+            if (match(k)) _spikeWindows.TryRemove(k, out _);
+
+        lock (_cooldownGate)
+        {
+            foreach (var k in _cooldownMemory.Keys)
+                if (match(k)) _cooldownMemory.TryRemove(k, out _);
+        }
+
+        foreach (var k in _persistedScopeCooldowns.Keys)
+            if (match(k)) _persistedScopeCooldowns.TryRemove(k, out _);
+    }
+
     private void MaybePruneMemory(DateTimeOffset now)
     {
-        if ((now - _lastPruneUtc).TotalMinutes < 10 && _spikeWindows.Count < MaxTrackedKeys && _cooldownMemory.Count < MaxTrackedKeys)
+        if ((now - _lastPruneUtc).TotalMinutes < 10
+            && _spikeWindows.Count < MaxTrackedKeys
+            && _cooldownMemory.Count < MaxTrackedKeys
+            && _persistedScopeCooldowns.Count < MaxTrackedKeys)
             return;
 
         _lastPruneUtc = now;
@@ -224,6 +260,12 @@ public sealed class AlertEngine
                 if (kvp.Value < expiry)
                     _cooldownMemory.TryRemove(kvp.Key, out _);
             }
+        }
+
+        foreach (var kvp in _persistedScopeCooldowns)
+        {
+            if (!kvp.Value.HasValue || kvp.Value.Value < expiry)
+                _persistedScopeCooldowns.TryRemove(kvp.Key, out _);
         }
     }
 

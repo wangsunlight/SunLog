@@ -16,15 +16,18 @@ public sealed class SunLogMcpHandler
     private readonly ISunLogMetadataStore _metadataStore;
     private readonly ISunLogEventStore _eventStore;
     private readonly SourceMapSymbolicator _symbolicator;
+    private readonly ILogger<SunLogMcpHandler>? _logger;
 
     public SunLogMcpHandler(
         ISunLogMetadataStore metadataStore,
         ISunLogEventStore eventStore,
-        SourceMapSymbolicator symbolicator)
+        SourceMapSymbolicator symbolicator,
+        ILogger<SunLogMcpHandler>? logger = null)
     {
         _metadataStore = metadataStore;
         _eventStore = eventStore;
         _symbolicator = symbolicator;
+        _logger = logger;
     }
 
     private static readonly string[] SupportedProtocolVersions = ["2025-03-26", "2024-11-05"];
@@ -34,14 +37,7 @@ public sealed class SunLogMcpHandler
         ArgumentNullException.ThrowIfNull(caller);
 
         if (request.ValueKind != JsonValueKind.Object)
-        {
-            return new
-            {
-                jsonrpc = "2.0",
-                id = (object?)null,
-                error = new { code = -32600, message = "Invalid Request: expected JSON-RPC object." }
-            };
-        }
+            return RpcError(null, -32600, "Invalid Request: expected JSON-RPC object.");
 
         var hasId = request.TryGetProperty("id", out var idEl) && idEl.ValueKind != JsonValueKind.Undefined;
         var id = hasId ? JsonNode.Parse(idEl.GetRawText()) : null;
@@ -55,14 +51,7 @@ public sealed class SunLogMcpHandler
             return null;
 
         if (string.IsNullOrWhiteSpace(method))
-        {
-            return new
-            {
-                jsonrpc = "2.0",
-                id,
-                error = new { code = -32600, message = "Invalid Request: missing method." }
-            };
-        }
+            return RpcError(id, -32600, "Invalid Request: missing method.");
 
         try
         {
@@ -75,74 +64,45 @@ public sealed class SunLogMcpHandler
                         ? requestedVersion
                         : SupportedProtocolVersions[0];
 
-                    return new
+                    return RpcOk(id, new
                     {
-                        jsonrpc = "2.0",
-                        id,
-                        result = new
-                        {
-                            protocolVersion = negotiatedVersion,
-                            capabilities = new { tools = new { listChanged = false } },
-                            serverInfo = new { name = "sunlog-mcp", version = "1.0.0" }
-                        }
-                    };
+                        protocolVersion = negotiatedVersion,
+                        capabilities = new { tools = new { listChanged = false } },
+                        serverInfo = new { name = "sunlog-mcp", version = "1.0.0" }
+                    });
                 }
                 case "ping":
-                    return new { jsonrpc = "2.0", id, result = new { } };
+                    return RpcOk(id, new { });
                 case "tools/list":
-                    return new { jsonrpc = "2.0", id, result = new { tools = GetToolDefinitions() } };
+                    return RpcOk(id, new { tools = GetToolDefinitions() });
                 case "tools/call":
                 {
                     if (!hasParams || paramsEl.ValueKind != JsonValueKind.Object)
-                    {
-                        return new
-                        {
-                            jsonrpc = "2.0",
-                            id,
-                            error = new { code = -32602, message = "Invalid params: expected object with 'name'." }
-                        };
-                    }
+                        return RpcError(id, -32602, "Invalid params: expected object with 'name'.");
 
-                    var toolResult = await ExecuteToolAsync(paramsEl, caller, ct);
-                    return new { jsonrpc = "2.0", id, result = toolResult };
+                    return RpcOk(id, await ExecuteToolAsync(paramsEl, caller, ct));
                 }
                 default:
-                    return new
-                    {
-                        jsonrpc = "2.0",
-                        id,
-                        error = new { code = -32601, message = $"Method not found: {method}" }
-                    };
+                    return RpcError(id, -32601, $"Method not found: {method}");
             }
         }
         catch (UnauthorizedAccessException ex)
         {
-            return new
-            {
-                jsonrpc = "2.0",
-                id,
-                error = new { code = -32003, message = ex.Message }
-            };
+            return RpcError(id, -32003, ex.Message);
         }
         catch (InvalidParamsException ex)
         {
-            return new
-            {
-                jsonrpc = "2.0",
-                id,
-                error = new { code = -32602, message = ex.Message }
-            };
+            return RpcError(id, -32602, ex.Message);
         }
         catch (Exception ex)
         {
-            return new
-            {
-                jsonrpc = "2.0",
-                id,
-                error = new { code = -32603, message = ex.Message }
-            };
+            _logger?.LogError(ex, "Unhandled exception while processing MCP method {Method}", method);
+            return RpcError(id, -32603, "Internal server error.");
         }
     }
+
+    private static object RpcOk(JsonNode? id, object result) => new { jsonrpc = "2.0", id, result };
+    private static object RpcError(JsonNode? id, int code, string message) => new { jsonrpc = "2.0", id, error = new { code, message } };
 
     private async Task<object> ExecuteToolAsync(JsonElement paramsEl, UserAccount caller, CancellationToken ct)
     {
@@ -231,8 +191,7 @@ public sealed class SunLogMcpHandler
 
     private async Task<object> HandleListIssuesAsync(JsonElement args, UserAccount caller, CancellationToken ct)
     {
-        var statusStr = GetStr(args, "status");
-        IssueStatus? status = Enum.TryParse<IssueStatus>(statusStr, true, out var st) ? st : null;
+        var status = ParseOptionalEnumStrict<IssueStatus>(GetStr(args, "status"), "status");
         var (effectiveProj, allowedIds) = ResolveScope(caller, GetStr(args, "projectId"));
         var limit = Math.Clamp(GetInt(args, "limit", 20), 1, 100);
 
@@ -308,8 +267,7 @@ public sealed class SunLogMcpHandler
 
     private async Task<object> HandleSearchLogsAsync(JsonElement args, UserAccount caller, CancellationToken ct)
     {
-        var levelStr = GetStr(args, "minLevel");
-        LogEventLevel? minLevel = Enum.TryParse<LogEventLevel>(levelStr, true, out var lv) ? lv : null;
+        var minLevel = ParseOptionalEnumStrict<LogEventLevel>(GetStr(args, "minLevel"), "minLevel");
         var (effectiveProj, allowedIds) = ResolveScope(caller, GetStr(args, "projectId"));
         var limit = Math.Clamp(GetInt(args, "limit", 25), 1, 100);
 
@@ -440,99 +398,56 @@ public sealed class SunLogMcpHandler
 
     private static object[] GetToolDefinitions() =>
     [
-        new
+        Tool("list_projects", "列出当前用户有权访问的 SunLog 项目列表（返回 projectId、名称与平台信息）", new { }),
+        Tool("list_issues", "列出 SunLog 中聚合的异常 Issue（支持按项目、状态、服务名或关键字筛选）", new
         {
-            name = "list_projects",
-            description = "列出当前用户有权访问的 SunLog 项目列表（返回 projectId、名称与平台信息）",
-            inputSchema = new
-            {
-                type = "object",
-                properties = new { }
-            }
-        },
-        new
+            projectId = new { type = "string" },
+            status = new { type = "string", @enum = new[] { "Open", "Fixed", "Ignored", "Regressed" } },
+            serviceName = new { type = "string" },
+            search = new { type = "string" },
+            limit = new { type = "integer", @default = 20 }
+        }),
+        Tool("get_issue_detail", "获取指定 Issue 的完整堆栈（含 SourceMap 源码还原）、HTTP 上下文、用户行为面包屑与关联 Trace 时间线", new
         {
-            name = "list_issues",
-            description = "列出 SunLog 中聚合的异常 Issue（支持按项目、状态、服务名或关键字筛选）",
-            inputSchema = new
-            {
-                type = "object",
-                properties = new
-                {
-                    projectId = new { type = "string" },
-                    status = new { type = "string", @enum = new[] { "Open", "Fixed", "Ignored", "Regressed" } },
-                    serviceName = new { type = "string" },
-                    search = new { type = "string" },
-                    limit = new { type = "integer", @default = 20 }
-                }
-            }
-        },
-        new
+            issueId = new { type = "string" },
+            projectId = new { type = "string" }
+        }, ["issueId"]),
+        Tool("search_logs", "按全文关键词、项目、服务名、TraceId 与日志级别检索 SunLog 日志", new
         {
-            name = "get_issue_detail",
-            description = "获取指定 Issue 的完整堆栈（含 SourceMap 源码还原）、HTTP 上下文、用户行为面包屑与关联 Trace 时间线",
-            inputSchema = new
-            {
-                type = "object",
-                required = new[] { "issueId" },
-                properties = new
-                {
-                    issueId = new { type = "string" },
-                    projectId = new { type = "string" }
-                }
-            }
-        },
-        new
+            projectId = new { type = "string" },
+            search = new { type = "string" },
+            serviceName = new { type = "string" },
+            traceId = new { type = "string" },
+            minLevel = new { type = "string", @enum = new[] { "Trace", "Debug", "Info", "Warning", "Error", "Fatal" } },
+            limit = new { type = "integer", @default = 25 }
+        }),
+        Tool("get_trace_timeline", "按 TraceId（可选 projectId 隔离）获取跨前端与微服务的完整时间线关联日志", new
         {
-            name = "search_logs",
-            description = "按全文关键词、项目、服务名、TraceId 与日志级别检索 SunLog 日志",
-            inputSchema = new
-            {
-                type = "object",
-                properties = new
-                {
-                    projectId = new { type = "string" },
-                    search = new { type = "string" },
-                    serviceName = new { type = "string" },
-                    traceId = new { type = "string" },
-                    minLevel = new { type = "string", @enum = new[] { "Trace", "Debug", "Info", "Warning", "Error", "Fatal" } },
-                    limit = new { type = "integer", @default = 25 }
-                }
-            }
-        },
-        new
+            traceId = new { type = "string" },
+            projectId = new { type = "string" }
+        }, ["traceId"]),
+        Tool("resolve_issue", "更新异常 Issue 的生命周期状态（Fixed / Ignored / Open），支持标记修复版本号以自动检测回归", new
         {
-            name = "get_trace_timeline",
-            description = "按 TraceId（可选 projectId 隔离）获取跨前端与微服务的完整时间线关联日志",
-            inputSchema = new
-            {
-                type = "object",
-                required = new[] { "traceId" },
-                properties = new
-                {
-                    traceId = new { type = "string" },
-                    projectId = new { type = "string" }
-                }
-            }
-        },
-        new
-        {
-            name = "resolve_issue",
-            description = "更新异常 Issue 的生命周期状态（Fixed / Ignored / Open），支持标记修复版本号以自动检测回归",
-            inputSchema = new
-            {
-                type = "object",
-                required = new[] { "issueId" },
-                properties = new
-                {
-                    issueId = new { type = "string" },
-                    projectId = new { type = "string" },
-                    status = new { type = "string", @enum = new[] { "Open", "Fixed", "Ignored" } },
-                    fixedInRelease = new { type = "string" }
-                }
-            }
-        }
+            issueId = new { type = "string" },
+            projectId = new { type = "string" },
+            status = new { type = "string", @enum = new[] { "Open", "Fixed", "Ignored" } },
+            fixedInRelease = new { type = "string" }
+        }, ["issueId"])
     ];
+
+    private static object Tool(string name, string description, object properties, string[]? required = null)
+        => required is null
+            ? new { name, description, inputSchema = new { type = "object", properties } }
+            : new { name, description, inputSchema = new { type = "object", required, properties } };
+
+    private static TEnum? ParseOptionalEnumStrict<TEnum>(string? raw, string paramName) where TEnum : struct, Enum
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return null;
+        var trimmed = raw.Trim();
+        if (int.TryParse(trimmed, out _) || !Enum.TryParse<TEnum>(trimmed, true, out var parsed) || !Enum.IsDefined(parsed))
+            throw new ArgumentException($"Invalid {paramName} value '{raw}'. Allowed values: {string.Join(", ", Enum.GetNames<TEnum>())}.");
+        return parsed;
+    }
 
     private static string? GetStr(JsonElement el, string prop)
         => el.ValueKind == JsonValueKind.Object && el.TryGetProperty(prop, out var v) && v.ValueKind == JsonValueKind.String
@@ -540,9 +455,15 @@ public sealed class SunLogMcpHandler
             : null;
 
     private static int GetInt(JsonElement el, string prop, int fallback)
-        => el.ValueKind == JsonValueKind.Object && el.TryGetProperty(prop, out var v) && v.TryGetInt32(out var i)
-            ? i
-            : fallback;
+    {
+        if (el.ValueKind != JsonValueKind.Object || !el.TryGetProperty(prop, out var v))
+            return fallback;
+        if (v.ValueKind == JsonValueKind.Number && v.TryGetInt32(out var i))
+            return i;
+        if (v.ValueKind == JsonValueKind.String && int.TryParse(v.GetString()?.Trim(), out var parsed))
+            return parsed;
+        return fallback;
+    }
 
     private sealed class InvalidParamsException(string message) : Exception(message);
 }

@@ -18,6 +18,7 @@ namespace SunLog.Pipeline;
 public sealed class SunLogIngestionPipeline : BackgroundService
 {
     private const int RecentDedupCapacity = 50_000;
+    private const int MaxPartialWalRetries = 3;
 
     private readonly ISunLogMetadataStore _metadataStore;
     private readonly ISunLogEventStore _eventStore;
@@ -26,6 +27,7 @@ public sealed class SunLogIngestionPipeline : BackgroundService
     private readonly PiiScrubber _piiScrubber;
     private readonly LiveTailHub _liveTailHub;
     private readonly AlertEngine _alertEngine;
+    private readonly SourceMapSymbolicator? _symbolicator;
     private readonly DiskWalBuffer _wal;
     private readonly ILogger<SunLogIngestionPipeline> _logger;
     private readonly ConcurrentQueue<LogEvent> _queue = new();
@@ -39,6 +41,8 @@ public sealed class SunLogIngestionPipeline : BackgroundService
     private readonly ConcurrentDictionary<string, byte> _pendingStackEventIds = new(StringComparer.Ordinal);
     // Tracks deleted projects so buffered/queued/WAL events are discarded instead of resurrecting zombie data
     private readonly ConcurrentDictionary<string, byte> _deletedProjects = new(StringComparer.OrdinalIgnoreCase);
+    // Tracks repeated partial-failure retries per WAL segment to quarantine permanent poison rows without infinite replay
+    private readonly ConcurrentDictionary<string, int> _walPartialRetryCounts = new(StringComparer.OrdinalIgnoreCase);
     private readonly SemaphoreSlim _scopeLock = new(1, 1);
     private string? _storageScopeTag;
 
@@ -62,7 +66,8 @@ public sealed class SunLogIngestionPipeline : BackgroundService
         PiiScrubber piiScrubber,
         LiveTailHub liveTailHub,
         AlertEngine alertEngine,
-        ILogger<SunLogIngestionPipeline> logger)
+        ILogger<SunLogIngestionPipeline> logger,
+        SourceMapSymbolicator? symbolicator = null)
     {
         _metadataStore = metadataStore;
         _eventStore = eventStore;
@@ -71,6 +76,7 @@ public sealed class SunLogIngestionPipeline : BackgroundService
         _piiScrubber = piiScrubber;
         _liveTailHub = liveTailHub;
         _alertEngine = alertEngine;
+        _symbolicator = symbolicator;
         _logger = logger;
         _wal = new DiskWalBuffer(options.WalDirectory, options.EnableDiskWal);
     }
@@ -180,8 +186,9 @@ public sealed class SunLogIngestionPipeline : BackgroundService
             var metaScope = await _metadataStore.GetSettingAsync("wal_storage_scope_id", ct);
             if (string.IsNullOrWhiteSpace(metaScope))
             {
-                metaScope = Guid.NewGuid().ToString("N")[..16];
-                await _metadataStore.SetSettingAsync("wal_storage_scope_id", metaScope, ct);
+                var generated = Guid.NewGuid().ToString("N")[..16];
+                await _metadataStore.TrySetSettingIfAbsentAsync("wal_storage_scope_id", generated, ct);
+                metaScope = await _metadataStore.GetSettingAsync("wal_storage_scope_id", ct) ?? generated;
             }
 
             var composite = $"{metaScope}:{_metadataStore.ProviderName}:{_eventStore.ProviderName}";
@@ -202,35 +209,63 @@ public sealed class SunLogIngestionPipeline : BackgroundService
 
     public async Task<int> ReplayPendingWalAsync(CancellationToken ct = default)
     {
-        var totalReplayed = 0;
-        var scopeTag = await ResolveStorageScopeTagAsync(ct);
-        var pending = await _wal.ReadPendingSegmentsAsync(scopeTag, ct);
-        foreach (var (path, events) in pending)
+        await _flushLock.WaitAsync(ct);
+        try
         {
-            try
+            var totalReplayed = 0;
+            var scopeTag = await ResolveStorageScopeTagAsync(ct);
+            var pending = await _wal.ReadPendingSegmentsAsync(scopeTag, ct);
+            foreach (var (path, events) in pending)
             {
-                var (prepared, stackUpdates) = PrepareEventsFaultTolerantly(events, alreadyScrubbed: false, skipMemoryDedup: true);
-                var (committed, _, hasFailures) = await CommitPreparedBatchIdempotentlyAsync(prepared, stackUpdates, ct);
-                totalReplayed += committed;
-                if (committed > 0)
-                    Interlocked.Add(ref _totalIngested, committed);
+                try
+                {
+                    var (prepared, stackUpdates) = PrepareEventsFaultTolerantly(events, alreadyScrubbed: false, skipMemoryDedup: true);
+                    var (committed, failedEventCount, hasFailures) = await CommitPreparedBatchIdempotentlyAsync(prepared, stackUpdates, ct);
+                    totalReplayed += committed;
+                    if (committed > 0)
+                        Interlocked.Add(ref _totalIngested, committed);
 
-                if (!hasFailures)
-                {
-                    _wal.CommitSegment(path);
-                    _logger.LogInformation("Replayed {Count}/{Total} events (with issue stacks) from WAL segment {Path}", committed, events.Count, Path.GetFileName(path));
+                    if (!hasFailures)
+                    {
+                        _walPartialRetryCounts.TryRemove(path, out _);
+                        _wal.CommitSegment(path);
+                        _logger.LogInformation("Replayed {Count}/{Total} events (with issue stacks) from WAL segment {Path}", committed, events.Count, Path.GetFileName(path));
+                    }
+                    else if (failedEventCount > 0 && failedEventCount < prepared.Count)
+                    {
+                        // DB is healthy (other events succeeded), so persistent partial failures indicate poison rows.
+                        var attempts = _walPartialRetryCounts.AddOrUpdate(path, 1, (_, c) => c + 1);
+                        if (attempts >= MaxPartialWalRetries)
+                        {
+                            _walPartialRetryCounts.TryRemove(path, out _);
+                            Interlocked.Add(ref _totalPoisonQuarantined, failedEventCount);
+                            _wal.CommitSegment(path);
+                            _logger.LogError(
+                                "Quarantined {Failed} unrecoverable poison event(s) in WAL segment {Path} after {Attempts} partial retries",
+                                failedEventCount, Path.GetFileName(path), attempts);
+                        }
+                        else
+                        {
+                            _logger.LogWarning("Partial replay ({Count}/{Total}, retry {Attempt}/{Max}) for WAL segment {Path}; retaining segment", committed, events.Count, attempts, MaxPartialWalRetries, Path.GetFileName(path));
+                        }
+                    }
+                    else
+                    {
+                        _logger.LogWarning("Partial replay ({Count}/{Total}) for WAL segment {Path}; retaining segment for retry", committed, events.Count, Path.GetFileName(path));
+                    }
                 }
-                else
+                catch (Exception ex)
                 {
-                    _logger.LogWarning("Partial replay ({Count}/{Total}) for WAL segment {Path}; retaining segment for retry", committed, events.Count, Path.GetFileName(path));
+                    // Full storage outage: never count toward poison quarantine; retain WAL indefinitely until DB recovers
+                    _logger.LogWarning(ex, "Failed to replay WAL segment {Path}; keeping segment for retry", path);
                 }
             }
-            catch (Exception ex)
-            {
-                _logger.LogWarning(ex, "Failed to replay WAL segment {Path}; keeping segment for retry", path);
-            }
+            return totalReplayed;
         }
-        return totalReplayed;
+        finally
+        {
+            _flushLock.Release();
+        }
     }
 
     /// <summary>
@@ -249,6 +284,7 @@ public sealed class SunLogIngestionPipeline : BackgroundService
                 var days = Math.Clamp(project.RetentionDays, 1, 3650);
                 var cutoff = now.AddDays(-days);
                 var deleted = await _eventStore.PurgeOlderThanAsync(cutoff, project.Id, ct);
+                await _metadataStore.PurgeStackEventsOlderThanAsync(cutoff, project.Id, ct);
                 totalDeleted += deleted;
                 if (deleted > 0)
                     _logger.LogInformation("Purged {Deleted} expired events for project {ProjectId} (retention={Days}d)", deleted, project.Id, days);
@@ -303,7 +339,8 @@ public sealed class SunLogIngestionPipeline : BackgroundService
             catch (Exception ex)
             {
                 _logger.LogError(ex, "Error in SunLog ingestion pipeline loop");
-                await Task.Delay(400, stoppingToken);
+                try { await Task.Delay(400, stoppingToken); }
+                catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
             }
         }
 
@@ -444,11 +481,27 @@ public sealed class SunLogIngestionPipeline : BackgroundService
 
     private (LogEvent Enriched, StackOccurrenceUpdate Update) BuildStackUpdate(LogEvent ev)
     {
-        var fp = _fingerprintEngine.Compute(ev);
-        var enriched = ev with
+        var candidate = ev;
+        if (_symbolicator is not null)
         {
-            StackHash = string.IsNullOrWhiteSpace(ev.StackHash) ? fp.StackHash : ev.StackHash,
-            StackFrames = ev.StackFrames.Count > 0 ? ev.StackFrames : fp.ParsedFrames
+            var frames = candidate.StackFrames.Count > 0
+                ? candidate.StackFrames
+                : StackFingerprintEngine.ParseStackTrace(candidate.StackTrace);
+            if (frames.Count > 0)
+            {
+                var withFrames = candidate with { StackFrames = frames };
+                var symbolicated = _symbolicator.SymbolicateEvent(withFrames);
+                candidate = !ReferenceEquals(symbolicated, withFrames) && _options.EnablePiiScrubbing
+                    ? _piiScrubber.Scrub(symbolicated)
+                    : symbolicated;
+            }
+        }
+
+        var fp = _fingerprintEngine.Compute(candidate);
+        var enriched = candidate with
+        {
+            StackHash = string.IsNullOrWhiteSpace(candidate.StackHash) ? fp.StackHash : candidate.StackHash,
+            StackFrames = candidate.StackFrames.Count > 0 ? candidate.StackFrames : fp.ParsedFrames
         };
 
         var upd = new StackOccurrenceUpdate(

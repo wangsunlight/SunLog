@@ -43,38 +43,6 @@ public static class AlertWebhookGuard
         return (true, null);
     }
 
-    public static async Task<(bool IsValid, string? Error)> ValidateUrlWithDnsAsync(
-        string? rawUrl,
-        bool allowPrivateHosts = false,
-        CancellationToken ct = default)
-    {
-        var (ok, err) = ValidateUrlFormat(rawUrl, allowPrivateHosts);
-        if (!ok || allowPrivateHosts) return (ok, err);
-
-        var uri = new Uri(rawUrl!.Trim());
-        if (IPAddress.TryParse(uri.Host, out _))
-            return (true, null);
-
-        try
-        {
-            var addrs = await Dns.GetHostAddressesAsync(uri.Host, ct);
-            if (addrs.Length == 0)
-                return (false, "Webhook 目标域名无法解析");
-
-            foreach (var ip in addrs)
-            {
-                if (IsPrivateOrReserved(ip))
-                    return (false, "出于 SSRF 安全防护，目标域名解析到了受保护的内网或保留 IP 地址");
-            }
-            return (true, null);
-        }
-        catch (SocketException)
-        {
-            // DNS resolution failure will also be prevented at connect time
-            return (false, "Webhook 目标域名 DNS 解析失败");
-        }
-    }
-
     public static HttpClient CreateHardenedHttpClient(bool allowPrivateHosts = false, TimeSpan? timeout = null)
     {
         var handler = new SocketsHttpHandler
@@ -167,6 +135,27 @@ public static class AlertWebhookGuard
                 return true;
             var b = address.GetAddressBytes();
             if ((b[0] & 0xFE) == 0xFC) return true; // fc00::/7 Unique Local Address (ULA)
+            if (b[0] == 0x01 && b[1] == 0x00 && b[2] == 0 && b[3] == 0 && b[4] == 0 && b[5] == 0 && b[6] == 0 && b[7] == 0)
+                return true; // 100::/64 discard prefix
+            if (b[0] == 0x20 && b[1] == 0x01 && b[2] == 0x0d && b[3] == 0xb8)
+                return true; // 2001:db8::/32 documentation
+            if (b[0] == 0x00 && b[1] == 0x64 && b[2] == 0xff && b[3] == 0x9b && b[4] == 0x00 && b[5] == 0x01)
+                return true; // 64:ff9b:1::/48 local-use NAT64 (RFC 8215)
+
+            // Transition / IPv4-embedding IPv6 prefixes: validate embedded IPv4 address recursively
+            // - 64:ff9b::/96 (NAT64 well-known, RFC 6052)
+            // - ::/96 (deprecated IPv4-compatible)
+            // - ::ffff:0:0:0/96 (IPv4-translated, RFC 2765)
+            var isNat64 = b[0] == 0x00 && b[1] == 0x64 && b[2] == 0xff && b[3] == 0x9b && b[4..12].All(x => x == 0);
+            var isIpv4Compat = b[0..12].All(x => x == 0);
+            var isIpv4Translated = b[0..8].All(x => x == 0) && b[8] == 0xff && b[9] == 0xff && b[10] == 0 && b[11] == 0;
+            if (isNat64 || isIpv4Compat || isIpv4Translated)
+                return IsPrivateOrReserved(new IPAddress(b[12..16]));
+
+            // - 2002::/16 (6to4, RFC 3056 — embeds IPv4 in bytes 2..5)
+            if (b[0] == 0x20 && b[1] == 0x02)
+                return IsPrivateOrReserved(new IPAddress(b[2..6]));
+
             return false;
         }
 

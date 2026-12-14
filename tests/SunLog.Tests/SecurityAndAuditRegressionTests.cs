@@ -26,35 +26,11 @@ namespace SunLog.Tests;
 /// </summary>
 public sealed class SecurityAndAuditRegressionTests
 {
-    private static WebApplicationFactory<Program> CreateFactory(
-        string tempDir,
-        Dictionary<string, string>? extraSettings = null)
-    {
-        Directory.CreateDirectory(tempDir);
-        return new WebApplicationFactory<Program>().WithWebHostBuilder(b =>
-        {
-            b.UseEnvironment("Testing");
-            b.UseSetting("SunLog:Storage:Provider", "sqlite");
-            b.UseSetting("SunLog:Storage:ConnectionString", $"Data Source={Path.Combine(tempDir, "audit.db")};Cache=Shared");
-            b.UseSetting("SunLog:Pipeline:WalDirectory", Path.Combine(tempDir, "wal"));
-            b.UseSetting("SunLog:Security:SourceMapDirectory", Path.Combine(tempDir, "sourcemaps"));
-            if (extraSettings is not null)
-            {
-                foreach (var kv in extraSettings)
-                    b.UseSetting(kv.Key, kv.Value);
-            }
-        });
-    }
+    private static WebApplicationFactory<Program> CreateFactory(string tempDir, Dictionary<string, string>? extraSettings = null)
+        => TestHarness.CreateFactory(tempDir, "audit.db", extraSettings);
 
-    private static async Task<(string Token, UserProfile User)> LoginAsync(HttpClient client, string username, string password)
-    {
-        var resp = await client.PostAsJsonAsync("/api/auth/login", new { username, password });
-        Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
-        using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
-        var token = doc.RootElement.GetProperty("token").GetString()!;
-        var user = JsonSerializer.Deserialize<UserProfile>(doc.RootElement.GetProperty("user").GetRawText(), SunLogJson.Default)!;
-        return (token, user);
-    }
+    private static Task<(string Token, UserProfile User)> LoginAsync(HttpClient client, string username, string password)
+        => TestHarness.LoginAsync(client, username, password);
 
     [Fact]
     public async Task TrailingSlashMcpPath_CannotBypassAuthMiddleware()
@@ -253,12 +229,7 @@ public sealed class SecurityAndAuditRegressionTests
 
             var flakyStore = new ToggleableFailingEventStore(realStore) { FailWrites = true };
             using var httpClient = new HttpClient();
-            var alertEngine = new AlertEngine(realStore, httpClient, NullLogger<AlertEngine>.Instance);
-            var pipeline = new SunLogIngestionPipeline(
-                realStore, flakyStore,
-                new SunLogPipelineOptions { EnableDiskWal = true, WalDirectory = walDir },
-                new StackFingerprintEngine(), new PiiScrubber(), new LiveTailHub(),
-                alertEngine, NullLogger<SunLogIngestionPipeline>.Instance);
+            var pipeline = TestHarness.CreatePipeline(realStore, flakyStore, walDir, httpClient);
 
             pipeline.EnqueueBatch(
             [
@@ -840,23 +811,12 @@ public sealed class SecurityAndAuditRegressionTests
         }
     }
 
-    private sealed class ToggleableFailingEventStore(ISunLogEventStore inner) : ISunLogEventStore
+    private sealed class ToggleableFailingEventStore(ISunLogEventStore inner) : DelegatingEventStore(inner)
     {
         public bool FailWrites { get; set; }
-        public string ProviderName => inner.ProviderName;
-        public Task InitializeAsync(CancellationToken ct = default) => inner.InitializeAsync(ct);
-
-        public Task WriteBatchAsync(IReadOnlyList<LogEvent> events, CancellationToken ct = default)
-            => FailWrites ? throw new IOException("Simulated database outage") : inner.WriteBatchAsync(events, ct);
-
-        public Task<HashSet<string>> WriteBatchIdempotentAsync(IReadOnlyList<LogEvent> events, CancellationToken ct = default)
-            => FailWrites ? throw new IOException("Simulated database outage") : inner.WriteBatchIdempotentAsync(events, ct);
-
-        public Task<PagedResult<LogEvent>> QueryEventsAsync(EventQuery query, CancellationToken ct = default) => inner.QueryEventsAsync(query, ct);
-        public Task<LogEvent?> GetEventAsync(string eventId, CancellationToken ct = default) => inner.GetEventAsync(eventId, ct);
-        public Task<List<HistogramBucket>> GetHistogramAsync(HistogramQuery query, CancellationToken ct = default) => inner.GetHistogramAsync(query, ct);
-        public Task<(long Total24h, long Errors24h, long Users24h)> GetRecentMetricsAsync(string? projectId, int hours = 24, CancellationToken ct = default) => inner.GetRecentMetricsAsync(projectId, hours, ct);
-        public Task<(long Total24h, long Errors24h, long Users24h)> GetRecentMetricsForProjectsAsync(IReadOnlyCollection<string> projectIds, int hours = 24, CancellationToken ct = default) => inner.GetRecentMetricsForProjectsAsync(projectIds, hours, ct);
-        public Task<long> PurgeOlderThanAsync(DateTimeOffset cutoffUtc, string? projectId = null, CancellationToken ct = default) => inner.PurgeOlderThanAsync(cutoffUtc, projectId, ct);
+        public override Task WriteBatchAsync(IReadOnlyList<LogEvent> events, CancellationToken ct = default)
+            => FailWrites ? throw new IOException("Simulated database outage") : base.WriteBatchAsync(events, ct);
+        public override Task<HashSet<string>> WriteBatchIdempotentAsync(IReadOnlyList<LogEvent> events, CancellationToken ct = default)
+            => FailWrites ? throw new IOException("Simulated database outage") : base.WriteBatchIdempotentAsync(events, ct);
     }
 }

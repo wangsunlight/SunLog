@@ -67,12 +67,7 @@ public sealed class ReliabilityAndIsolationTests
             await File.WriteAllTextAsync(walFile, content, Encoding.UTF8);
 
             using var httpClient = new HttpClient();
-            var alertEngine = new AlertEngine(store, httpClient, NullLogger<AlertEngine>.Instance);
-            var pipeline = new SunLogIngestionPipeline(
-                store, store,
-                new SunLogPipelineOptions { EnableDiskWal = true, WalDirectory = walDir },
-                new StackFingerprintEngine(), new PiiScrubber(), new LiveTailHub(),
-                alertEngine, NullLogger<SunLogIngestionPipeline>.Instance);
+            var pipeline = TestHarness.CreatePipeline(store, store, walDir, httpClient);
 
             var replayed = await pipeline.ReplayPendingWalAsync();
             Assert.Equal(2, replayed);
@@ -106,12 +101,7 @@ public sealed class ReliabilityAndIsolationTests
             await store.InitializeAsync();
 
             using var httpClient = new HttpClient();
-            var alertEngine = new AlertEngine(store, httpClient, NullLogger<AlertEngine>.Instance);
-            var pipeline = new SunLogIngestionPipeline(
-                store, store,
-                new SunLogPipelineOptions { EnableDiskWal = false },
-                new StackFingerprintEngine(), new PiiScrubber(), new LiveTailHub(),
-                alertEngine, NullLogger<SunLogIngestionPipeline>.Instance);
+            var pipeline = TestHarness.CreatePipeline(store, store, dir, httpClient, enableWal: false);
 
             var duplicateEvent = new LogEvent
             {
@@ -223,12 +213,7 @@ public sealed class ReliabilityAndIsolationTests
             ]);
 
             using var httpClient = new HttpClient();
-            var alertEngine = new AlertEngine(store, httpClient, NullLogger<AlertEngine>.Instance);
-            var pipeline = new SunLogIngestionPipeline(
-                store, store,
-                new SunLogPipelineOptions { EnableDiskWal = false },
-                new StackFingerprintEngine(), new PiiScrubber(), new LiveTailHub(),
-                alertEngine, NullLogger<SunLogIngestionPipeline>.Instance);
+            var pipeline = TestHarness.CreatePipeline(store, store, dir, httpClient, enableWal: false);
 
             var deleted = await pipeline.RunRetentionPurgeNowAsync();
             Assert.Equal(1, deleted);
@@ -248,23 +233,13 @@ public sealed class ReliabilityAndIsolationTests
     public async Task ProjectIsolation_PartialBatchTolerance_And_PersistedKeyRotation_WorkEndToEnd()
     {
         var tempDir = Path.Combine(Path.GetTempPath(), $"sunlog-iso-{Guid.NewGuid():N}");
-        Directory.CreateDirectory(tempDir);
-
-        await using var factory = new WebApplicationFactory<Program>().WithWebHostBuilder(b =>
-        {
-            b.UseEnvironment("Testing");
-            b.UseSetting("SunLog:Storage:Provider", "sqlite");
-            b.UseSetting("SunLog:Storage:ConnectionString", $"Data Source={Path.Combine(tempDir, "iso.db")};Cache=Shared");
-            b.UseSetting("SunLog:Pipeline:WalDirectory", Path.Combine(tempDir, "wal"));
-        });
+        await using var factory = TestHarness.CreateFactory(tempDir, "iso.db");
 
         try
         {
             using var http = factory.CreateClient();
-            var loginResp = await http.PostAsJsonAsync("/api/auth/login", new { username = "admin", password = "admin123" });
-            Assert.Equal(HttpStatusCode.OK, loginResp.StatusCode);
-            var loginJson = JsonDocument.Parse(await loginResp.Content.ReadAsStringAsync());
-            http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", loginJson.RootElement.GetProperty("token").GetString());
+            var (adminToken, _) = await TestHarness.LoginAsync(http, "admin", "admin123");
+            http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", adminToken);
 
             // Create two isolated projects
             var pA = await (await http.PostAsJsonAsync("/api/projects", new { name = "ProjA", platform = "dotnet", retentionDays = 30 }))

@@ -314,48 +314,53 @@ public sealed class SunLogClient : IAsyncDisposable, IDisposable
         }
 
         var retries = Math.Clamp(maxRetriesOverride ?? _options.MaxRetries, 0, 5);
-        for (var attempt = 0; attempt <= retries; attempt++)
+        var sent = false;
+        try
         {
-            try
+            for (var attempt = 0; attempt <= retries; attempt++)
             {
-                using var req = new HttpRequestMessage(HttpMethod.Post, _ingestUri);
-                if (!string.IsNullOrWhiteSpace(_options.ApiKey))
-                    req.Headers.TryAddWithoutValidation("X-SunLog-Key", _options.ApiKey);
-
-                var content = new ByteArrayContent(bodyBytes);
-                content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
-                if (isGzip)
-                    content.Headers.ContentEncoding.Add("gzip");
-                req.Content = content;
-
-                using var resp = await _httpClient.SendAsync(req, ct);
-                if (resp.IsSuccessStatusCode)
+                try
                 {
-                    // A 2xx alone does not tell us how many events entered the server queue.
-                    // Never replay a successful POST based on aggregate or missing receipt counts.
-                    await RecordAdmissionAsync(resp.Content, validCount);
-                    Interlocked.Add(ref _sentCount, validCount);
-                    return;
+                    using var req = new HttpRequestMessage(HttpMethod.Post, _ingestUri);
+                    if (!string.IsNullOrWhiteSpace(_options.ApiKey))
+                        req.Headers.TryAddWithoutValidation("X-SunLog-Key", _options.ApiKey);
+
+                    var content = new ByteArrayContent(bodyBytes);
+                    content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
+                    if (isGzip)
+                        content.Headers.ContentEncoding.Add("gzip");
+                    req.Content = content;
+
+                    using var resp = await _httpClient.SendAsync(req, ct);
+                    if (resp.IsSuccessStatusCode)
+                    {
+                        // A 2xx alone does not tell us how many events entered the server queue.
+                        // Never replay a successful POST based on aggregate or missing receipt counts.
+                        await RecordAdmissionAsync(resp.Content, validCount);
+                        Interlocked.Add(ref _sentCount, validCount);
+                        sent = true;
+                        return;
+                    }
+
+                    // Do not retry non-transient 4xx client errors (except 408 Request Timeout & 429 Too Many Requests)
+                    var code = (int)resp.StatusCode;
+                    if (code >= 400 && code < 500 && code != 408 && code != 429)
+                        return;
+                }
+                catch when (!ct.IsCancellationRequested)
+                {
+                    // Retry with exponential backoff
                 }
 
-                // Do not retry non-transient 4xx client errors (except 408 Request Timeout & 429 Too Many Requests)
-                var code = (int)resp.StatusCode;
-                if (code >= 400 && code < 500 && code != 408 && code != 429)
-                {
-                    Interlocked.Add(ref _droppedCount, validCount);
-                    return;
-                }
+                if (attempt < retries)
+                    await Task.Delay(TimeSpan.FromMilliseconds(150 * (attempt + 1) * (attempt + 1)), ct);
             }
-            catch when (!ct.IsCancellationRequested)
-            {
-                // Retry with exponential backoff
-            }
-
-            if (attempt < retries)
-                await Task.Delay(TimeSpan.FromMilliseconds(150 * (attempt + 1) * (attempt + 1)), ct);
         }
-
-        Interlocked.Add(ref _droppedCount, validCount);
+        finally
+        {
+            if (!sent)
+                Interlocked.Add(ref _droppedCount, validCount);
+        }
     }
 
     private async Task RecordAdmissionAsync(HttpContent content, int sentCount)

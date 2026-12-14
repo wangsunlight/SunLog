@@ -21,20 +21,11 @@ public sealed class ServerAndSdkE2ETests : IAsyncLifetime
 
     public Task InitializeAsync()
     {
-        Directory.CreateDirectory(_tempDir);
-        var dbPath = Path.Combine(_tempDir, "e2e.db");
-        var walDir = Path.Combine(_tempDir, "wal");
-
-        _factory = new WebApplicationFactory<Program>().WithWebHostBuilder(builder =>
+        _factory = TestHarness.CreateFactory(_tempDir, "e2e.db", new Dictionary<string, string>
         {
-            builder.UseEnvironment("Testing");
-            builder.UseSetting("SunLog:Storage:Provider", "sqlite");
-            builder.UseSetting("SunLog:Storage:ConnectionString", $"Data Source={dbPath};Cache=Shared");
-            builder.UseSetting("SunLog:Pipeline:WalDirectory", walDir);
-            builder.UseSetting("SunLog:Pipeline:FlushIntervalMs", "100");
-            builder.UseSetting("SunLog:Security:DisableAuth", "true");
+            ["SunLog:Pipeline:FlushIntervalMs"] = "100",
+            ["SunLog:Security:DisableAuth"] = "true"
         });
-
         _http = _factory.CreateClient();
         return Task.CompletedTask;
     }

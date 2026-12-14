@@ -10,6 +10,7 @@ import {
   type McpTokenSummary,
   type UserProfile
 } from '@/api';
+import { toastError } from '@/lib/meta';
 import UiDialog from '@/components/ui/UiDialog.vue';
 import UiConfirmDialog from '@/components/ui/UiConfirmDialog.vue';
 import UiButton from '@/components/ui/UiButton.vue';
@@ -108,9 +109,7 @@ async function generateToken() {
     revealedToken.value = res.token;
     toast.success('个人 MCP 凭证已生成，请及时复制保存');
   } catch (err) {
-    if (!isUnauthorizedError(err)) {
-      toast.error(err instanceof Error ? err.message : '生成 MCP 凭证失败');
-    }
+    toastError(err, '生成 MCP 凭证失败');
   } finally {
     creating.value = false;
   }
@@ -142,9 +141,7 @@ async function executeConfirm() {
     }
     confirmState.open = false;
   } catch (err) {
-    if (!isUnauthorizedError(err)) {
-      toast.error(err instanceof Error ? err.message : '操作失败');
-    }
+    toastError(err, '操作失败');
   } finally {
     confirmState.working = false;
   }

@@ -343,13 +343,18 @@ export const api = {
     page?: number;
     pageSize?: number;
   }) => req<PagedResult<LogEvent>>(`/api/events${qs(params)}`),
+  getEventDetail: (id: string, projectId?: string) =>
+    req<LogEvent>(`/api/events/${encodeURIComponent(id)}${qs({ projectId })}`),
   getExportEventsUrl: (
     format: 'csv' | 'json',
     params: {
       projectId?: string;
       minLevel?: string;
+      level?: string;
       eventType?: string;
       serviceName?: string;
+      environment?: string;
+      stackHash?: string;
       traceId?: string;
       search?: string;
       fromUtc?: string;

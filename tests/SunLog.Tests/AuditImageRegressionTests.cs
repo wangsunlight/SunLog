@@ -26,25 +26,7 @@ namespace SunLog.Tests;
 public sealed class AuditImageRegressionTests
 {
     private static WebApplicationFactory<Program> CreateFactory(string tempDir, Action<IServiceCollection>? configureServices = null)
-    {
-        Directory.CreateDirectory(tempDir);
-        var dbPath = Path.Combine(tempDir, "audit-img.db");
-        var walDir = Path.Combine(tempDir, "wal");
-        var mapDir = Path.Combine(tempDir, "sourcemaps");
-
-        return new WebApplicationFactory<Program>().WithWebHostBuilder(builder =>
-        {
-            builder.UseEnvironment("Testing");
-            builder.UseSetting("SunLog:Storage:Provider", "sqlite");
-            builder.UseSetting("SunLog:Storage:ConnectionString", $"Data Source={dbPath};Cache=Shared");
-            builder.UseSetting("SunLog:Pipeline:WalDirectory", walDir);
-            builder.UseSetting("SunLog:Pipeline:FlushIntervalMs", "60000");
-            builder.UseSetting("SunLog:Security:InitialAdminPassword", "admin123");
-            builder.UseSetting("SunLog:Security:SourceMapDirectory", mapDir);
-            if (configureServices is not null)
-                builder.ConfigureServices(configureServices);
-        });
-    }
+        => TestHarness.CreateFactory(tempDir, "audit-img.db", configureServices: configureServices);
 
     [Fact]
     public async Task P0_PartialDatabaseWriteFailure_RetainsWalAndRecoversRemainingEvent()
@@ -60,12 +42,7 @@ public sealed class AuditImageRegressionTests
             var flakyEvents = new PartialFailingEventStore(inner) { FailingEventId = "proj-default:partial-2" };
 
             using var http = new HttpClient();
-            var pipeline = new SunLogIngestionPipeline(
-                inner, flakyEvents,
-                new SunLogPipelineOptions { EnableDiskWal = true, WalDirectory = walDir },
-                new StackFingerprintEngine(), new PiiScrubber(), new LiveTailHub(),
-                new AlertEngine(inner, http, NullLogger<AlertEngine>.Instance),
-                NullLogger<SunLogIngestionPipeline>.Instance);
+            var pipeline = TestHarness.CreatePipeline(inner, flakyEvents, walDir, http);
 
             pipeline.EnqueueBatch(
             [
@@ -108,12 +85,7 @@ public sealed class AuditImageRegressionTests
             var flakyMeta = new StackFailingMetadataStore(inner) { FailStackUpsert = true };
 
             using var http = new HttpClient();
-            var pipeline = new SunLogIngestionPipeline(
-                flakyMeta, inner,
-                new SunLogPipelineOptions { EnableDiskWal = true, WalDirectory = walDir },
-                new StackFingerprintEngine(), new PiiScrubber(), new LiveTailHub(),
-                new AlertEngine(flakyMeta, http, NullLogger<AlertEngine>.Instance),
-                NullLogger<SunLogIngestionPipeline>.Instance);
+            var pipeline = TestHarness.CreatePipeline(flakyMeta, inner, walDir, http);
 
             var errEv = new LogEvent
             {
@@ -516,91 +488,27 @@ public sealed class AuditImageRegressionTests
         }
     }
 
-    private sealed class PartialFailingEventStore(ISunLogEventStore inner) : ISunLogEventStore
+    private sealed class PartialFailingEventStore(ISunLogEventStore inner) : DelegatingEventStore(inner)
     {
         public string? FailingEventId { get; set; }
-        public string ProviderName => inner.ProviderName;
-        public Task InitializeAsync(CancellationToken ct = default) => inner.InitializeAsync(ct);
-        public Task<bool> PingAsync(CancellationToken ct = default) => inner.PingAsync(ct);
-        public Task WriteBatchAsync(IReadOnlyList<LogEvent> events, CancellationToken ct = default) => WriteBatchIdempotentAsync(events, ct);
-
-        public Task<HashSet<string>> WriteBatchIdempotentAsync(IReadOnlyList<LogEvent> events, CancellationToken ct = default)
+        public override Task WriteBatchAsync(IReadOnlyList<LogEvent> events, CancellationToken ct = default) => WriteBatchIdempotentAsync(events, ct);
+        public override Task<HashSet<string>> WriteBatchIdempotentAsync(IReadOnlyList<LogEvent> events, CancellationToken ct = default)
         {
             if (FailingEventId is not null && events.Any(e => e.Id == FailingEventId))
                 throw new IOException($"Simulated partial failure on {FailingEventId}");
-            return inner.WriteBatchIdempotentAsync(events, ct);
+            return base.WriteBatchIdempotentAsync(events, ct);
         }
-
-        public Task<PagedResult<LogEvent>> QueryEventsAsync(EventQuery query, CancellationToken ct = default) => inner.QueryEventsAsync(query, ct);
-        public Task<LogEvent?> GetEventAsync(string eventId, CancellationToken ct = default) => inner.GetEventAsync(eventId, ct);
-        public Task<List<HistogramBucket>> GetHistogramAsync(HistogramQuery query, CancellationToken ct = default) => inner.GetHistogramAsync(query, ct);
-        public Task<(long Total24h, long Errors24h, long Users24h)> GetRecentMetricsAsync(string? projectId, int hours = 24, CancellationToken ct = default) => inner.GetRecentMetricsAsync(projectId, hours, ct);
-        public Task<long> PurgeOlderThanAsync(DateTimeOffset cutoffUtc, string? projectId = null, CancellationToken ct = default) => inner.PurgeOlderThanAsync(cutoffUtc, projectId, ct);
     }
 
-    private sealed class StackFailingMetadataStore(ISunLogMetadataStore inner) : ISunLogMetadataStore
+    private sealed class StackFailingMetadataStore(ISunLogMetadataStore inner) : DelegatingMetadataStore(inner)
     {
         public bool FailStackUpsert { get; set; }
-        public string ProviderName => inner.ProviderName;
-        public Task InitializeAsync(CancellationToken ct = default) => inner.InitializeAsync(ct);
-        public Task<bool> PingAsync(CancellationToken ct = default) => inner.PingAsync(ct);
-        public Task<List<ProjectInfo>> GetProjectsAsync(CancellationToken ct = default) => inner.GetProjectsAsync(ct);
-        public Task<ProjectInfo?> GetProjectByIdAsync(string projectId, CancellationToken ct = default) => inner.GetProjectByIdAsync(projectId, ct);
-        public Task<ProjectInfo?> GetProjectByApiKeyAsync(string apiKey, CancellationToken ct = default) => inner.GetProjectByApiKeyAsync(apiKey, ct);
-        public Task<ProjectInfo> UpsertProjectAsync(ProjectInfo project, CancellationToken ct = default) => inner.UpsertProjectAsync(project, ct);
-        public Task DeleteProjectAsync(string projectId, CancellationToken ct = default) => inner.DeleteProjectAsync(projectId, ct);
-
-        public Task<StackUpsertResult?> UpsertStackOccurrenceAsync(StackOccurrenceUpdate update, CancellationToken ct = default)
-            => FailStackUpsert ? throw new IOException("Simulated stack upsert failure") : inner.UpsertStackOccurrenceAsync(update, ct);
-
-        public Task<PagedResult<IssueStack>> QueryStacksAsync(StackQuery query, CancellationToken ct = default) => inner.QueryStacksAsync(query, ct);
-        public Task<IssueStack?> GetStackAsync(string stackId, CancellationToken ct = default) => inner.GetStackAsync(stackId, ct);
-        public Task<IssueStack?> GetStackByHashAsync(string projectId, string stackHash, CancellationToken ct = default) => inner.GetStackByHashAsync(projectId, stackHash, ct);
-        public Task UpdateStackStatusAsync(string stackId, IssueStatus status, string? fixedInRelease = null, CancellationToken ct = default) => inner.UpdateStackStatusAsync(stackId, status, fixedInRelease, ct);
-        public Task<(long OpenCount, long RegressedCount)> GetIssueCountsAsync(string? projectId, CancellationToken ct = default) => inner.GetIssueCountsAsync(projectId, ct);
-        public Task<string?> GetSettingAsync(string key, CancellationToken ct = default) => inner.GetSettingAsync(key, ct);
-        public Task SetSettingAsync(string key, string value, CancellationToken ct = default) => inner.SetSettingAsync(key, value, ct);
-        public Task<List<AlertRule>> GetAlertRulesAsync(string? projectId = null, CancellationToken ct = default) => inner.GetAlertRulesAsync(projectId, ct);
-        public Task UpsertAlertRuleAsync(AlertRule rule, CancellationToken ct = default) => inner.UpsertAlertRuleAsync(rule, ct);
-        public Task DeleteAlertRuleAsync(string ruleId, CancellationToken ct = default) => inner.DeleteAlertRuleAsync(ruleId, ct);
-        public Task MarkAlertTriggeredAsync(string ruleId, DateTimeOffset triggeredAt, CancellationToken ct = default) => inner.MarkAlertTriggeredAsync(ruleId, triggeredAt, ct);
-        public Task<List<UserAccount>> GetUsersAsync(CancellationToken ct = default) => inner.GetUsersAsync(ct);
-        public Task<UserAccount?> GetUserByIdAsync(string userId, CancellationToken ct = default) => inner.GetUserByIdAsync(userId, ct);
-        public Task<UserAccount?> GetUserByUsernameAsync(string username, CancellationToken ct = default) => inner.GetUserByUsernameAsync(username, ct);
-        public Task<UserAccount> UpsertUserAsync(UserAccount user, CancellationToken ct = default) => inner.UpsertUserAsync(user, ct);
-        public Task DeleteUserAsync(string userId, CancellationToken ct = default) => inner.DeleteUserAsync(userId, ct);
-        public Task UpdateUserLastLoginAsync(string userId, DateTimeOffset at, CancellationToken ct = default) => inner.UpdateUserLastLoginAsync(userId, at, ct);
-        public Task EnsureDefaultAdminAsync(string initialPassword, CancellationToken ct = default) => inner.EnsureDefaultAdminAsync(initialPassword, ct);
+        public override Task<StackUpsertResult?> UpsertStackOccurrenceAsync(StackOccurrenceUpdate update, CancellationToken ct = default)
+            => FailStackUpsert ? throw new IOException("Simulated stack upsert failure") : base.UpsertStackOccurrenceAsync(update, ct);
     }
 
-    private sealed class FailingPingMetadataStore(ISunLogMetadataStore inner) : ISunLogMetadataStore
+    private sealed class FailingPingMetadataStore(ISunLogMetadataStore inner) : DelegatingMetadataStore(inner)
     {
-        public string ProviderName => inner.ProviderName;
-        public Task InitializeAsync(CancellationToken ct = default) => inner.InitializeAsync(ct);
-        public Task<bool> PingAsync(CancellationToken ct = default) => Task.FromResult(false);
-        public Task<List<ProjectInfo>> GetProjectsAsync(CancellationToken ct = default) => inner.GetProjectsAsync(ct);
-        public Task<ProjectInfo?> GetProjectByIdAsync(string projectId, CancellationToken ct = default) => inner.GetProjectByIdAsync(projectId, ct);
-        public Task<ProjectInfo?> GetProjectByApiKeyAsync(string apiKey, CancellationToken ct = default) => inner.GetProjectByApiKeyAsync(apiKey, ct);
-        public Task<ProjectInfo> UpsertProjectAsync(ProjectInfo project, CancellationToken ct = default) => inner.UpsertProjectAsync(project, ct);
-        public Task DeleteProjectAsync(string projectId, CancellationToken ct = default) => inner.DeleteProjectAsync(projectId, ct);
-        public Task<StackUpsertResult?> UpsertStackOccurrenceAsync(StackOccurrenceUpdate update, CancellationToken ct = default) => inner.UpsertStackOccurrenceAsync(update, ct);
-        public Task<PagedResult<IssueStack>> QueryStacksAsync(StackQuery query, CancellationToken ct = default) => inner.QueryStacksAsync(query, ct);
-        public Task<IssueStack?> GetStackAsync(string stackId, CancellationToken ct = default) => inner.GetStackAsync(stackId, ct);
-        public Task<IssueStack?> GetStackByHashAsync(string projectId, string stackHash, CancellationToken ct = default) => inner.GetStackByHashAsync(projectId, stackHash, ct);
-        public Task UpdateStackStatusAsync(string stackId, IssueStatus status, string? fixedInRelease = null, CancellationToken ct = default) => inner.UpdateStackStatusAsync(stackId, status, fixedInRelease, ct);
-        public Task<(long OpenCount, long RegressedCount)> GetIssueCountsAsync(string? projectId, CancellationToken ct = default) => inner.GetIssueCountsAsync(projectId, ct);
-        public Task<string?> GetSettingAsync(string key, CancellationToken ct = default) => inner.GetSettingAsync(key, ct);
-        public Task SetSettingAsync(string key, string value, CancellationToken ct = default) => inner.SetSettingAsync(key, value, ct);
-        public Task<List<AlertRule>> GetAlertRulesAsync(string? projectId = null, CancellationToken ct = default) => inner.GetAlertRulesAsync(projectId, ct);
-        public Task UpsertAlertRuleAsync(AlertRule rule, CancellationToken ct = default) => inner.UpsertAlertRuleAsync(rule, ct);
-        public Task DeleteAlertRuleAsync(string ruleId, CancellationToken ct = default) => inner.DeleteAlertRuleAsync(ruleId, ct);
-        public Task MarkAlertTriggeredAsync(string ruleId, DateTimeOffset triggeredAt, CancellationToken ct = default) => inner.MarkAlertTriggeredAsync(ruleId, triggeredAt, ct);
-        public Task<List<UserAccount>> GetUsersAsync(CancellationToken ct = default) => inner.GetUsersAsync(ct);
-        public Task<UserAccount?> GetUserByIdAsync(string userId, CancellationToken ct = default) => inner.GetUserByIdAsync(userId, ct);
-        public Task<UserAccount?> GetUserByUsernameAsync(string username, CancellationToken ct = default) => inner.GetUserByUsernameAsync(username, ct);
-        public Task<UserAccount> UpsertUserAsync(UserAccount user, CancellationToken ct = default) => inner.UpsertUserAsync(user, ct);
-        public Task DeleteUserAsync(string userId, CancellationToken ct = default) => inner.DeleteUserAsync(userId, ct);
-        public Task UpdateUserLastLoginAsync(string userId, DateTimeOffset at, CancellationToken ct = default) => inner.UpdateUserLastLoginAsync(userId, at, ct);
-        public Task EnsureDefaultAdminAsync(string initialPassword, CancellationToken ct = default) => inner.EnsureDefaultAdminAsync(initialPassword, ct);
+        public override Task<bool> PingAsync(CancellationToken ct = default) => Task.FromResult(false);
     }
 }

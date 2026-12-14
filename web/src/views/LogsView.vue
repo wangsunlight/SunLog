@@ -15,8 +15,8 @@ import {
   Terminal,
   X
 } from 'lucide-vue-next';
-import { api, formatTimestamp, isUnauthorizedError, triggerUnauthorized, type LogEvent } from '@/api';
-import { copyTextToClipboard } from '@/lib/utils';
+import { api, formatTimestamp, triggerUnauthorized, type LogEvent } from '@/api';
+import { copyWithToast, levelBadgeVariant, toastError } from '@/lib/meta';
 import UiCard from '@/components/ui/UiCard.vue';
 import UiButton from '@/components/ui/UiButton.vue';
 import UiBadge from '@/components/ui/UiBadge.vue';
@@ -30,7 +30,6 @@ const props = defineProps<{
   initialTraceId?: string;
   initialMinLevel?: string;
   initialServiceName?: string;
-  refreshTrigger: number;
 }>();
 
 const emit = defineEmits<{
@@ -64,8 +63,10 @@ const activeEvent = shallowRef<LogEvent | null>(null);
 
 // Live Tail SSE
 const liveTailActive = ref(false);
+const liveTailReconnecting = ref(false);
 const liveReceived = ref(0);
 let eventSource: EventSource | null = null;
+let liveTailConsecutiveErrors = 0;
 
 const levelOptions = [
   { label: '全部级别', value: '' },
@@ -154,8 +155,8 @@ async function loadEvents(resetPage = false) {
     events.value = res.items;
     totalCount.value = res.totalCount;
   } catch (err) {
-    if (seq !== loadSeq || isUnauthorizedError(err)) return;
-    toast.error(`检索日志失败: ${err instanceof Error ? err.message : String(err)}`);
+    if (seq !== loadSeq) return;
+    toastError(err, String(err), '检索日志失败');
   } finally {
     if (seq === loadSeq) loading.value = false;
   }
@@ -236,9 +237,7 @@ function splitHighlight(text: string): { text: string; hit: boolean }[] {
 async function copyAllRawLogs() {
   if (events.value.length === 0) return;
   const text = events.value.map((ev) => formatRawLineText(ev) + (ev.stackTrace ? `\n${ev.stackTrace}` : '')).join('\n');
-  const ok = await copyTextToClipboard(text);
-  if (ok) toast.success(`已复制当前 ${events.value.length} 条原始日志`);
-  else toast.error('当前浏览器环境不支持自动复制');
+  await copyWithToast(text, `当前 ${events.value.length} 条原始日志`);
 }
 
 async function exportFiltered(format: 'csv' | 'json') {
@@ -354,10 +353,19 @@ function startLiveTail(notify = false) {
   const currentEs = new EventSource(url);
   eventSource = currentEs;
   liveTailActive.value = true;
+  liveTailReconnecting.value = false;
+  liveTailConsecutiveErrors = 0;
   if (notify) toast.info('已建立 SSE Live Tail 实时日志流');
 
+  currentEs.onopen = () => {
+    if (eventSource !== currentEs) return;
+    liveTailConsecutiveErrors = 0;
+    liveTailReconnecting.value = false;
+  };
   currentEs.onmessage = (msg) => {
     if (eventSource !== currentEs) return;
+    liveTailConsecutiveErrors = 0;
+    liveTailReconnecting.value = false;
     try {
       const ev = JSON.parse(msg.data) as LogEvent;
       if (!matchesClientLiveFilter(ev)) return;
@@ -370,17 +378,24 @@ function startLiveTail(notify = false) {
   };
   currentEs.onerror = async () => {
     if (eventSource !== currentEs || !liveTailActive.value) return;
-    stopLiveTail();
+    liveTailConsecutiveErrors += 1;
+    liveTailReconnecting.value = true;
     try {
       const st = await api.getAuthStatus();
       if (!st.authenticated) {
+        stopLiveTail();
         triggerUnauthorized();
         return;
       }
     } catch {
-      // ignore
+      // ignore transient network check error and allow native EventSource retry
     }
-    toast.warning('Live Tail 连接已断开');
+    // Allow browser EventSource to auto-reconnect across reverse proxy timeouts / transient drops;
+    // only give up after 3 consecutive failures or explicit CLOSED state.
+    if (currentEs.readyState === EventSource.CLOSED || liveTailConsecutiveErrors >= 3) {
+      stopLiveTail();
+      toast.warning('Live Tail 连接已断开');
+    }
   };
 }
 
@@ -390,16 +405,8 @@ function stopLiveTail() {
     eventSource = null;
   }
   liveTailActive.value = false;
-}
-
-function levelBadgeVariant(level: string): 'violet' | 'rose' | 'amber' | 'blue' | 'muted' {
-  switch (level) {
-    case 'fatal': return 'violet';
-    case 'error': return 'rose';
-    case 'warning': return 'amber';
-    case 'info': return 'blue';
-    default: return 'muted';
-  }
+  liveTailReconnecting.value = false;
+  liveTailConsecutiveErrors = 0;
 }
 
 function rawLevelColor(level: string) {
@@ -472,15 +479,12 @@ watch(
   () => applyFilters()
 );
 
-// Manual refresh trigger & pageSize only affect paged queries (never tear down an active Live Tail SSE stream!)
-watch(
-  () => [props.refreshTrigger, pageSize.value],
-  () => {
-    if (!liveTailActive.value) {
-      loadEvents(true);
-    }
+// PageSize changes only affect paged queries (never tear down an active Live Tail SSE stream!)
+watch(pageSize, () => {
+  if (!liveTailActive.value) {
+    loadEvents(true);
   }
-);
+});
 
 onMounted(() => loadEvents(false));
 onBeforeUnmount(stopLiveTail);
@@ -545,7 +549,7 @@ onBeforeUnmount(stopLiveTail);
           >
             <PauseCircle v-if="liveTailActive" class="h-3.5 w-3.5" />
             <PlayCircle v-else class="h-3.5 w-3.5" />
-            {{ liveTailActive ? `实时流 (+${liveReceived})` : '开启 Live Tail' }}
+            {{ liveTailActive ? (liveTailReconnecting ? `重连中… (+${liveReceived})` : `实时流 (+${liveReceived})`) : '开启 Live Tail' }}
           </UiButton>
         </div>
 

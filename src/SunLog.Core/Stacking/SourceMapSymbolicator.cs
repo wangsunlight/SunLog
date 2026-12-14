@@ -55,10 +55,10 @@ public sealed class SourceMapSymbolicator
 
         var dir = ResolveSafePath(_rootDir, safeProj, encodedRel);
         Directory.CreateDirectory(dir);
-        await File.WriteAllTextAsync(ResolveSafePath(dir, ".release"), release, Encoding.UTF8, ct);
+        await WriteFileAtomicAsync(ResolveSafePath(dir, ".release"), release, ct);
         var fullPath = ResolveSafePath(dir, safeFile);
 
-        await File.WriteAllTextAsync(fullPath, mapJsonContent, Encoding.UTF8, ct);
+        await WriteFileAtomicAsync(fullPath, mapJsonContent, ct);
         PutCache(fullPath, parsed);
 
         var fi = new FileInfo(fullPath);
@@ -154,8 +154,24 @@ public sealed class SourceMapSymbolicator
 
         if (!_cache.TryGetValue(path, out var map))
         {
-            try { map = ParseSourceMap(File.ReadAllText(path, Encoding.UTF8)); }
-            catch { map = null; }
+            string raw;
+            try
+            {
+                using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                using var sr = new StreamReader(fs, Encoding.UTF8);
+                raw = sr.ReadToEnd();
+            }
+            catch (IOException)
+            {
+                // Transient sharing/read contention: never poison cache with null
+                return null;
+            }
+            catch
+            {
+                return null;
+            }
+
+            map = ParseSourceMap(raw);
             PutCache(path, map);
         }
 
@@ -342,6 +358,21 @@ public sealed class SourceMapSymbolicator
         else
         {
             _cache[path] = map;
+        }
+    }
+
+    private static async Task WriteFileAtomicAsync(string targetPath, string content, CancellationToken ct)
+    {
+        var tmpPath = $"{targetPath}.{Guid.NewGuid():N}.tmp";
+        try
+        {
+            await File.WriteAllTextAsync(tmpPath, content, Encoding.UTF8, ct);
+            File.Move(tmpPath, targetPath, overwrite: true);
+        }
+        finally
+        {
+            if (File.Exists(tmpPath))
+                try { File.Delete(tmpPath); } catch { }
         }
     }
 

@@ -15,11 +15,11 @@ import {
 import {
   api,
   formatRelativeTime,
-  isUnauthorizedError,
   type AlertRule,
   type AlertTriggerType,
   type ProjectInfo
 } from '@/api';
+import { toastError } from '@/lib/meta';
 import UiCard from '@/components/ui/UiCard.vue';
 import UiButton from '@/components/ui/UiButton.vue';
 import UiBadge from '@/components/ui/UiBadge.vue';
@@ -151,9 +151,7 @@ async function loadRules() {
   try {
     rules.value = await api.getAlerts();
   } catch (err) {
-    if (!isUnauthorizedError(err)) {
-      toast.error(err instanceof Error ? err.message : '加载告警规则失败');
-    }
+    toastError(err, '加载告警规则失败');
   } finally {
     loading.value = false;
   }
@@ -240,9 +238,7 @@ async function handleSave() {
     modalOpen.value = false;
     await loadRules();
   } catch (err) {
-    if (!isUnauthorizedError(err)) {
-      toast.error(err instanceof Error ? err.message : '保存告警规则失败');
-    }
+    toastError(err, '保存告警规则失败');
   } finally {
     modalSubmitting.value = false;
   }
@@ -256,9 +252,7 @@ async function handleToggle(rule: AlertRule) {
     if (idx >= 0) rules.value[idx] = updated;
     toast.success(updated.enabled ? '已启用告警规则' : '已停用告警规则');
   } catch (err) {
-    if (!isUnauthorizedError(err)) {
-      toast.error(err instanceof Error ? err.message : '切换状态失败');
-    }
+    toastError(err, '切换状态失败');
   } finally {
     togglingId.value = null;
   }
@@ -274,9 +268,7 @@ async function handleTest(rule: AlertRule) {
       toast.warning(`测试推送失败 (HTTP ${res.statusCode}): ${res.message}`);
     }
   } catch (err) {
-    if (!isUnauthorizedError(err)) {
-      toast.error(err instanceof Error ? err.message : '测试推送失败');
-    }
+    toastError(err, '测试推送失败');
   } finally {
     testingId.value = null;
   }
@@ -296,9 +288,7 @@ async function confirmDelete() {
     deleteDialog.open = false;
     await loadRules();
   } catch (err) {
-    if (!isUnauthorizedError(err)) {
-      toast.error(err instanceof Error ? err.message : '删除失败');
-    }
+    toastError(err, '删除失败');
   } finally {
     deleteDialog.working = false;
   }
@@ -402,7 +392,6 @@ onMounted(loadRules);
             <tr
               v-for="rule in filteredRules"
               :key="rule.id"
-              v-memo="[rule.id, rule.name, rule.projectId, rule.triggerType, rule.windowMinutes, rule.threshold, rule.cooldownMinutes, rule.channelType, rule.webhookUrl, rule.enabled, rule.lastTriggeredAt, testingId === rule.id, togglingId === rule.id]"
               class="transition-colors hover:bg-muted/35"
             >
               <td class="px-4 py-3">

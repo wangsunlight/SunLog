@@ -14,8 +14,8 @@ import {
   Search,
   Trash2
 } from 'lucide-vue-next';
-import { api, formatDateTime, isUnauthorizedError, type ProjectInfo, type SourceMapArtifact } from '@/api';
-import { copyTextToClipboard } from '@/lib/utils';
+import { api, formatDateTime, type ProjectInfo, type SourceMapArtifact } from '@/api';
+import { copyWithToast, toastError } from '@/lib/meta';
 import UiCard from '@/components/ui/UiCard.vue';
 import UiButton from '@/components/ui/UiButton.vue';
 import UiBadge from '@/components/ui/UiBadge.vue';
@@ -128,9 +128,7 @@ async function loadData() {
     projects.value = pList;
     sourceMaps.value = smList;
   } catch (err) {
-    if (!isUnauthorizedError(err)) {
-      toast.error(err instanceof Error ? err.message : '加载项目列表失败');
-    }
+    toastError(err, '加载项目列表失败');
   } finally {
     loading.value = false;
   }
@@ -146,11 +144,7 @@ function displayKey(project: ProjectInfo): string {
   return `${project.apiKey.slice(0, 8)}••••••••••••${project.apiKey.slice(-4)}`;
 }
 
-async function copyText(text: string, label: string) {
-  const ok = await copyTextToClipboard(text);
-  if (ok) toast.success(`已复制${label}`);
-  else toast.warning('当前浏览器环境不支持自动复制');
-}
+const copyText = (text: string, label: string) => copyWithToast(text, label);
 
 function openCreateModal() {
   editingProject.value = null;
@@ -202,9 +196,7 @@ async function handleSave() {
     await loadData();
     emit('projects-changed');
   } catch (err) {
-    if (!isUnauthorizedError(err)) {
-      toast.error(err instanceof Error ? err.message : '保存项目失败');
-    }
+    toastError(err, '保存项目失败');
   } finally {
     modalSubmitting.value = false;
   }
@@ -242,9 +234,7 @@ async function executeConfirm() {
     confirmState.open = false;
     emit('projects-changed');
   } catch (err) {
-    if (!isUnauthorizedError(err)) {
-      toast.error(err instanceof Error ? err.message : '操作失败');
-    }
+    toastError(err, '操作失败');
   } finally {
     rotatingId.value = null;
     confirmState.working = false;
@@ -458,7 +448,7 @@ onMounted(loadData);
       :description="
         confirmState.mode === 'rotate'
           ? '轮换后旧密钥将立即失效，使用该密钥上报的应用需同步更新配置。'
-          : '删除后该项目配置与关联成员授权将被移除，且无法恢复。'
+          : '删除后该项目下所有日志事件、异常聚合、告警规则、SourceMap 及成员授权将被永久清除，且无法恢复。'
       "
       :confirm-text="confirmState.mode === 'rotate' ? '确认轮换' : '确认删除'"
       :destructive="confirmState.mode === 'delete'"

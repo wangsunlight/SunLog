@@ -32,9 +32,10 @@ import {
   Users,
   X
 } from 'lucide-vue-next';
-import { api, isUnauthorizedError, setUnauthorizedHandler, type ProjectInfo, type UserProfile } from '@/api';
+import { api, setUnauthorizedHandler, type ProjectInfo, type UserProfile } from '@/api';
 import { useTheme } from '@/composables/useTheme';
-import { pushModalEscape } from '@/lib/modalStack';
+import { roleMeta, toastError } from '@/lib/meta';
+import { useModalEscape } from '@/lib/modalStack';
 import LoginView from '@/views/LoginView.vue';
 import UiButton from '@/components/ui/UiButton.vue';
 import UiBadge from '@/components/ui/UiBadge.vue';
@@ -78,14 +79,13 @@ const selectedIssueId = ref<string>('');
 const selectedTraceId = ref<string>('');
 const selectedServiceName = ref<string>('');
 const initialLogMinLevel = ref<string>('');
-const refreshTrigger = ref(0);
 
 // Change password & MCP personal token modals
 const pwdModalOpen = ref(false);
 const pwdSubmitting = ref(false);
 const pwdForm = reactive({ oldPassword: '', newPassword: '', confirmPassword: '' });
 const mcpModalOpen = ref(false);
-let releaseMobileNavEsc: (() => void) | null = null;
+useModalEscape(() => mobileNavOpen.value, () => { mobileNavOpen.value = false; });
 
 const navItems = computed(() => {
   const base: { key: NavKey; label: string; icon: typeof Activity }[] = [
@@ -114,12 +114,6 @@ const projectOptions = computed(() => {
     ...projects.value.map((p) => ({ label: p.name, value: p.id }))
   ];
 });
-
-const roleMeta: Record<string, { text: string; variant: 'blue' | 'cyan' | 'muted' }> = {
-  admin: { text: '超级管理员', variant: 'blue' },
-  developer: { text: '研发成员', variant: 'cyan' },
-  viewer: { text: '只读成员', variant: 'muted' }
-};
 
 function enforceTabAccess() {
   if (!currentUser.value) return;
@@ -268,9 +262,7 @@ async function submitChangePassword() {
     toast.success('密码修改成功，历史设备会话已自动失效');
     pwdModalOpen.value = false;
   } catch (err) {
-    if (!isUnauthorizedError(err)) {
-      toast.error(err instanceof Error ? err.message : '修改密码失败');
-    }
+    toastError(err, '修改密码失败');
   } finally {
     pwdSubmitting.value = false;
   }
@@ -342,17 +334,6 @@ watch(pwdModalOpen, (open) => {
     pwdForm.confirmPassword = '';
   }
 });
-watch(mobileNavOpen, (open) => {
-  if (open) {
-    releaseMobileNavEsc?.();
-    releaseMobileNavEsc = pushModalEscape(() => {
-      mobileNavOpen.value = false;
-    });
-  } else {
-    releaseMobileNavEsc?.();
-    releaseMobileNavEsc = null;
-  }
-});
 
 onMounted(() => {
   setUnauthorizedHandler(() => {
@@ -373,7 +354,6 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
-  releaseMobileNavEsc?.();
   window.removeEventListener('popstate', readStateFromUrl);
   window.removeEventListener('storage', onStorageSync);
 });
@@ -656,7 +636,6 @@ onBeforeUnmount(() => {
         <OverviewView
           v-if="activeTab === 'overview'"
           :project-id="selectedProjectId"
-          :refresh-trigger="refreshTrigger"
           @open-issue="openIssue"
           @jump-issues="selectNav('issues')"
           @jump-logs="jumpLogs"
@@ -666,7 +645,6 @@ onBeforeUnmount(() => {
           v-else-if="activeTab === 'issues'"
           :project-id="selectedProjectId"
           :initial-issue-id="selectedIssueId"
-          :refresh-trigger="refreshTrigger"
           :can-write="canWrite"
           @issue-selected="handleIssueSelected"
           @jump-trace="jumpTrace"
@@ -677,7 +655,6 @@ onBeforeUnmount(() => {
           :initial-trace-id="selectedTraceId"
           :initial-service-name="selectedServiceName"
           :initial-min-level="initialLogMinLevel"
-          :refresh-trigger="refreshTrigger"
           @clear-url-filters="clearLogUrlFilters"
         />
         <ProjectsView

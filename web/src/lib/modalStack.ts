@@ -1,3 +1,5 @@
+import { onBeforeUnmount, watch } from 'vue';
+
 type CloseHandler = () => void;
 
 const stack: CloseHandler[] = [];
@@ -28,4 +30,17 @@ export function pushModalEscape(handler: CloseHandler): () => void {
       listening = false;
     }
   };
+}
+
+export function useModalEscape(isOpen: () => boolean, onClose: CloseHandler) {
+  let release: (() => void) | null = null;
+  const clear = () => {
+    release?.();
+    release = null;
+  };
+  watch(isOpen, (open) => {
+    clear();
+    if (open) release = pushModalEscape(onClose);
+  }, { immediate: true });
+  onBeforeUnmount(clear);
 }

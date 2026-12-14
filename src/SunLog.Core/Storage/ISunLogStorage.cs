@@ -46,6 +46,14 @@ public interface ISunLogMetadataStore
     // Persistent system settings (e.g. generated CSPRNG token signing secret)
     Task<string?> GetSettingAsync(string key, CancellationToken ct = default) => Task.FromResult<string?>(null);
     Task SetSettingAsync(string key, string value, CancellationToken ct = default) => Task.CompletedTask;
+    async Task<bool> TrySetSettingIfAbsentAsync(string key, string value, CancellationToken ct = default)
+    {
+        if (await GetSettingAsync(key, ct) is not null) return false;
+        await SetSettingAsync(key, value, ct);
+        return true;
+    }
+    Task DeleteSettingsByPrefixAsync(string prefix, CancellationToken ct = default) => Task.CompletedTask;
+    Task<long> PurgeStackEventsOlderThanAsync(DateTimeOffset cutoffUtc, string? projectId = null, CancellationToken ct = default) => Task.FromResult(0L);
 
     Task<List<AlertRule>> GetAlertRulesAsync(string? projectId = null, CancellationToken ct = default);
     Task UpsertAlertRuleAsync(AlertRule rule, CancellationToken ct = default);

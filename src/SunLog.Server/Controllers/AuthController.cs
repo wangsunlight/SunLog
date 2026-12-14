@@ -14,7 +14,8 @@ namespace SunLog.Server.Controllers;
 [Route("api/auth")]
 public sealed class AuthController(UserAuthService authService, ISunLogMetadataStore meta) : SunLogControllerBase
 {
-    private static (string PasswordHash, bool IsDefault)? _defaultAdminPwdCache;
+    private sealed record DefaultPwdCache(string PasswordHash, bool IsDefault);
+    private static volatile DefaultPwdCache? _defaultAdminPwdCache;
 
     [HttpGet("status")]
     public async Task<IActionResult> GetStatus(CancellationToken ct)
@@ -158,23 +159,11 @@ public sealed class AuthController(UserAuthService authService, ISunLogMetadataS
             return false;
 
         var cached = _defaultAdminPwdCache;
-        if (cached.HasValue && string.Equals(cached.Value.PasswordHash, user.PasswordHash, StringComparison.Ordinal))
-            return cached.Value.IsDefault;
+        if (cached is not null && string.Equals(cached.PasswordHash, user.PasswordHash, StringComparison.Ordinal))
+            return cached.IsDefault;
 
         var isDefault = PasswordHasher.Verify("admin123", user.PasswordHash);
-        _defaultAdminPwdCache = (user.PasswordHash, isDefault);
+        _defaultAdminPwdCache = new DefaultPwdCache(user.PasswordHash, isDefault);
         return isDefault;
-    }
-
-    private void AppendSessionCookie(string token)
-    {
-        Response.Cookies.Append(UserAuthService.CookieName, token, new CookieOptions
-        {
-            HttpOnly = true,
-            Secure = Request.IsHttps,
-            SameSite = SameSiteMode.Lax,
-            Path = "/",
-            Expires = DateTimeOffset.UtcNow.AddDays(7)
-        });
     }
 }

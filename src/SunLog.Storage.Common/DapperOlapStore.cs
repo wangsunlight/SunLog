@@ -7,7 +7,16 @@ public abstract class DapperOlapStore(string providerName) : DapperEventStore(pr
 {
     private readonly SemaphoreSlim _writeGate = new(1, 1);
 
-    public void Dispose() => _writeGate.Dispose();
+    public void Dispose()
+    {
+        Dispose(true);
+        GC.SuppressFinalize(this);
+    }
+
+    protected virtual void Dispose(bool disposing)
+    {
+        if (disposing) _writeGate.Dispose();
+    }
 
     public abstract override Task WriteBatchAsync(IReadOnlyList<LogEvent> events, CancellationToken ct = default);
 
@@ -28,7 +37,17 @@ public abstract class DapperOlapStore(string providerName) : DapperEventStore(pr
                 foreach (var group in rows.Chunk(200))
                 {
                     var filter = new SqlFilter(ProviderName == "clickhouse");
+                    // Scope lookup by project_id + batch timestamp range so ClickHouse & Doris prune partitions and primary keys
+                    var projects = group.Select(e => e.ProjectId).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+                    if (projects.Length == 1) filter.Equal("project_id", projects[0]);
+                    else filter.In("project_id", projects);
+
+                    var minMs = group.Min(e => e.Timestamp.ToUnixTimeMilliseconds());
+                    var maxMs = group.Max(e => e.Timestamp.ToUnixTimeMilliseconds());
+                    filter.Add($"timestamp_ms >= {filter.Bind("minMs", minMs)}");
+                    filter.Add($"timestamp_ms <= {filter.Bind("maxMs", maxMs)}");
                     filter.In("id", group.Select(e => e.Id));
+
                     var existing = await db.QueryAsync<string>(Command($"SELECT DISTINCT id FROM {EventQuerySource}{filter.Where}",
                         ct, filter.Parameters));
                     ids.ExceptWith(existing);

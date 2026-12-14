@@ -1,15 +1,14 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
-import { toast } from 'vue-sonner';
-import { ArrowRight, ChevronRight, FolderKanban, RefreshCw } from 'lucide-vue-next';
 import {
   api,
   formatRelativeTime,
-  isUnauthorizedError,
   type DashboardStats,
   type HistogramBucket,
   type IssueStack
 } from '@/api';
+import { statusMeta, toastError } from '@/lib/meta';
+import { ArrowRight, ChevronRight, FolderKanban, RefreshCw } from 'lucide-vue-next';
 import TrafficChart from '@/components/TrafficChart.vue';
 import SparklineSvg from '@/components/SparklineSvg.vue';
 import UiCard from '@/components/ui/UiCard.vue';
@@ -20,7 +19,6 @@ import UiSelect from '@/components/ui/UiSelect.vue';
 
 const props = defineProps<{
   projectId: string;
-  refreshTrigger: number;
 }>();
 
 const emit = defineEmits<{
@@ -99,8 +97,8 @@ async function loadData() {
     const now = new Date();
     lastUpdated.value = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
   } catch (err) {
-    if (seq !== loadSeq || isUnauthorizedError(err)) return;
-    toast.error(`加载仪表盘失败: ${err instanceof Error ? err.message : String(err)}`);
+    if (seq !== loadSeq) return;
+    toastError(err, String(err), '加载仪表盘失败');
   } finally {
     if (seq === loadSeq) loading.value = false;
   }
@@ -120,16 +118,7 @@ function resetAutoRefresh() {
   }
 }
 
-function statusMeta(s: string): { text: string; variant: 'violet' | 'emerald' | 'muted' | 'rose' } {
-  switch (s) {
-    case 'regressed': return { text: '已回归', variant: 'violet' };
-    case 'fixed': return { text: '已修复', variant: 'emerald' };
-    case 'ignored': return { text: '已忽略', variant: 'muted' };
-    default: return { text: '待处理', variant: 'rose' };
-  }
-}
-
-watch(() => [props.projectId, props.refreshTrigger, hours.value], loadData);
+watch(() => [props.projectId, hours.value], loadData);
 watch(autoRefreshSec, resetAutoRefresh);
 
 onMounted(() => {
@@ -160,7 +149,7 @@ onBeforeUnmount(() => {
               {{ (stats?.totalEvents24h ?? 0).toLocaleString() }}
             </div>
             <div class="mt-1 text-xs text-muted-foreground">
-              累计摄取 {{ (stats?.totalIngestedSinceBoot ?? 0).toLocaleString() }} 条
+              {{ (stats?.totalIngestedSinceBoot ?? 0) > 0 ? `启动累计摄取 ${(stats?.totalIngestedSinceBoot ?? 0).toLocaleString()} 条` : '点击进入日志中心检索' }}
             </div>
           </div>
           <div class="w-24 shrink-0 sm:w-28">
@@ -230,7 +219,7 @@ onBeforeUnmount(() => {
               {{ (stats?.affectedUsers24h ?? 0).toLocaleString() }}
             </div>
             <div class="mt-1 text-xs text-muted-foreground">
-              实时队列积压 {{ stats?.queuedInPipeline ?? 0 }} 条
+              {{ !projectId && (stats?.totalIngestedSinceBoot ?? 0) > 0 ? `实时队列积压 ${stats?.queuedInPipeline ?? 0} 条` : `近 ${hours}h 独立用户去重` }}
             </div>
           </div>
         </div>

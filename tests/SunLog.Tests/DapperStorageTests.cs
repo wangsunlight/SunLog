@@ -180,5 +180,15 @@ public sealed class DapperStorageTests : IAsyncLifetime
         Assert.Equal(2L, buckets.Sum(b => b.TotalCount));
         Assert.Equal(1, await _store.PurgeOlderThanAsync(now.AddSeconds(1), "B"));
         Assert.Equal("A", Assert.Single((await _store.QueryEventsAsync(filter with { Search = "payment" })).Items).ProjectId);
+
+        // Verify seeded default project and Fixed -> Regressed issue lifecycle
+        Assert.Contains(await _store.GetProjectsAsync(), p => p.Id == "proj-default" && p.ApiKey == "sl_demo_default_key_sunlog");
+        var stackA = (await _store.GetStackByHashAsync("A", "hash"))!;
+        await _store.UpdateStackStatusAsync(stackA.Id, IssueStatus.Fixed, "1.0.1");
+        var regressed = await _store.UpsertStackOccurrenceAsync(new("A", "hash", "payment", null, "charge",
+            "service", "production", LogEventLevel.Error, "1.0.2", now.AddMinutes(1), "A-reg", "u2"));
+        Assert.True(regressed!.IsRegressed);
+        Assert.Equal(IssueStatus.Regressed, regressed.Stack.Status);
+        Assert.Equal(2, regressed.Stack.TotalOccurrences);
     }
 }
