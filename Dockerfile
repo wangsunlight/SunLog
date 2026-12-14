@@ -11,7 +11,7 @@ RUN mkdir -p /src/src/SunLog.Server/wwwroot && npm run build
 # =============================================================================
 # Stage 2: Build .NET 10 SunLog.Server (native host build; portable IL + multi-RID runtimes)
 # =============================================================================
-FROM --platform=$BUILDPLATFORM mcr.microsoft.com/dotnet/sdk:10.0-alpine AS dotnet-build
+FROM --platform=$BUILDPLATFORM mcr.microsoft.com/dotnet/sdk:10.0-noble AS dotnet-build
 WORKDIR /src
 COPY Directory.Build.props Directory.Packages.props ./
 COPY src/ src/
@@ -22,12 +22,16 @@ RUN dotnet restore src/SunLog.Server/SunLog.Server.csproj
 RUN dotnet publish src/SunLog.Server/SunLog.Server.csproj -c Release -o /app/publish --no-restore
 
 # =============================================================================
-# Stage 3: Minimal Alpine Runtime Image
+# Stage 3: Ubuntu 24.04 LTS (glibc) Runtime Image
+# Avoids Alpine 3.24 / musl 1.2.6 pwritev2(RWF_NOAPPEND) -> EPERM (SQLITE_IOERR_WRITE 778)
+# on older Linux kernels (e.g. CentOS 7 kernel 3.10) under Docker's default seccomp profile.
 # =============================================================================
-FROM mcr.microsoft.com/dotnet/aspnet:10.0-alpine AS runtime
+FROM mcr.microsoft.com/dotnet/aspnet:10.0-noble AS runtime
 WORKDIR /app
 
-RUN apk add --no-cache icu-libs curl \
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends curl \
+    && rm -rf /var/lib/apt/lists/* \
     && mkdir -p /app/data/wal
 
 ENV DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=false \
