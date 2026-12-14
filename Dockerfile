@@ -1,17 +1,17 @@
 # =============================================================================
 # Stage 1: Build Vue 3 + TypeScript + Tailwind + ECharts Console
 # =============================================================================
-FROM node:22-alpine AS web-build
+FROM --platform=$BUILDPLATFORM node:22-alpine AS web-build
 WORKDIR /src/web
 COPY web/package.json web/package-lock.json* ./
-RUN npm ci --no-audit --no-fund || npm install --no-audit --no-fund
+RUN npm ci --no-audit --no-fund
 COPY web/ ./
 RUN mkdir -p /src/src/SunLog.Server/wwwroot && npm run build
 
 # =============================================================================
-# Stage 2: Build .NET 10 SunLog.Server
+# Stage 2: Build .NET 10 SunLog.Server (native host build; portable IL + multi-RID runtimes)
 # =============================================================================
-FROM mcr.microsoft.com/dotnet/sdk:10.0-alpine AS dotnet-build
+FROM --platform=$BUILDPLATFORM mcr.microsoft.com/dotnet/sdk:10.0-alpine AS dotnet-build
 WORKDIR /src
 COPY Directory.Build.props Directory.Packages.props ./
 COPY src/ src/
