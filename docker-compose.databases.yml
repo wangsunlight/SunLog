@@ -28,7 +28,7 @@ services:
       retries: 10
 
   sunlog-postgres:
-    image: ${SUNLOG_IMAGE:-18272903310/sunlog:latest}
+    image: ${SUNLOG_IMAGE:-wsunlight55/sunlog:latest}
     profiles: ["postgres"]
     restart: unless-stopped
     depends_on:
@@ -66,7 +66,7 @@ services:
       retries: 15
 
   sunlog-mysql:
-    image: ${SUNLOG_IMAGE:-18272903310/sunlog:latest}
+    image: ${SUNLOG_IMAGE:-wsunlight55/sunlog:latest}
     profiles: ["mysql"]
     restart: unless-stopped
     depends_on:
@@ -103,7 +103,7 @@ services:
       retries: 15
 
   sunlog-clickhouse:
-    image: ${SUNLOG_IMAGE:-18272903310/sunlog:latest}
+    image: ${SUNLOG_IMAGE:-wsunlight55/sunlog:latest}
     profiles: ["clickhouse"]
     restart: unless-stopped
     depends_on:
@@ -146,7 +146,7 @@ services:
       retries: 20
 
   sunlog-doris:
-    image: ${SUNLOG_IMAGE:-18272903310/sunlog:latest}
+    image: ${SUNLOG_IMAGE:-wsunlight55/sunlog:latest}
     profiles: ["doris"]
     restart: unless-stopped
     depends_on:

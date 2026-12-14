@@ -9,7 +9,7 @@
 [![.NET 10](https://img.shields.io/badge/.NET-10.0-512BD4?logo=dotnet)](https://dotnet.microsoft.com/)
 [![Vue 3](https://img.shields.io/badge/Vue-3.5-4FC08D?logo=vuedotjs)](https://vuejs.org/)
 [![NuGet](https://img.shields.io/nuget/v/SunLog.Sdk.AspNetCore?label=NuGet&logo=nuget&color=004880)](https://www.nuget.org/packages/SunLog.Sdk.AspNetCore)
-[![Docker Hub](https://img.shields.io/docker/v/18272903310/sunlog?sort=semver&label=Docker%20Hub&logo=docker&color=2496ED)](https://hub.docker.com/r/18272903310/sunlog)
+[![Docker Hub](https://img.shields.io/docker/v/wsunlight55/sunlog?sort=semver&label=Docker%20Hub&logo=docker&color=2496ED)](https://hub.docker.com/r/wsunlight55/sunlog)
 [![GHCR](https://img.shields.io/badge/GHCR-wangsunlight%2Fsunlog-24292F?logo=github)](https://github.com/wangsunlight/SunLog/pkgs/container/sunlog)
 [![MCP Ready](https://img.shields.io/badge/MCP-Streamable%20HTTP-2563EB)](./README.zh-CN.md#-内置-mcp-server直连开发-ide)
 [![License](https://img.shields.io/badge/License-Apache%202.0-10B981)](./LICENSE)
@@ -126,7 +126,7 @@ docker run -d --name sunlog \
   -v sunlog_data:/app/data \
   -e SUNLOG_ADMIN_PASSWORD="ChangeMe#2026" \
   --restart unless-stopped \
-  18272903310/sunlog:latest
+  wsunlight55/sunlog:latest
 
 # 方式二：GitHub Container Registry (GHCR)
 docker run -d --name sunlog \
@@ -147,7 +147,7 @@ docker compose up -d
 
 浏览器访问 **`http://localhost:5100`**，使用默认管理员账号 **`admin` / `admin123`**（或你通过 `SUNLOG_ADMIN_PASSWORD` 指定的密码）登录，在 **项目管理** 中获取 API Key 后即可接入 `.NET SDK`、`@sunlog/browser`、OTLP 或 CLEF。
 
-> **Docker Hub**：[`18272903310/sunlog`](https://hub.docker.com/r/18272903310/sunlog) · **GHCR**：[`ghcr.io/wangsunlight/sunlog`](https://github.com/wangsunlight/SunLog/pkgs/container/sunlog) · **默认示例项目 API Key**：`sl_demo_default_key_sunlog`
+> **Docker Hub**：[`wsunlight55/sunlog`](https://hub.docker.com/r/wsunlight55/sunlog) · **GHCR**：[`ghcr.io/wangsunlight/sunlog`](https://github.com/wangsunlight/SunLog/pkgs/container/sunlog) · **默认示例项目 API Key**：`sl_demo_default_key_sunlog`
 
 ---
 

@@ -1,6 +1,6 @@
 services:
   sunlog:
-    image: ${SUNLOG_IMAGE:-18272903310/sunlog:latest}
+    image: ${SUNLOG_IMAGE:-wsunlight55/sunlog:latest}
     # Or use GHCR: SUNLOG_IMAGE=ghcr.io/wangsunlight/sunlog:latest docker compose up -d
     container_name: sunlog
     restart: unless-stopped
