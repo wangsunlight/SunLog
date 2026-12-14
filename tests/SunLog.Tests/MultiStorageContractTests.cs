@@ -71,6 +71,24 @@ public sealed class MultiStorageContractTests
     }
 
     [Fact]
+    public async Task DorisStreamLoad_AutoDerivesEndpointDatabaseAndCredentialsFromConnectionString()
+    {
+        var handler = new FakeDorisRedirectHandler();
+        using var httpClient = new HttpClient(handler);
+        var doris = new DorisEventStore(
+            mysqlQueryConnectionString: "Server=doris-fe;Port=9030;Database=prod_logs;Uid=doris_admin;Pwd=doris_secret;",
+            httpClient: httpClient);
+
+        await doris.WriteBatchAsync([new LogEvent { Id = "doris-auto-1", ProjectId = "proj-default", Message = "auto-derived" }]);
+
+        Assert.Equal(2, handler.Requests.Count);
+        Assert.Equal("http://doris-fe:8030/api/prod_logs/sunlog_events/_stream_load", handler.Requests[0].Uri);
+        var expectedAuth = Convert.ToBase64String(Encoding.UTF8.GetBytes("doris_admin:doris_secret"));
+        Assert.Equal(expectedAuth, handler.Requests[0].AuthParam);
+        Assert.Equal(expectedAuth, handler.Requests[1].AuthParam);
+    }
+
+    [Fact]
     public async Task DorisStreamLoad_RejectsPartialRowLoad_AndAcceptsIdempotentExistingFinishedLabel()
     {
         var partialHandler = new CustomResponseHandler(
@@ -160,19 +178,19 @@ public sealed class MultiStorageContractTests
 
     private sealed class FakeDorisRedirectHandler : HttpMessageHandler
     {
-        public List<(string Uri, string? AuthScheme, string? FormatHeader, string? MaxFilterRatioHeader, string Body)> Requests { get; } = [];
+        public List<(string Uri, string? AuthScheme, string? AuthParam, string? FormatHeader, string? MaxFilterRatioHeader, string Body)> Requests { get; } = [];
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
             var body = request.Content is null ? "" : await request.Content.ReadAsStringAsync(cancellationToken);
             var format = request.Headers.TryGetValues("format", out var fv) ? fv.FirstOrDefault() : null;
             var maxFilter = request.Headers.TryGetValues("max_filter_ratio", out var mf) ? mf.FirstOrDefault() : null;
-            Requests.Add((request.RequestUri!.ToString(), request.Headers.Authorization?.Scheme, format, maxFilter, body));
+            Requests.Add((request.RequestUri!.ToString(), request.Headers.Authorization?.Scheme, request.Headers.Authorization?.Parameter, format, maxFilter, body));
 
             if (request.RequestUri.Host == "doris-fe")
             {
                 var redirect = new HttpResponseMessage(HttpStatusCode.TemporaryRedirect);
-                redirect.Headers.Location = new Uri("http://doris-be:8040/api/sunlog/sunlog_events/_stream_load");
+                redirect.Headers.Location = new Uri($"http://doris-be:8040{request.RequestUri.AbsolutePath}");
                 return redirect;
             }
 

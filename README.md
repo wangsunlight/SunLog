@@ -123,7 +123,7 @@ Pull and run the pre-built multi-arch (`linux/amd64` + `linux/arm64`) image dire
 # Option 1: Docker Hub (Official)
 docker run -d --name sunlog \
   -p 5100:5100 \
-  -v sunlog_data:/app/data \
+  -v ./sunlog-data:/app/data \
   -e SUNLOG_ADMIN_PASSWORD="ChangeMe#2026" \
   --restart unless-stopped \
   wsunlight55/sunlog:latest
@@ -131,11 +131,13 @@ docker run -d --name sunlog \
 # Option 2: GitHub Container Registry (GHCR)
 docker run -d --name sunlog \
   -p 5100:5100 \
-  -v sunlog_data:/app/data \
+  -v ./sunlog-data:/app/data \
   -e SUNLOG_ADMIN_PASSWORD="ChangeMe#2026" \
   --restart unless-stopped \
   ghcr.io/wangsunlight/sunlog:latest
 ```
+
+> On Linux hosts, ensure the mounted folder is writable by the non-root container user (UID `1654`): `mkdir -p ./sunlog-data && chown -R 1654:1654 ./sunlog-data`.
 
 Open **`http://localhost:5100`** and sign in with **`admin` / `admin123`** (or your configured `SUNLOG_ADMIN_PASSWORD`). Copy your project API key from **Projects** and start shipping logs via `.NET SDK`, `@sunlog/browser`, OTLP, or CLEF.
 
@@ -160,36 +162,35 @@ Switch storage engines purely via `SUNLOG_STORAGE_PROVIDER` on the same `wsunlig
 
 ```bash
 # MySQL 8+
-docker run -d --name sunlog -p 5100:5100 -v sunlog_data:/app/data --restart unless-stopped \
+docker run -d --name sunlog -p 5100:5100 -v ./sunlog-data:/app/data --restart unless-stopped \
   -e SUNLOG_STORAGE_PROVIDER=mysql \
   -e SUNLOG_STORAGE_CONNECTION="Server=mysql-host;Port=3306;Database=sunlog;Uid=sunlog;Pwd=your_pass;" \
   -e SUNLOG_ADMIN_PASSWORD="ChangeMe#2026" \
   wsunlight55/sunlog:latest
 
 # PostgreSQL 15+
-docker run -d --name sunlog -p 5100:5100 -v sunlog_data:/app/data --restart unless-stopped \
+docker run -d --name sunlog -p 5100:5100 -v ./sunlog-data:/app/data --restart unless-stopped \
   -e SUNLOG_STORAGE_PROVIDER=postgres \
   -e SUNLOG_STORAGE_CONNECTION="Host=pg-host;Port=5432;Database=sunlog;Username=sunlog;Password=your_pass" \
   -e SUNLOG_ADMIN_PASSWORD="ChangeMe#2026" \
   wsunlight55/sunlog:latest
 
 # ClickHouse (metadata auto-persisted in embedded SQLite)
-docker run -d --name sunlog -p 5100:5100 -v sunlog_data:/app/data --restart unless-stopped \
+docker run -d --name sunlog -p 5100:5100 -v ./sunlog-data:/app/data --restart unless-stopped \
   -e SUNLOG_STORAGE_PROVIDER=clickhouse \
   -e SUNLOG_STORAGE_CONNECTION="Host=ch-host;Port=8123;Database=sunlog;Username=default;Password=your_pass" \
   -e SUNLOG_ADMIN_PASSWORD="ChangeMe#2026" \
   wsunlight55/sunlog:latest
 
-# Apache Doris (metadata auto-persisted in embedded SQLite)
-docker run -d --name sunlog -p 5100:5100 -v sunlog_data:/app/data --restart unless-stopped \
+# Apache Doris (Stream Load URL http://<Server>:8030, DB & credentials auto-derived from connection string; metadata auto-persisted in embedded SQLite)
+docker run -d --name sunlog -p 5100:5100 -v ./sunlog-data:/app/data --restart unless-stopped \
   -e SUNLOG_STORAGE_PROVIDER=doris \
   -e SUNLOG_STORAGE_CONNECTION="Server=doris-fe;Port=9030;Database=sunlog;Uid=root;Pwd=your_pass;" \
-  -e SUNLOG_DORIS_STREAM_LOAD_URL="http://doris-fe:8030" \
-  -e SUNLOG_DORIS_USER=root \
-  -e SUNLOG_DORIS_PASSWORD="your_pass" \
   -e SUNLOG_ADMIN_PASSWORD="ChangeMe#2026" \
   wsunlight55/sunlog:latest
 ```
+
+> If your Apache Doris FE HTTP port is not the default `8030`, pass `-e SUNLOG_DORIS_STREAM_LOAD_URL="http://doris-fe:<port>"`.
 
 </details>
 
@@ -338,7 +339,7 @@ cd web && npm install && npm run build && cd ..
 # 2. Build @sunlog/browser SDK
 cd sdks/web/sunlog-browser && npm install && npm run build && cd ../../..
 
-# 3. Run full solution tests (83 unit, storage, pipeline, RBAC & security tests)
+# 3. Run full solution tests (84 unit, storage, pipeline, RBAC & security tests)
 dotnet test SunLog.sln -c Release
 
 # 4. Run SunLog Server locally (http://localhost:5100)

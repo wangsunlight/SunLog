@@ -379,10 +379,10 @@ public sealed record SunLogStorageOptions
     public string ConnectionString { get; init; } = "Data Source=data/sunlog.db;Cache=Shared";
     public string? EventConnectionString { get; init; }
     public string? DorisStreamLoadUrl { get; init; }
-    public string? DorisUser { get; init; } = "root";
-    public string? DorisPassword { get; init; } = string.Empty;
-    public string? DorisDatabase { get; init; } = "sunlog";
-    public string? ClickHouseDatabase { get; init; } = "sunlog";
+    public string? DorisUser { get; init; }
+    public string? DorisPassword { get; init; }
+    public string? DorisDatabase { get; init; }
+    public string? ClickHouseDatabase { get; init; }
 }
 
 public sealed record SunLogPipelineOptions

@@ -36,19 +36,28 @@ public sealed class DorisEventStore : DapperOlapStore
 
     public DorisEventStore(
         string mysqlQueryConnectionString,
-        string streamLoadBaseUrl,
-        string database = "sunlog",
-        string user = "root",
-        string password = "",
+        string? streamLoadBaseUrl = null,
+        string? database = null,
+        string? user = null,
+        string? password = null,
         HttpClient? httpClient = null) : base("doris")
     {
         _mysqlQueryConnectionString = mysqlQueryConnectionString ?? throw new ArgumentNullException(nameof(mysqlQueryConnectionString));
-        _streamLoadBaseUrl = streamLoadBaseUrl.TrimEnd('/');
-        _database = StorageHelpers.ValidateIdentifier(string.IsNullOrWhiteSpace(database) ? "sunlog" : database.Trim(), "Doris");
         var csb = new MySqlConnectionStringBuilder(_mysqlQueryConnectionString);
+        var rawHost = string.IsNullOrWhiteSpace(csb.Server) ? "localhost" : csb.Server.Trim();
+        var hostForUrl = rawHost.Contains(':') && !rawHost.StartsWith('[') ? $"[{rawHost}]" : rawHost;
+        _streamLoadBaseUrl = (string.IsNullOrWhiteSpace(streamLoadBaseUrl) ? $"http://{hostForUrl}:8030" : streamLoadBaseUrl.Trim()).TrimEnd('/');
+
+        var resolvedDb = !string.IsNullOrWhiteSpace(database)
+            ? database.Trim()
+            : (!string.IsNullOrWhiteSpace(csb.Database) ? csb.Database.Trim() : "sunlog");
+        _database = StorageHelpers.ValidateIdentifier(resolvedDb, "Doris");
         _targetFingerprint = StorageHelpers.ComputeTargetFingerprint("doris", $"{csb.Server}:{csb.Port}/{_database}");
-        _user = string.IsNullOrWhiteSpace(user) ? "root" : user;
-        _password = password ?? string.Empty;
+
+        _user = !string.IsNullOrWhiteSpace(user)
+            ? user
+            : (!string.IsNullOrWhiteSpace(csb.UserID) ? csb.UserID : "root");
+        _password = password ?? csb.Password ?? string.Empty;
         _ownsHttp = httpClient is null;
         _http = httpClient ?? new HttpClient(new HttpClientHandler { AllowAutoRedirect = false }) { Timeout = TimeSpan.FromSeconds(30) };
     }

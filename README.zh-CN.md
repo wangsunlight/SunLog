@@ -123,7 +123,7 @@ flowchart LR
 # 方式一：Docker Hub 官方镜像
 docker run -d --name sunlog \
   -p 5100:5100 \
-  -v sunlog_data:/app/data \
+  -v ./sunlog-data:/app/data \
   -e SUNLOG_ADMIN_PASSWORD="ChangeMe#2026" \
   --restart unless-stopped \
   wsunlight55/sunlog:latest
@@ -131,11 +131,13 @@ docker run -d --name sunlog \
 # 方式二：GitHub Container Registry (GHCR)
 docker run -d --name sunlog \
   -p 5100:5100 \
-  -v sunlog_data:/app/data \
+  -v ./sunlog-data:/app/data \
   -e SUNLOG_ADMIN_PASSWORD="ChangeMe#2026" \
   --restart unless-stopped \
   ghcr.io/wangsunlight/sunlog:latest
 ```
+
+> Linux 宿主机首次挂载本地目录请先授权给非 root 容器用户（UID `1654`）：`mkdir -p ./sunlog-data && chown -R 1654:1654 ./sunlog-data`（Windows / macOS Docker Desktop 直接运行即可）。
 
 浏览器访问 **`http://localhost:5100`**，使用默认管理员账号 **`admin` / `admin123`**（或你通过 `SUNLOG_ADMIN_PASSWORD` 指定的密码）登录，在 **项目管理** 中获取 API Key 后即可接入 `.NET SDK`、`@sunlog/browser`、OTLP 或 CLEF。
 
@@ -160,36 +162,35 @@ docker run -d --name sunlog \
 
 ```bash
 # MySQL 8+
-docker run -d --name sunlog -p 5100:5100 -v sunlog_data:/app/data --restart unless-stopped \
+docker run -d --name sunlog -p 5100:5100 -v ./sunlog-data:/app/data --restart unless-stopped \
   -e SUNLOG_STORAGE_PROVIDER=mysql \
   -e SUNLOG_STORAGE_CONNECTION="Server=mysql-host;Port=3306;Database=sunlog;Uid=sunlog;Pwd=your_pass;" \
   -e SUNLOG_ADMIN_PASSWORD="ChangeMe#2026" \
   wsunlight55/sunlog:latest
 
 # PostgreSQL 15+
-docker run -d --name sunlog -p 5100:5100 -v sunlog_data:/app/data --restart unless-stopped \
+docker run -d --name sunlog -p 5100:5100 -v ./sunlog-data:/app/data --restart unless-stopped \
   -e SUNLOG_STORAGE_PROVIDER=postgres \
   -e SUNLOG_STORAGE_CONNECTION="Host=pg-host;Port=5432;Database=sunlog;Username=sunlog;Password=your_pass" \
   -e SUNLOG_ADMIN_PASSWORD="ChangeMe#2026" \
   wsunlight55/sunlog:latest
 
 # ClickHouse（元数据自动存容器内置 SQLite）
-docker run -d --name sunlog -p 5100:5100 -v sunlog_data:/app/data --restart unless-stopped \
+docker run -d --name sunlog -p 5100:5100 -v ./sunlog-data:/app/data --restart unless-stopped \
   -e SUNLOG_STORAGE_PROVIDER=clickhouse \
   -e SUNLOG_STORAGE_CONNECTION="Host=ch-host;Port=8123;Database=sunlog;Username=default;Password=your_pass" \
   -e SUNLOG_ADMIN_PASSWORD="ChangeMe#2026" \
   wsunlight55/sunlog:latest
 
-# Apache Doris（元数据自动存容器内置 SQLite）
-docker run -d --name sunlog -p 5100:5100 -v sunlog_data:/app/data --restart unless-stopped \
+# Apache Doris（自动从连接串推导 http://<Server>:8030 Stream Load、库名与账密；元数据自动存容器内置 SQLite）
+docker run -d --name sunlog -p 5100:5100 -v ./sunlog-data:/app/data --restart unless-stopped \
   -e SUNLOG_STORAGE_PROVIDER=doris \
   -e SUNLOG_STORAGE_CONNECTION="Server=doris-fe;Port=9030;Database=sunlog;Uid=root;Pwd=your_pass;" \
-  -e SUNLOG_DORIS_STREAM_LOAD_URL="http://doris-fe:8030" \
-  -e SUNLOG_DORIS_USER=root \
-  -e SUNLOG_DORIS_PASSWORD="your_pass" \
   -e SUNLOG_ADMIN_PASSWORD="ChangeMe#2026" \
   wsunlight55/sunlog:latest
 ```
+
+> 如你的 Apache Doris FE HTTP 端口不是默认的 `8030`，额外传入 `-e SUNLOG_DORIS_STREAM_LOAD_URL="http://doris-fe:<端口>"` 即可覆盖。
 
 </details>
 
@@ -338,7 +339,7 @@ cd web && npm install && npm run build && cd ..
 # 2. 构建前端浏览器 SDK
 cd sdks/web/sunlog-browser && npm install && npm run build && cd ../../..
 
-# 3. 运行全套单元测试、安全回归与端到端集成测试（83 项测试）
+# 3. 运行全套单元测试、安全回归与端到端集成测试（84 项测试）
 dotnet test SunLog.sln -c Release
 
 # 4. 启动服务端（默认监听 http://localhost:5100）

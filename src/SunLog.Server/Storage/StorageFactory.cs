@@ -80,13 +80,13 @@ public static class StorageFactory
         {
             "mysql" => new MySqlSunLogStorage(connectionString),
             "postgres" => new PostgresSunLogStorage(connectionString),
-            "clickhouse" => new ClickHouseEventStore(connectionString, options.ClickHouseDatabase ?? "sunlog"),
+            "clickhouse" => new ClickHouseEventStore(connectionString, options.ClickHouseDatabase),
             "doris" => new DorisEventStore(
                 mysqlQueryConnectionString: connectionString,
-                streamLoadBaseUrl: options.DorisStreamLoadUrl ?? "http://localhost:8030",
-                database: options.DorisDatabase ?? "sunlog",
-                user: options.DorisUser ?? "root",
-                password: options.DorisPassword ?? string.Empty),
+                streamLoadBaseUrl: options.DorisStreamLoadUrl,
+                database: options.DorisDatabase,
+                user: options.DorisUser,
+                password: options.DorisPassword),
             _ => new SqliteSunLogStorage(connectionString)
         };
     }

@@ -17,15 +17,18 @@ public sealed class ClickHouseEventStore : DapperOlapStore
     private readonly string _targetFingerprint;
     private readonly HttpClient? _httpClient;
 
-    public ClickHouseEventStore(string connectionString, string database = "sunlog") : base("clickhouse")
+    public ClickHouseEventStore(string connectionString, string? database = null) : base("clickhouse")
     {
         _connectionString = connectionString ?? throw new ArgumentNullException(nameof(connectionString));
-        _database = StorageHelpers.ValidateIdentifier(string.IsNullOrWhiteSpace(database) ? "sunlog" : database.Trim(), "ClickHouse");
         var csb = new ClickHouseConnectionStringBuilder(_connectionString);
+        var resolvedDb = !string.IsNullOrWhiteSpace(database)
+            ? database.Trim()
+            : (!string.IsNullOrWhiteSpace(csb.Database) ? csb.Database.Trim() : "sunlog");
+        _database = StorageHelpers.ValidateIdentifier(resolvedDb, "ClickHouse");
         _targetFingerprint = StorageHelpers.ComputeTargetFingerprint("clickhouse", $"{csb.Host}:{csb.Port}/{_database}");
     }
 
-    public ClickHouseEventStore(string connectionString, string database, HttpClient httpClient)
+    public ClickHouseEventStore(string connectionString, string? database, HttpClient httpClient)
         : this(connectionString, database)
     {
         _httpClient = httpClient ?? throw new ArgumentNullException(nameof(httpClient));

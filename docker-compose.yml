@@ -16,7 +16,4 @@ services:
       # SUNLOG_TOKEN_SECRET: "change_me_random_32_char_secret"
       # SUNLOG_REQUIRE_API_KEY: "true"
     volumes:
-      - sunlog_data:/app/data
-
-volumes:
-  sunlog_data:
+      - ./sunlog-data:/app/data
