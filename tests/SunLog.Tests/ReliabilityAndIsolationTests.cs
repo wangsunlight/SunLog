@@ -36,6 +36,7 @@ public sealed class ReliabilityAndIsolationTests
         {
             using var store = new SqliteSunLogStorage($"Data Source={dbPath};Cache=Shared");
             await store.InitializeAsync();
+            await TestHarness.SeedProjectAsync(store);
 
             var ev1 = new LogEvent
             {
@@ -98,6 +99,7 @@ public sealed class ReliabilityAndIsolationTests
         {
             using var store = new SqliteSunLogStorage($"Data Source={dbPath};Cache=Shared");
             await store.InitializeAsync();
+            await TestHarness.SeedProjectAsync(store);
 
             using var httpClient = new HttpClient();
             var pipeline = TestHarness.CreatePipeline(store, store, dir, httpClient, enableWal: false);
@@ -144,6 +146,7 @@ public sealed class ReliabilityAndIsolationTests
         {
             using var store = new SqliteSunLogStorage($"Data Source={dbPath};Cache=Shared");
             await store.InitializeAsync();
+            await TestHarness.SeedProjectAsync(store);
 
             await store.UpsertAlertRuleAsync(new AlertRule
             {
@@ -200,6 +203,7 @@ public sealed class ReliabilityAndIsolationTests
         {
             using var store = new SqliteSunLogStorage($"Data Source={dbPath};Cache=Shared");
             await store.InitializeAsync();
+            await TestHarness.SeedProjectAsync(store);
 
             await store.UpsertProjectAsync(new ProjectInfo { Id = "proj-short", Name = "短期项目", Slug = "short", ApiKey = "sl_short_key_1234567890123456", RetentionDays = 7 });
             await store.UpsertProjectAsync(new ProjectInfo { Id = "proj-long", Name = "长期项目", Slug = "long", ApiKey = "sl_long_key_12345678901234567", RetentionDays = 90 });

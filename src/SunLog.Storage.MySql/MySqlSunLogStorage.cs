@@ -22,6 +22,28 @@ public sealed class MySqlSunLogStorage : DapperRelationalStore
         _targetFingerprint = StorageHelpers.ComputeTargetFingerprint("mysql", $"{csb.Server}:{csb.Port}/{csb.Database}");
     }
 
+    public static string BuildConnectionString(
+        string? host,
+        int? port = null,
+        string? database = null,
+        string? user = null,
+        string? password = null,
+        bool? ssl = null)
+    {
+        var resolvedPort = StorageHelpers.ValidatePort(port, 3306, "MySQL");
+        var csb = new MySqlConnectionStringBuilder
+        {
+            Server = string.IsNullOrWhiteSpace(host) ? "localhost" : host.Trim(),
+            Port = (uint)resolvedPort,
+            Database = string.IsNullOrWhiteSpace(database) ? "sunlog" : database.Trim(),
+            UserID = string.IsNullOrWhiteSpace(user) ? "root" : user.Trim(),
+            Password = password ?? string.Empty
+        };
+        if (ssl.HasValue)
+            csb.SslMode = ssl.Value ? MySqlSslMode.Required : MySqlSslMode.None;
+        return csb.ConnectionString;
+    }
+
     public override string TargetFingerprint => _targetFingerprint;
 
     public static string BuildSchemaDdl() => """
@@ -219,6 +241,29 @@ public sealed class MySqlSunLogStorage : DapperRelationalStore
 
     protected override DbConnection CreateConnection() => new MySqlConnection(_connectionString);
     protected override string SchemaSql => BuildSchemaDdl();
+
+    public override async Task InitializeAsync(CancellationToken ct = default)
+    {
+        var csb = new MySqlConnectionStringBuilder(_connectionString);
+        if (!string.IsNullOrWhiteSpace(csb.Database))
+        {
+            var dbName = StorageHelpers.ValidateIdentifier(csb.Database.Trim(), "MySQL");
+            try
+            {
+                var bootstrapCsb = new MySqlConnectionStringBuilder(_connectionString) { Database = string.Empty };
+                await using var bootstrap = new MySqlConnection(bootstrapCsb.ConnectionString);
+                await bootstrap.OpenAsync(ct);
+                await bootstrap.ExecuteAsync(Command(
+                    $"CREATE DATABASE IF NOT EXISTS `{dbName}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci", ct));
+            }
+            catch (MySqlException)
+            {
+                // Managed DB users may lack server-level CREATE DATABASE privileges when the target DB already exists
+            }
+        }
+
+        await base.InitializeAsync(ct);
+    }
 
     public override Task<HashSet<string>> WriteBatchIdempotentAsync(IReadOnlyList<LogEvent> events, CancellationToken ct = default)
     {

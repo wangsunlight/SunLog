@@ -27,7 +27,7 @@ internal static class TestHarness
         {
             b.UseEnvironment("Testing");
             b.UseSetting("SunLog:Storage:Provider", "sqlite");
-            b.UseSetting("SunLog:Storage:ConnectionString", $"Data Source={Path.Combine(tempDir, dbFileName)};Cache=Shared");
+            b.UseSetting("SunLog:Storage:Sqlite:Path", Path.Combine(tempDir, dbFileName));
             b.UseSetting("SunLog:Pipeline:WalDirectory", Path.Combine(tempDir, "wal"));
             b.UseSetting("SunLog:Pipeline:FlushIntervalMs", "60000");
             b.UseSetting("SunLog:Security:InitialAdminPassword", "admin123");
@@ -67,6 +67,28 @@ internal static class TestHarness
         return JsonDocument.Parse(text);
     }
 
+    public static Task<ProjectInfo> SeedProjectAsync(
+        ISunLogMetadataStore meta,
+        string id = "proj-default",
+        string apiKey = "sl_test_project_key")
+        => meta.UpsertProjectAsync(new ProjectInfo
+        {
+            Id = id,
+            Name = $"Test Project ({id})",
+            Slug = id,
+            Platform = "universal",
+            ApiKey = apiKey
+        });
+
+    public static async Task<ProjectInfo> CreateProjectAsync(HttpClient adminClient, string name = "测试项目")
+    {
+        var resp = await adminClient.PostAsJsonAsync("/api/projects", new { name });
+        Assert.Equal(HttpStatusCode.Created, resp.StatusCode);
+        var project = await resp.Content.ReadFromJsonAsync<ProjectInfo>(SunLogJson.Default);
+        Assert.NotNull(project);
+        return project!;
+    }
+
     public static SunLogIngestionPipeline CreatePipeline(
         ISunLogMetadataStore meta,
         ISunLogEventStore events,
@@ -93,7 +115,9 @@ internal class DelegatingMetadataStore(ISunLogMetadataStore inner) : ISunLogMeta
     public virtual Task<ProjectInfo?> GetProjectByApiKeyAsync(string apiKey, CancellationToken ct = default) => inner.GetProjectByApiKeyAsync(apiKey, ct);
     public virtual Task<ProjectInfo> UpsertProjectAsync(ProjectInfo project, CancellationToken ct = default) => inner.UpsertProjectAsync(project, ct);
     public virtual Task DeleteProjectAsync(string projectId, CancellationToken ct = default) => inner.DeleteProjectAsync(projectId, ct);
+    public virtual bool SupportsBatchedStackUpsert => inner.SupportsBatchedStackUpsert;
     public virtual Task<StackUpsertResult?> UpsertStackOccurrenceAsync(StackOccurrenceUpdate update, CancellationToken ct = default) => inner.UpsertStackOccurrenceAsync(update, ct);
+    public virtual Task<List<StackUpsertResult?>> UpsertStackOccurrencesBatchAsync(IReadOnlyList<StackOccurrenceUpdate> updates, CancellationToken ct = default) => inner.UpsertStackOccurrencesBatchAsync(updates, ct);
     public virtual Task<PagedResult<IssueStack>> QueryStacksAsync(StackQuery query, CancellationToken ct = default) => inner.QueryStacksAsync(query, ct);
     public virtual Task<IssueStack?> GetStackAsync(string stackId, CancellationToken ct = default) => inner.GetStackAsync(stackId, ct);
     public virtual Task UpdateStackStatusAsync(string stackId, IssueStatus status, DateTimeOffset? snoozeUntil = null, CancellationToken ct = default) => inner.UpdateStackStatusAsync(stackId, status, snoozeUntil, ct);

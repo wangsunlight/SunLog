@@ -1,8 +1,26 @@
 using System.Globalization;
+using System.Reflection;
 using SunLog.Core.Models;
 using SunLog.Core.Storage;
 
 namespace SunLog.Server.Services;
+
+public static class SunLogVersion
+{
+    public static string Current { get; } = ResolveVersion();
+
+    private static string ResolveVersion()
+    {
+        var asm = typeof(SunLogVersion).Assembly;
+        var info = asm.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion;
+        if (!string.IsNullOrWhiteSpace(info))
+        {
+            var plusIdx = info.IndexOf('+');
+            return plusIdx > 0 ? info[..plusIdx] : info;
+        }
+        return asm.GetName().Version?.ToString(3) ?? "0.0.0";
+    }
+}
 
 /// <summary>
 /// Owns instantiated storage backends so ASP.NET Core DI disposes them cleanly on shutdown

@@ -252,14 +252,15 @@ public sealed class UserAuthAndRbacTests
             var deleteSelf = await adminHttp.DeleteAsync($"/api/users/{adminProfile.Id}");
             Assert.Equal(HttpStatusCode.BadRequest, deleteSelf.StatusCode);
 
-            // Create temporary developer
+            // Create project and temporary developer scoped to it
+            var proj = await TestHarness.CreateProjectAsync(adminHttp, "RBAC 临时项目");
             var createResp = await adminHttp.PostAsJsonAsync("/api/users", new
             {
                 username = "temp_dev",
                 password = "TempPassword#1",
                 displayName = "Temp Dev",
                 role = "developer",
-                projectIds = new[] { "proj-default" }
+                projectIds = new[] { proj.Id }
             });
             Assert.Equal(HttpStatusCode.Created, createResp.StatusCode);
             var tempUser = await createResp.Content.ReadFromJsonAsync<UserProfile>(SunLogJson.Default);

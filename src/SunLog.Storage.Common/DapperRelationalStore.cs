@@ -73,15 +73,6 @@ public abstract partial class DapperRelationalStore(string providerName)
         {
             await db.ExecuteAsync(Command(SchemaSql, ct));
         }
-
-        if (await db.ExecuteScalarAsync<long>(Command("SELECT COUNT(*) FROM sunlog_projects", ct)) == 0)
-        {
-            await SaveProjectAsync(db, new ProjectInfo
-            {
-                Id = "proj-default", Name = "默认示例项目", Slug = "default",
-                Platform = "universal", ApiKey = "sl_demo_default_key_sunlog"
-            }, ct);
-        }
     }
 
     public override Task InitializeAsync(CancellationToken ct = default)

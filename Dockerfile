@@ -37,7 +37,7 @@ RUN apt-get update \
 ENV DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=false \
     ASPNETCORE_URLS=http://0.0.0.0:5100 \
     SUNLOG_STORAGE_PROVIDER=sqlite \
-    SUNLOG_STORAGE_CONNECTION="Data Source=/app/data/sunlog.db"
+    SUNLOG_SQLITE_PATH=/app/data/sunlog.db
 
 COPY --from=dotnet-build /app/publish ./
 

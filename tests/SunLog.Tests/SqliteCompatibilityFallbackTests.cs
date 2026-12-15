@@ -184,7 +184,7 @@ public sealed class SqliteCompatibilityFallbackTests
 
         Assert.Equal("memory", store.ActiveProfileName);
         Assert.Null(store.FallbackReason);
-        Assert.Contains(await store.GetProjectsAsync(), p => p.Id == "proj-default");
+        Assert.Empty(await store.GetProjectsAsync());
     }
 
     private static void CleanupSqliteFiles(string path)

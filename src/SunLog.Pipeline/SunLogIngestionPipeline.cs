@@ -625,6 +625,9 @@ public sealed class SunLogIngestionPipeline : BackgroundService
 
         var newlyInsertedEvents = new List<LogEvent>(insertedIds.Count);
         var upserts = new List<StackUpsertResult>();
+        var batchedStackCandidates = _metadataStore.SupportsBatchedStackUpsert
+            ? new List<(LogEvent Event, StackOccurrenceUpdate Update)>()
+            : null;
 
         foreach (var ev in activePrepared)
         {
@@ -664,28 +667,61 @@ public sealed class SunLogIngestionPipeline : BackgroundService
                     }
                 }
 
-                try
+                if (batchedStackCandidates is not null)
                 {
-                    // Atomically claims event_id in sunlog_stack_events inside the stack transaction:
-                    // - Missing stack occurrence after crash/restart -> claimed & recovered accurately!
-                    // - Already-aggregated duplicate or mutated duplicate ID -> returns null (no double-count, no 2nd stack!)
-                    var res = await _metadataStore.UpsertStackOccurrenceAsync(effectiveUpdate!, ct);
-                    if (res is not null)
-                        upserts.Add(res);
-                    _pendingStackEventIds.TryRemove(ev.Id, out _);
-                    RememberDedupKey($"{ev.ProjectId}:{ev.Id}");
+                    batchedStackCandidates.Add((ev, effectiveUpdate!));
                 }
-                catch (Exception ex)
+                else
                 {
-                    // Do NOT remember dedup key and DO retain WAL so retry / restart WAL replay recovers the missing occurrence!
-                    _pendingStackEventIds[ev.Id] = 0;
-                    hasRecoverableFailures = true;
-                    _logger.LogWarning(ex, "Failed to upsert issue stack for event {EventId}; marked pending recovery & retaining WAL", ev.Id);
+                    try
+                    {
+                        // Atomically claims event_id in sunlog_stack_events inside the stack transaction:
+                        // - Missing stack occurrence after crash/restart -> claimed & recovered accurately!
+                        // - Already-aggregated duplicate or mutated duplicate ID -> returns null (no double-count, no 2nd stack!)
+                        var res = await _metadataStore.UpsertStackOccurrenceAsync(effectiveUpdate!, ct);
+                        if (res is not null)
+                            upserts.Add(res);
+                        _pendingStackEventIds.TryRemove(ev.Id, out _);
+                        RememberDedupKey($"{ev.ProjectId}:{ev.Id}");
+                    }
+                    catch (Exception ex)
+                    {
+                        // Do NOT remember dedup key and DO retain WAL so retry / restart WAL replay recovers the missing occurrence!
+                        _pendingStackEventIds[ev.Id] = 0;
+                        hasRecoverableFailures = true;
+                        _logger.LogWarning(ex, "Failed to upsert issue stack for event {EventId}; marked pending recovery & retaining WAL", ev.Id);
+                    }
                 }
             }
             else if (wasNewlyInserted)
             {
                 RememberDedupKey($"{ev.ProjectId}:{ev.Id}");
+            }
+        }
+
+        if (batchedStackCandidates is { Count: > 0 })
+        {
+            try
+            {
+                var batchResults = await _metadataStore.UpsertStackOccurrencesBatchAsync(
+                    batchedStackCandidates.Select(x => x.Update).ToList(), ct);
+                foreach (var res in batchResults)
+                {
+                    if (res is not null)
+                        upserts.Add(res);
+                }
+                foreach (var (ev, _) in batchedStackCandidates)
+                {
+                    _pendingStackEventIds.TryRemove(ev.Id, out _);
+                    RememberDedupKey($"{ev.ProjectId}:{ev.Id}");
+                }
+            }
+            catch (Exception ex)
+            {
+                foreach (var (ev, _) in batchedStackCandidates)
+                    _pendingStackEventIds[ev.Id] = 0;
+                hasRecoverableFailures = true;
+                _logger.LogWarning(ex, "Failed to batch-upsert {Count} issue stack occurrences; retaining WAL for recovery", batchedStackCandidates.Count);
             }
         }
 

@@ -168,13 +168,14 @@ public sealed class SecurityAndAuditRegressionTests
             var globalRule = await globalRuleResp.Content.ReadFromJsonAsync<AlertRule>(SunLogJson.Default);
             Assert.NotNull(globalRule);
 
-            // Create Developer & Viewer scoped to proj-default
+            // Create a project, then Developer & Viewer scoped to it
+            var scopedProj = await TestHarness.CreateProjectAsync(adminHttp, "告警权限项目");
             Assert.Equal(HttpStatusCode.Created, (await adminHttp.PostAsJsonAsync("/api/users", new
             {
                 username = "dev_ssrf",
                 password = "DevPassword#1",
                 role = "developer",
-                projectIds = new[] { "proj-default" }
+                projectIds = new[] { scopedProj.Id }
             })).StatusCode);
 
             Assert.Equal(HttpStatusCode.Created, (await adminHttp.PostAsJsonAsync("/api/users", new
@@ -182,7 +183,7 @@ public sealed class SecurityAndAuditRegressionTests
                 username = "viewer_ssrf",
                 password = "ViewerPassword#1",
                 role = "viewer",
-                projectIds = new[] { "proj-default" }
+                projectIds = new[] { scopedProj.Id }
             })).StatusCode);
 
             // Developer: global rule's secret path is masked AND testing global '*' rule is 403 Forbidden
@@ -225,6 +226,7 @@ public sealed class SecurityAndAuditRegressionTests
         {
             using var realStore = new SqliteSunLogStorage($"Data Source={dbPath};Cache=Shared");
             await realStore.InitializeAsync();
+            await TestHarness.SeedProjectAsync(realStore);
 
             var flakyStore = new ToggleableFailingEventStore(realStore) { FailWrites = true };
             using var httpClient = new HttpClient();
@@ -377,6 +379,10 @@ public sealed class SecurityAndAuditRegressionTests
         {
             using var http = factory.CreateClient();
 
+            var (adminToken, _) = await LoginAsync(http, "admin", "admin123");
+            http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", adminToken);
+            var proj = await TestHarness.CreateProjectAsync(http, "安全压测项目");
+
             // 1. Highly-compressible Gzip payload whose compressed size is ~100 bytes but decompressed size is 64 KB (> 4096 cap)
             var rawJson = "{\"message\":\"" + new string('A', 65536) + "\"}";
             using var ms = new MemoryStream();
@@ -389,7 +395,7 @@ public sealed class SecurityAndAuditRegressionTests
 
             using (var bombReq = new HttpRequestMessage(HttpMethod.Post, "/api/v1/ingest"))
             {
-                bombReq.Headers.Add("X-SunLog-Key", "sl_demo_default_key_sunlog");
+                bombReq.Headers.Add("X-SunLog-Key", proj.ApiKey);
                 bombReq.Content = new ByteArrayContent(compressedBytes);
                 bombReq.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
                 bombReq.Content.Headers.ContentEncoding.Add("gzip");
@@ -398,12 +404,9 @@ public sealed class SecurityAndAuditRegressionTests
             }
 
             // 2. CSV formula injection neutralization
-            var (adminToken, _) = await LoginAsync(http, "admin", "admin123");
-            http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", adminToken);
-
             using (var formulaReq = new HttpRequestMessage(HttpMethod.Post, "/api/v1/ingest"))
             {
-                formulaReq.Headers.Add("X-SunLog-Key", "sl_demo_default_key_sunlog");
+                formulaReq.Headers.Add("X-SunLog-Key", proj.ApiKey);
                 formulaReq.Content = new StringContent(
                     """[{"level":"info","serviceName":"=HYPERLINK(\"http://evil\")","message":"=CMD|' /C calc'!A0"}]""",
                     Encoding.UTF8, "application/json");
@@ -636,7 +639,6 @@ public sealed class SecurityAndAuditRegressionTests
             // 2. OTLP protobuf returns clear 415 Unsupported Media Type
             using (var pbReq = new HttpRequestMessage(HttpMethod.Post, "/v1/logs"))
             {
-                pbReq.Headers.Add("X-SunLog-Key", "sl_demo_default_key_sunlog");
                 pbReq.Content = new ByteArrayContent([0x0a, 0x00]);
                 pbReq.Content.Headers.ContentType = new MediaTypeHeaderValue("application/x-protobuf");
                 Assert.Equal(HttpStatusCode.UnsupportedMediaType, (await http.SendAsync(pbReq)).StatusCode);
@@ -682,6 +684,13 @@ public sealed class SecurityAndAuditRegressionTests
             })).Content.ReadAsStringAsync();
             Assert.Contains("\"isError\":true", missingIssueBody);
 
+            // 6. Chinese project name generates pure ASCII slug, MCP list_projects never leaks API key, and DELETE unknown returns 404
+            var cnProj = await (await http.PostAsJsonAsync("/api/projects", new { name = "订单支付中心" }))
+                .Content.ReadFromJsonAsync<ProjectInfo>(SunLogJson.Default);
+            Assert.NotNull(cnProj);
+            Assert.Matches("^[a-z0-9-]+$", cnProj!.Slug);
+            Assert.Equal(HttpStatusCode.NotFound, (await http.DeleteAsync("/api/projects/proj-does-not-exist")).StatusCode);
+
             var listProjBody = await (await http.PostAsJsonAsync("/mcp", new
             {
                 jsonrpc = "2.0",
@@ -689,15 +698,12 @@ public sealed class SecurityAndAuditRegressionTests
                 method = "tools/call",
                 @params = new { name = "list_projects", arguments = new { } }
             })).Content.ReadAsStringAsync();
-            Assert.Contains("proj-default", listProjBody);
-            Assert.DoesNotContain("sl_demo_default_key_sunlog", listProjBody);
+            Assert.Contains(cnProj.Id, listProjBody);
+            Assert.DoesNotContain(cnProj.ApiKey, listProjBody);
 
-            // 6. Chinese project name generates pure ASCII slug, and DELETE unknown returns 404
-            var cnProj = await (await http.PostAsJsonAsync("/api/projects", new { name = "订单支付中心" }))
-                .Content.ReadFromJsonAsync<ProjectInfo>(SunLogJson.Default);
-            Assert.NotNull(cnProj);
-            Assert.Matches("^[a-z0-9-]+$", cnProj!.Slug);
-            Assert.Equal(HttpStatusCode.NotFound, (await http.DeleteAsync("/api/projects/proj-does-not-exist")).StatusCode);
+            // Also verify deleting a user-created project succeeds (no undeletable default project)
+            var tempProj = await TestHarness.CreateProjectAsync(http, "可删除临时项目");
+            Assert.Equal(HttpStatusCode.NoContent, (await http.DeleteAsync($"/api/projects/{tempProj.Id}")).StatusCode);
 
             // 7. Alert bounds validation rejects invalid thresholds/windows and returns 400
             var badAlert = await http.PostAsJsonAsync("/api/alerts", new

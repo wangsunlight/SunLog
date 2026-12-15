@@ -20,7 +20,7 @@ import App from './App.vue';
 const app = createApp(App);
 app.use(SunLogVuePlugin, {
   serverUrl: 'http://localhost:5100',
-  apiKey: 'sl_demo_default_key_sunlog',
+  apiKey: '<your-project-api-key>',
   serviceName: 'mall-web-vue',
   release: '1.1.0',
   tracePropagationTargets: [/^https:\/\/api\.example\.com/, '/api'],
@@ -41,7 +41,7 @@ import App from './App';
 
 initSunLog({
   serverUrl: 'http://localhost:5100',
-  apiKey: 'sl_demo_default_key_sunlog',
+  apiKey: '<your-project-api-key>',
   serviceName: 'mall-web-react',
   release: '1.1.0'
 });

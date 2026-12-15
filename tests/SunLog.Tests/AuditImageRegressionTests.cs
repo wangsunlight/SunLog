@@ -39,6 +39,7 @@ public sealed class AuditImageRegressionTests
         {
             using var inner = new SqliteSunLogStorage($"Data Source={Path.Combine(dir, "partial.db")};Cache=Shared");
             await inner.InitializeAsync();
+            await TestHarness.SeedProjectAsync(inner);
             var flakyEvents = new PartialFailingEventStore(inner) { FailingEventId = "proj-default:partial-2" };
 
             using var http = new HttpClient();
@@ -82,6 +83,7 @@ public sealed class AuditImageRegressionTests
         {
             using var inner = new SqliteSunLogStorage($"Data Source={Path.Combine(dir, "stack.db")};Cache=Shared");
             await inner.InitializeAsync();
+            await TestHarness.SeedProjectAsync(inner);
             var flakyMeta = new StackFailingMetadataStore(inner) { FailStackUpsert = true };
 
             using var http = new HttpClient();

@@ -174,7 +174,6 @@ public static class SunLogServerExtensions
 
         // Exponential-backoff startup retry for external databases (ClickHouse / Doris / MySQL / PostgreSQL cold start)
         var initMaxAttempts = string.Equals(storageOpts.Provider, "sqlite", StringComparison.OrdinalIgnoreCase)
-            && string.IsNullOrWhiteSpace(storageOpts.EventProvider)
             ? 2
             : 8;
 
@@ -251,6 +250,22 @@ public static class SunLogServerExtensions
         return string.IsNullOrWhiteSpace(val) ? fallback : val;
     }
 
+    private static int? EnvIntOr(string name, int? fallback)
+    {
+        var val = Environment.GetEnvironmentVariable(name);
+        if (string.IsNullOrWhiteSpace(val)) return fallback;
+        if (int.TryParse(val.Trim(), out var parsed)) return parsed;
+        throw new InvalidOperationException($"Invalid integer value '{val}' for environment variable '{name}'.");
+    }
+
+    private static bool? EnvBoolOr(string name, bool? fallback)
+    {
+        var val = Environment.GetEnvironmentVariable(name);
+        if (string.IsNullOrWhiteSpace(val)) return fallback;
+        if (bool.TryParse(val.Trim(), out var parsed)) return parsed;
+        throw new InvalidOperationException($"Invalid boolean value '{val}' for environment variable '{name}'.");
+    }
+
     private static string HashShort(string input)
         => Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(input)))[..16];
 
@@ -271,20 +286,60 @@ public static class SunLogServerExtensions
         return $"ingest:ip:{httpContext.Connection.RemoteIpAddress?.ToString() ?? "anonymous"}";
     }
 
-    private static SunLogStorageOptions BindStorageOptions(IConfiguration configuration)
+    public static SunLogStorageOptions BindStorageOptions(IConfiguration configuration)
     {
         var opts = configuration.GetSection("SunLog:Storage").Get<SunLogStorageOptions>() ?? new SunLogStorageOptions();
+        var sqlite = opts.Sqlite ?? new SqliteStorageOptions();
+        var mysql = opts.MySql ?? new MySqlStorageOptions();
+        var postgres = opts.Postgres ?? new PostgresStorageOptions();
+        var clickhouse = opts.ClickHouse ?? new ClickHouseStorageOptions();
+        var doris = opts.Doris ?? new DorisStorageOptions();
+
         return opts with
         {
             Provider = EnvOr("SUNLOG_STORAGE_PROVIDER", opts.Provider)!,
-            EventProvider = EnvOr("SUNLOG_EVENT_PROVIDER", opts.EventProvider),
-            ConnectionString = EnvOr("SUNLOG_STORAGE_CONNECTION", opts.ConnectionString)!,
-            EventConnectionString = EnvOr("SUNLOG_EVENT_CONNECTION", opts.EventConnectionString),
-            DorisStreamLoadUrl = EnvOr("SUNLOG_DORIS_STREAM_LOAD_URL", opts.DorisStreamLoadUrl),
-            DorisUser = EnvOr("SUNLOG_DORIS_USER", opts.DorisUser),
-            DorisPassword = Environment.GetEnvironmentVariable("SUNLOG_DORIS_PASSWORD") ?? opts.DorisPassword,
-            DorisDatabase = EnvOr("SUNLOG_DORIS_DATABASE", opts.DorisDatabase),
-            ClickHouseDatabase = EnvOr("SUNLOG_CLICKHOUSE_DATABASE", opts.ClickHouseDatabase)
+
+            Sqlite = sqlite with
+            {
+                Path = EnvOr("SUNLOG_SQLITE_PATH", sqlite.Path)
+            },
+            MySql = mysql with
+            {
+                Host = EnvOr("SUNLOG_MYSQL_HOST", mysql.Host),
+                Port = EnvIntOr("SUNLOG_MYSQL_PORT", mysql.Port),
+                Database = EnvOr("SUNLOG_MYSQL_DATABASE", mysql.Database),
+                User = EnvOr("SUNLOG_MYSQL_USER", mysql.User),
+                Password = Environment.GetEnvironmentVariable("SUNLOG_MYSQL_PASSWORD") ?? mysql.Password,
+                Ssl = EnvBoolOr("SUNLOG_MYSQL_SSL", mysql.Ssl)
+            },
+            Postgres = postgres with
+            {
+                Host = EnvOr("SUNLOG_POSTGRES_HOST", postgres.Host),
+                Port = EnvIntOr("SUNLOG_POSTGRES_PORT", postgres.Port),
+                Database = EnvOr("SUNLOG_POSTGRES_DATABASE", postgres.Database),
+                User = EnvOr("SUNLOG_POSTGRES_USER", postgres.User),
+                Password = Environment.GetEnvironmentVariable("SUNLOG_POSTGRES_PASSWORD") ?? postgres.Password,
+                Ssl = EnvBoolOr("SUNLOG_POSTGRES_SSL", postgres.Ssl)
+            },
+            ClickHouse = clickhouse with
+            {
+                Host = EnvOr("SUNLOG_CLICKHOUSE_HOST", clickhouse.Host),
+                Port = EnvIntOr("SUNLOG_CLICKHOUSE_PORT", clickhouse.Port),
+                Database = EnvOr("SUNLOG_CLICKHOUSE_DATABASE", clickhouse.Database),
+                User = EnvOr("SUNLOG_CLICKHOUSE_USER", clickhouse.User),
+                Password = Environment.GetEnvironmentVariable("SUNLOG_CLICKHOUSE_PASSWORD") ?? clickhouse.Password,
+                Ssl = EnvBoolOr("SUNLOG_CLICKHOUSE_SSL", clickhouse.Ssl)
+            },
+            Doris = doris with
+            {
+                Host = EnvOr("SUNLOG_DORIS_HOST", doris.Host),
+                QueryPort = EnvIntOr("SUNLOG_DORIS_QUERY_PORT", doris.QueryPort),
+                HttpPort = EnvIntOr("SUNLOG_DORIS_HTTP_PORT", doris.HttpPort),
+                Database = EnvOr("SUNLOG_DORIS_DATABASE", doris.Database),
+                User = EnvOr("SUNLOG_DORIS_USER", doris.User),
+                Password = Environment.GetEnvironmentVariable("SUNLOG_DORIS_PASSWORD") ?? doris.Password,
+                Ssl = EnvBoolOr("SUNLOG_DORIS_SSL", doris.Ssl)
+            }
         };
     }
 
@@ -296,13 +351,10 @@ public static class SunLogServerExtensions
             InitialAdminPassword = EnvOr("SUNLOG_ADMIN_PASSWORD", opts.InitialAdminPassword)!,
             TokenSecret = EnvOr("SUNLOG_TOKEN_SECRET", opts.TokenSecret),
             DisableAuth = bool.TryParse(Environment.GetEnvironmentVariable("SUNLOG_DISABLE_AUTH"), out var disAuth) ? disAuth : opts.DisableAuth,
-            RequireApiKey = bool.TryParse(Environment.GetEnvironmentVariable("SUNLOG_REQUIRE_API_KEY"), out var reqKey) ? reqKey : opts.RequireApiKey,
             AllowedOrigins = EnvOr("SUNLOG_CORS_ORIGINS", opts.AllowedOrigins),
             AllowPrivateAlertWebhooks = bool.TryParse(Environment.GetEnvironmentVariable("SUNLOG_ALLOW_PRIVATE_WEBHOOKS"), out var allowPriv) ? allowPriv : opts.AllowPrivateAlertWebhooks,
             TrustedProxies = EnvOr("SUNLOG_TRUSTED_PROXIES", opts.TrustedProxies),
             PublicBaseUrl = EnvOr("SUNLOG_PUBLIC_BASE_URL", opts.PublicBaseUrl),
-            MetricsToken = EnvOr("SUNLOG_METRICS_TOKEN", opts.MetricsToken),
-            AllowAnonymousMetrics = bool.TryParse(Environment.GetEnvironmentVariable("SUNLOG_ALLOW_ANONYMOUS_METRICS"), out var allowAnonMetrics) ? allowAnonMetrics : opts.AllowAnonymousMetrics,
             MaxIngestPayloadBytes = long.TryParse(Environment.GetEnvironmentVariable("SUNLOG_MAX_INGEST_BYTES"), out var maxBytes) && maxBytes > 0 ? maxBytes : opts.MaxIngestPayloadBytes,
             IngestRateLimitPerMinute = int.TryParse(Environment.GetEnvironmentVariable("SUNLOG_INGEST_RATE_LIMIT"), out var ingestLimit) && ingestLimit > 0 ? ingestLimit : opts.IngestRateLimitPerMinute,
             LoginRateLimitPerMinute = int.TryParse(Environment.GetEnvironmentVariable("SUNLOG_LOGIN_RATE_LIMIT"), out var loginLimit) && loginLimit > 0 ? loginLimit : opts.LoginRateLimitPerMinute,

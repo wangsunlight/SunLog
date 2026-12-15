@@ -43,6 +43,7 @@ public sealed class DeepAuditRound2RegressionTests
         {
             using var store = new SqliteSunLogStorage($"Data Source={Path.Combine(dir, "db.db")};Cache=Shared");
             await store.InitializeAsync();
+            await TestHarness.SeedProjectAsync(store);
 
             var flakyEvents = new ToggleFailEventStore(store);
             using var http = new HttpClient();
@@ -83,6 +84,8 @@ public sealed class DeepAuditRound2RegressionTests
             using var dbB = new SqliteSunLogStorage($"Data Source={Path.Combine(dir, "dbB.db")};Cache=Shared");
             await dbA.InitializeAsync();
             await dbB.InitializeAsync();
+            await TestHarness.SeedProjectAsync(dbA);
+            await TestHarness.SeedProjectAsync(dbB);
 
             using var http = new HttpClient();
 
@@ -182,6 +185,7 @@ public sealed class DeepAuditRound2RegressionTests
         {
             using var store = new SqliteSunLogStorage($"Data Source={Path.Combine(dir, "s.db")};Cache=Shared");
             await store.InitializeAsync();
+            await TestHarness.SeedProjectAsync(store);
             var flakyMeta = new FailStackOnceMetadataStore(store);
 
             using var http = new HttpClient();
@@ -361,11 +365,12 @@ public sealed class DeepAuditRound2RegressionTests
             http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", loginDoc.RootElement.GetProperty("token").GetString()!);
 
             var pipeline = factory.Services.GetRequiredService<SunLogIngestionPipeline>();
+            var proj = await TestHarness.CreateProjectAsync(http, "R2 隔离项目");
 
             // 1. P1-8: Same exception across different services & environments MUST produce separate filterable stacks
             using (var req = new HttpRequestMessage(HttpMethod.Post, "/api/v1/ingest"))
             {
-                req.Headers.Add("X-SunLog-Key", "sl_demo_default_key_sunlog");
+                req.Headers.Add("X-SunLog-Key", proj.ApiKey);
                 req.Content = new StringContent(JsonSerializer.Serialize(new[]
                 {
                     new { id = "iso-1", level = "error", eventType = "error", serviceName = "svc-alpha", environment = "production", exceptionType = "System.NullReferenceException", message = "Object ref not set" },
@@ -383,7 +388,7 @@ public sealed class DeepAuditRound2RegressionTests
             var metaStore = factory.Services.GetRequiredService<ISunLogMetadataStore>();
             await metaStore.UpsertAlertRuleAsync(new AlertRule
             {
-                Id = "r2-spike-rule", ProjectId = "proj-default", Name = "5分钟突增",
+                Id = "r2-spike-rule", ProjectId = proj.Id, Name = "5分钟突增",
                 TriggerType = AlertTriggerType.SpikeRate, WindowMinutes = 5, Threshold = 2, CooldownMinutes = 15,
                 ChannelType = "webhook", WebhookUrl = "https://mock.webhook.local/r2", Enabled = true
             });
@@ -397,7 +402,7 @@ public sealed class DeepAuditRound2RegressionTests
             var alertEngine = new AlertEngine(metaStore, mockAlertHttp, NullLogger<AlertEngine>.Instance);
 
             var now = DateTimeOffset.UtcNow;
-            var backfillStack = new IssueStack { Id = "stk-bf", ProjectId = "proj-default", StackHash = "hash-bf", Title = "Old backfill", ServiceName = "svc" };
+            var backfillStack = new IssueStack { Id = "stk-bf", ProjectId = proj.Id, StackHash = "hash-bf", Title = "Old backfill", ServiceName = "svc" };
             // 4 historical errors spaced 4 hours apart + 1 now (only 1 within last 5 min, threshold = 2!) -> 0 alerts!
             await alertEngine.EvaluateAsync(
             [
@@ -411,8 +416,8 @@ public sealed class DeepAuditRound2RegressionTests
             Assert.Equal(0, Volatile.Read(ref alertHits));
 
             // Two DISTINCT stacks inside the SAME project both hit threshold=2 -> BOTH fire (2 hits, no cross-stack suppression!)
-            var sameProjA = new IssueStack { Id = "stk-sa", ProjectId = "proj-default", StackHash = "hash-sa", Title = "Issue A", ServiceName = "svc" };
-            var sameProjB = new IssueStack { Id = "stk-sb", ProjectId = "proj-default", StackHash = "hash-sb", Title = "Issue B", ServiceName = "svc" };
+            var sameProjA = new IssueStack { Id = "stk-sa", ProjectId = proj.Id, StackHash = "hash-sa", Title = "Issue A", ServiceName = "svc" };
+            var sameProjB = new IssueStack { Id = "stk-sb", ProjectId = proj.Id, StackHash = "hash-sb", Title = "Issue B", ServiceName = "svc" };
             await alertEngine.EvaluateAsync(
             [
                 new StackUpsertResult(sameProjA, false, now),
@@ -426,7 +431,7 @@ public sealed class DeepAuditRound2RegressionTests
             // 3. OTLP & CLEF partial parse failures accurately report rejected counts
             using (var otlpReq = new HttpRequestMessage(HttpMethod.Post, "/v1/logs"))
             {
-                otlpReq.Headers.Add("X-SunLog-Key", "sl_demo_default_key_sunlog");
+                otlpReq.Headers.Add("X-SunLog-Key", proj.ApiKey);
                 otlpReq.Content = new StringContent("""
                 {
                   "resourceLogs": [{
@@ -449,7 +454,7 @@ public sealed class DeepAuditRound2RegressionTests
 
             using (var clefReq = new HttpRequestMessage(HttpMethod.Post, "/api/events/raw"))
             {
-                clefReq.Headers.Add("X-SunLog-Key", "sl_demo_default_key_sunlog");
+                clefReq.Headers.Add("X-SunLog-Key", proj.ApiKey);
                 clefReq.Content = new StringContent(
                     "{\"@t\":\"2026-12-12T10:00:00Z\",\"@m\":\"valid clef\"}\nnot-json-line\n{\"@t\":\"invalid-date\",\"@m\":\"bad ts\"}",
                     Encoding.UTF8, "application/vnd.serilog.clef");

@@ -23,6 +23,26 @@ public interface ISunLogMetadataStore
     /// Returns null when the event ID was already aggregated.
     /// </summary>
     Task<StackUpsertResult?> UpsertStackOccurrenceAsync(StackOccurrenceUpdate update, CancellationToken ct = default);
+
+    /// <summary>
+    /// True when the metadata store natively batches issue stack updates in one round-trip
+    /// (e.g. Apache Doris Stream Load / ClickHouse BulkCopy) to avoid per-event write amplification.
+    /// </summary>
+    bool SupportsBatchedStackUpsert => false;
+
+    /// <summary>
+    /// Batch-aggregates issue stack occurrences in a single storage write.
+    /// Returns one entry per input update (null for already-aggregated duplicate event IDs).
+    /// </summary>
+    async Task<List<StackUpsertResult?>> UpsertStackOccurrencesBatchAsync(
+        IReadOnlyList<StackOccurrenceUpdate> updates,
+        CancellationToken ct = default)
+    {
+        var results = new List<StackUpsertResult?>(updates.Count);
+        foreach (var update in updates)
+            results.Add(await UpsertStackOccurrenceAsync(update, ct));
+        return results;
+    }
     Task<PagedResult<IssueStack>> QueryStacksAsync(StackQuery query, CancellationToken ct = default);
     Task<IssueStack?> GetStackAsync(string stackId, CancellationToken ct = default);
     Task UpdateStackStatusAsync(

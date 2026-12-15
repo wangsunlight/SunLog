@@ -370,19 +370,65 @@ public sealed record DashboardStats
     public long TotalIngestedSinceBoot { get; init; }
 }
 
+public sealed record SqliteStorageOptions
+{
+    /// <summary>SQLite database file path (default: data/sunlog.db).</summary>
+    public string? Path { get; init; }
+}
+
+public sealed record MySqlStorageOptions
+{
+    public string? Host { get; init; }
+    public int? Port { get; init; }
+    public string? Database { get; init; }
+    public string? User { get; init; }
+    public string? Password { get; init; }
+    public bool? Ssl { get; init; }
+}
+
+public sealed record PostgresStorageOptions
+{
+    public string? Host { get; init; }
+    public int? Port { get; init; }
+    public string? Database { get; init; }
+    public string? User { get; init; }
+    public string? Password { get; init; }
+    public bool? Ssl { get; init; }
+}
+
+public sealed record ClickHouseStorageOptions
+{
+    public string? Host { get; init; }
+    public int? Port { get; init; }
+    public string? Database { get; init; }
+    public string? User { get; init; }
+    public string? Password { get; init; }
+    public bool? Ssl { get; init; }
+}
+
+public sealed record DorisStorageOptions
+{
+    public string? Host { get; init; }
+    /// <summary>Apache Doris FE MySQL protocol query port (default: 9030).</summary>
+    public int? QueryPort { get; init; }
+    /// <summary>Apache Doris FE HTTP Stream Load port (default: 8030).</summary>
+    public int? HttpPort { get; init; }
+    public string? Database { get; init; }
+    public string? User { get; init; }
+    public string? Password { get; init; }
+    public bool? Ssl { get; init; }
+}
+
 public sealed record SunLogStorageOptions
 {
-    /// <summary>Primary provider: sqlite | mysql | postgres | clickhouse | doris</summary>
+    /// <summary>Storage engine: sqlite | mysql | postgres | clickhouse | doris</summary>
     public string Provider { get; init; } = "sqlite";
-    /// <summary>Optional separate event OLAP store (e.g. clickhouse or doris) while metadata stays on sqlite/mysql/postgres.</summary>
-    public string? EventProvider { get; init; }
-    public string ConnectionString { get; init; } = "Data Source=data/sunlog.db";
-    public string? EventConnectionString { get; init; }
-    public string? DorisStreamLoadUrl { get; init; }
-    public string? DorisUser { get; init; }
-    public string? DorisPassword { get; init; }
-    public string? DorisDatabase { get; init; }
-    public string? ClickHouseDatabase { get; init; }
+
+    public SqliteStorageOptions Sqlite { get; init; } = new();
+    public MySqlStorageOptions MySql { get; init; } = new();
+    public PostgresStorageOptions Postgres { get; init; } = new();
+    public ClickHouseStorageOptions ClickHouse { get; init; } = new();
+    public DorisStorageOptions Doris { get; init; } = new();
 }
 
 public sealed record SunLogPipelineOptions
@@ -403,8 +449,6 @@ public sealed record SunLogSecurityOptions
     public string? TokenSecret { get; init; }
     /// <summary>Disable console login requirement (for local unauthenticated dev/testing only; default false).</summary>
     public bool DisableAuth { get; init; }
-    /// <summary>When true, rejects ingestion requests without a valid project API key.</summary>
-    public bool RequireApiKey { get; init; }
     /// <summary>Optional comma-separated CORS origins for console APIs.</summary>
     public string? AllowedOrigins { get; init; }
     /// <summary>Max request payload bytes accepted by ingestion endpoints (default 4 MB).</summary>
@@ -421,10 +465,6 @@ public sealed record SunLogSecurityOptions
     public string? TrustedProxies { get; init; }
     /// <summary>Optional public base URL of SunLog Console (e.g. https://log.company.com) used in outbound alert deep links.</summary>
     public string? PublicBaseUrl { get; init; }
-    /// <summary>Optional static Bearer token allowing Prometheus scrapers to read /metrics without an admin session.</summary>
-    public string? MetricsToken { get; init; }
-    /// <summary>Allow unauthenticated /metrics scraping on trusted private networks (default false).</summary>
-    public bool AllowAnonymousMetrics { get; init; }
 }
 
 /// <summary>

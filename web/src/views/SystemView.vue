@@ -1,18 +1,16 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue';
+import { onMounted, ref, watch } from 'vue';
 import { toast } from 'vue-sonner';
 import {
   Activity,
   AlertTriangle,
   CheckCircle2,
-  Copy,
   Database,
   Globe,
   HardDrive,
   History,
   Loader2,
   RefreshCw,
-  ShieldAlert,
   ShieldCheck,
   Trash2
 } from 'lucide-vue-next';
@@ -23,7 +21,7 @@ import {
   type SystemStorageInfo
 } from '@/api';
 import { getOrigin } from '@/lib/format';
-import { copyWithToast, toastError, type BadgeVariant } from '@/lib/meta';
+import { toastError, type BadgeVariant } from '@/lib/meta';
 import UiCard from '@/components/ui/UiCard.vue';
 import UiButton from '@/components/ui/UiButton.vue';
 import UiBadge from '@/components/ui/UiBadge.vue';
@@ -77,8 +75,6 @@ const auditActionOptions = [
   { label: '系统设置 (system.settings_update)', value: 'system.settings_update' },
   { label: '过期清理 (system.retention_purge)', value: 'system.retention_purge' }
 ];
-
-const metricsEndpointUrl = computed(() => `${getOrigin()}/metrics`);
 
 async function loadInfo() {
   const seq = ++infoSeq;
@@ -178,7 +174,7 @@ onMounted(loadInfo);
       <div>
         <h2 class="text-lg font-semibold tracking-tight text-foreground">系统运维</h2>
         <p class="mt-0.5 text-xs text-muted-foreground">
-          监控存储拓扑与管线健康度、查看 Prometheus 指标、配置告警深链与操作审计日志
+          监控存储拓扑与管线健康度、配置告警深链与查看操作审计日志
         </p>
       </div>
       <div class="flex items-center gap-2">
@@ -214,22 +210,12 @@ onMounted(loadInfo);
         </div>
 
         <template v-else-if="info">
-          <!-- Security Posture Warning Banner -->
+          <!-- Pipeline Health Warning Banner -->
           <div
-            v-if="!info.security.requireApiKey || info.runtime.dropped > 0 || info.runtime.poisonQuarantined > 0"
+            v-if="info.runtime.dropped > 0 || info.runtime.poisonQuarantined > 0"
             class="space-y-2"
           >
             <div
-              v-if="!info.security.requireApiKey"
-              class="flex items-start gap-2.5 rounded-xl border border-amber-500/35 bg-amber-500/[0.08] px-4 py-3 text-xs text-amber-800 dark:text-amber-300"
-            >
-              <ShieldAlert class="mt-0.5 h-4 w-4 shrink-0" />
-              <div>
-                <strong>匿名上报提醒：</strong>当前 <code class="rounded bg-amber-500/15 px-1 font-mono">SUNLOG_REQUIRE_API_KEY</code> 未开启（默认关闭），未携带 API Key 的上报请求将归入首个项目。正式生产部署建议在环境变量中设为 <code class="rounded bg-amber-500/15 px-1 font-mono">true</code>。
-              </div>
-            </div>
-            <div
-              v-if="info.runtime.dropped > 0 || info.runtime.poisonQuarantined > 0"
               class="flex items-start gap-2.5 rounded-xl border border-rose-500/35 bg-rose-500/[0.08] px-4 py-3 text-xs text-rose-700 dark:text-rose-300"
             >
               <AlertTriangle class="mt-0.5 h-4 w-4 shrink-0" />
@@ -289,44 +275,27 @@ onMounted(loadInfo);
                 <div class="flex items-center gap-2 text-sm font-semibold text-foreground">
                   <Database class="h-4 w-4 text-primary" /> 存储引擎拓扑与运维端点
                 </div>
-                <UiBadge :variant="info.topology.isHybridMode ? 'violet' : 'blue'">
-                  {{ info.topology.isHybridMode ? '混合 OLAP 架构' : '单库一体化架构' }}
+                <UiBadge variant="blue">
+                  单库一体化架构
                 </UiBadge>
               </div>
               <div class="divide-y divide-border rounded-lg border border-border text-xs">
                 <div class="flex items-center justify-between px-3.5 py-2.5">
-                  <span class="text-muted-foreground">元数据与异常存储（Metadata）</span>
+                  <span class="text-muted-foreground">当前存储引擎</span>
                   <div class="flex items-center gap-2">
-                    <UiBadge variant="blue" class="font-mono uppercase">{{ info.topology.metadataProvider }}</UiBadge>
-                    <UiBadge :variant="info.health.metadataHealthy ? 'emerald' : 'rose'">
-                      {{ info.health.metadataHealthy ? '正常' : '异常' }}
+                    <UiBadge variant="blue" class="font-mono uppercase">{{ info.topology.provider }}</UiBadge>
+                    <UiBadge :variant="info.health.healthy ? 'emerald' : 'rose'">
+                      {{ info.health.healthy ? '正常' : '异常' }}
                     </UiBadge>
                   </div>
                 </div>
                 <div class="flex items-center justify-between px-3.5 py-2.5">
-                  <span class="text-muted-foreground">事件与日志存储（Events）</span>
-                  <div class="flex items-center gap-2">
-                    <UiBadge variant="cyan" class="font-mono uppercase">{{ info.topology.eventProvider }}</UiBadge>
-                    <UiBadge :variant="info.health.eventStoreHealthy ? 'emerald' : 'rose'">
-                      {{ info.health.eventStoreHealthy ? '正常' : '异常' }}
-                    </UiBadge>
-                  </div>
+                  <span class="text-muted-foreground">数据存储模式</span>
+                  <span class="text-foreground">元数据与海量日志同库存储</span>
                 </div>
                 <div class="flex items-center justify-between px-3.5 py-2.5">
                   <span class="text-muted-foreground">内置 MCP Server 端点</span>
                   <code class="rounded bg-muted px-2 py-0.5 font-mono text-foreground">{{ info.mcp.endpoint }}</code>
-                </div>
-                <div class="flex items-center justify-between gap-2 px-3.5 py-2.5">
-                  <span class="text-muted-foreground">Prometheus 指标端点</span>
-                  <div class="flex items-center gap-1.5">
-                    <code class="rounded bg-muted px-2 py-0.5 font-mono text-foreground">/metrics</code>
-                    <UiBadge :variant="info.security.allowAnonymousMetrics ? 'amber' : 'emerald'">
-                      {{ info.security.allowAnonymousMetrics ? '匿名开放' : info.security.metricsTokenConfigured ? 'Token / Admin' : '仅 Admin' }}
-                    </UiBadge>
-                    <UiButton variant="ghost" size="icon-sm" title="复制 /metrics 地址" @click="copyWithToast(metricsEndpointUrl, 'Prometheus 指标地址')">
-                      <Copy class="h-3 w-3 text-muted-foreground" />
-                    </UiButton>
-                  </div>
                 </div>
                 <div class="flex items-center justify-between px-3.5 py-2.5">
                   <span class="text-muted-foreground">探针采样时间</span>
@@ -359,13 +328,13 @@ onMounted(loadInfo);
                   </span>
                 </div>
                 <div class="flex items-center justify-between px-3.5 py-2.5">
-                  <span class="text-muted-foreground">认证鉴权 / 强制 API Key</span>
+                  <span class="text-muted-foreground">认证鉴权 / 上报鉴权</span>
                   <div class="flex items-center gap-1.5">
                     <UiBadge :variant="info.security.authEnabled ? 'emerald' : 'rose'">
                       <ShieldCheck class="mr-0.5 h-3 w-3" /> {{ info.security.authEnabled ? '认证开启' : '认证关闭' }}
                     </UiBadge>
-                    <UiBadge :variant="info.security.requireApiKey ? 'emerald' : 'amber'">
-                      {{ info.security.requireApiKey ? '强制 Key' : '允许匿名' }}
+                    <UiBadge variant="emerald">
+                      强制 API Key
                     </UiBadge>
                   </div>
                 </div>

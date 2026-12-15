@@ -13,7 +13,7 @@ services:
   # ---------------------------------------------------------------------------
   postgres:
     image: postgres:16-alpine
-    profiles: ["postgres", "clickhouse"]
+    profiles: ["postgres"]
     restart: unless-stopped
     environment:
       POSTGRES_DB: sunlog
@@ -38,10 +38,13 @@ services:
       - "5100:5100"
     environment:
       SUNLOG_STORAGE_PROVIDER: postgres
-      SUNLOG_STORAGE_CONNECTION: "Host=postgres;Port=5432;Database=sunlog;Username=sunlog;Password=sunlog_change_me"
+      SUNLOG_POSTGRES_HOST: postgres
+      SUNLOG_POSTGRES_PORT: "5432"
+      SUNLOG_POSTGRES_DATABASE: sunlog
+      SUNLOG_POSTGRES_USER: sunlog
+      SUNLOG_POSTGRES_PASSWORD: sunlog_change_me
       SUNLOG_ADMIN_PASSWORD: "${SUNLOG_ADMIN_PASSWORD:-admin123}"
       SUNLOG_TOKEN_SECRET: "${SUNLOG_TOKEN_SECRET:-}"
-      SUNLOG_REQUIRE_API_KEY: "${SUNLOG_REQUIRE_API_KEY:-false}"
     volumes:
       - sunlog_wal:/app/data
 
@@ -50,7 +53,7 @@ services:
   # ---------------------------------------------------------------------------
   mysql:
     image: mysql:8.4
-    profiles: ["mysql", "doris"]
+    profiles: ["mysql"]
     restart: unless-stopped
     environment:
       MYSQL_DATABASE: sunlog
@@ -76,15 +79,18 @@ services:
       - "5100:5100"
     environment:
       SUNLOG_STORAGE_PROVIDER: mysql
-      SUNLOG_STORAGE_CONNECTION: "Server=mysql;Port=3306;Database=sunlog;Uid=sunlog;Pwd=sunlog_change_me;"
+      SUNLOG_MYSQL_HOST: mysql
+      SUNLOG_MYSQL_PORT: "3306"
+      SUNLOG_MYSQL_DATABASE: sunlog
+      SUNLOG_MYSQL_USER: sunlog
+      SUNLOG_MYSQL_PASSWORD: sunlog_change_me
       SUNLOG_ADMIN_PASSWORD: "${SUNLOG_ADMIN_PASSWORD:-admin123}"
       SUNLOG_TOKEN_SECRET: "${SUNLOG_TOKEN_SECRET:-}"
-      SUNLOG_REQUIRE_API_KEY: "${SUNLOG_REQUIRE_API_KEY:-false}"
     volumes:
       - sunlog_wal:/app/data
 
   # ---------------------------------------------------------------------------
-  # Profile 3: Hybrid PostgreSQL (Metadata) + ClickHouse (100M+/day OLAP Events)
+  # Profile 3: Single-Database ClickHouse (100M+/day Events + ReplacingMergeTree Metadata)
   # ---------------------------------------------------------------------------
   clickhouse:
     image: clickhouse/clickhouse-server:24.8-alpine
@@ -107,26 +113,24 @@ services:
     profiles: ["clickhouse"]
     restart: unless-stopped
     depends_on:
-      postgres:
-        condition: service_healthy
       clickhouse:
         condition: service_healthy
     ports:
       - "5100:5100"
     environment:
-      SUNLOG_STORAGE_PROVIDER: postgres
-      SUNLOG_STORAGE_CONNECTION: "Host=postgres;Port=5432;Database=sunlog;Username=sunlog;Password=sunlog_change_me"
-      SUNLOG_EVENT_PROVIDER: clickhouse
-      SUNLOG_EVENT_CONNECTION: "Host=clickhouse;Port=8123;Database=sunlog;Username=default;Password="
+      SUNLOG_STORAGE_PROVIDER: clickhouse
+      SUNLOG_CLICKHOUSE_HOST: clickhouse
+      SUNLOG_CLICKHOUSE_PORT: "8123"
       SUNLOG_CLICKHOUSE_DATABASE: sunlog
+      SUNLOG_CLICKHOUSE_USER: default
+      SUNLOG_CLICKHOUSE_PASSWORD: ""
       SUNLOG_ADMIN_PASSWORD: "${SUNLOG_ADMIN_PASSWORD:-admin123}"
       SUNLOG_TOKEN_SECRET: "${SUNLOG_TOKEN_SECRET:-}"
-      SUNLOG_REQUIRE_API_KEY: "${SUNLOG_REQUIRE_API_KEY:-false}"
     volumes:
       - sunlog_wal:/app/data
 
   # ---------------------------------------------------------------------------
-  # Profile 4: Hybrid MySQL (Metadata) + Apache Doris (Stream Load + Inverted Index)
+  # Profile 4: Single-Database Apache Doris (Stream Load + Inverted Index + UNIQUE KEY Metadata)
   # ---------------------------------------------------------------------------
   doris:
     image: apache/doris:2.1.6-all-in-one
@@ -150,24 +154,20 @@ services:
     profiles: ["doris"]
     restart: unless-stopped
     depends_on:
-      mysql:
-        condition: service_healthy
       doris:
         condition: service_healthy
     ports:
       - "5100:5100"
     environment:
-      SUNLOG_STORAGE_PROVIDER: mysql
-      SUNLOG_STORAGE_CONNECTION: "Server=mysql;Port=3306;Database=sunlog;Uid=sunlog;Pwd=sunlog_change_me;"
-      SUNLOG_EVENT_PROVIDER: doris
-      SUNLOG_EVENT_CONNECTION: "Server=doris;Port=9030;Database=sunlog;Uid=root;Pwd=;"
-      SUNLOG_DORIS_STREAM_LOAD_URL: "http://doris:8030"
+      SUNLOG_STORAGE_PROVIDER: doris
+      SUNLOG_DORIS_HOST: doris
+      SUNLOG_DORIS_QUERY_PORT: "9030"
+      SUNLOG_DORIS_HTTP_PORT: "8030"
       SUNLOG_DORIS_DATABASE: sunlog
       SUNLOG_DORIS_USER: root
       SUNLOG_DORIS_PASSWORD: ""
       SUNLOG_ADMIN_PASSWORD: "${SUNLOG_ADMIN_PASSWORD:-admin123}"
       SUNLOG_TOKEN_SECRET: "${SUNLOG_TOKEN_SECRET:-}"
-      SUNLOG_REQUIRE_API_KEY: "${SUNLOG_REQUIRE_API_KEY:-false}"
     volumes:
       - sunlog_wal:/app/data
 

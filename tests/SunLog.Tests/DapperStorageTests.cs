@@ -181,8 +181,8 @@ public sealed class DapperStorageTests : IAsyncLifetime
         Assert.Equal(1, await _store.PurgeOlderThanAsync(now.AddSeconds(1), "B"));
         Assert.Equal("A", Assert.Single((await _store.QueryEventsAsync(filter with { Search = "payment" })).Items).ProjectId);
 
-        // Verify seeded default project and Fixed status stays Fixed when new occurrence arrives
-        Assert.Contains(await _store.GetProjectsAsync(), p => p.Id == "proj-default" && p.ApiKey == "sl_demo_default_key_sunlog");
+        // Verify no default project is seeded on fresh init, and Fixed status stays Fixed when new occurrence arrives
+        Assert.Empty(await _store.GetProjectsAsync());
         var stackA = Assert.Single((await _store.QueryStacksAsync(new StackQuery { ProjectId = "A" })).Items);
         await _store.UpdateStackStatusAsync(stackA.Id, IssueStatus.Fixed);
         var updated = await _store.UpsertStackOccurrenceAsync(new("A", "hash", "payment", null, "charge",

@@ -298,7 +298,9 @@ async function executeConfirm() {
           </thead>
           <tbody class="divide-y divide-border/70">
             <tr v-if="filteredProjects.length === 0">
-              <td colspan="6" class="py-14 text-center text-muted-foreground">暂无匹配项目</td>
+              <td colspan="6" class="py-14 text-center text-muted-foreground">
+                {{ props.projects.length === 0 ? '暂无项目，请先点击右上角「新建项目」以获取上报 API Key' : '暂无匹配项目' }}
+              </td>
             </tr>
             <tr v-for="proj in filteredProjects" :key="proj.id" class="transition-colors hover:bg-muted/35">
               <td class="max-w-[220px] px-3.5 py-3">
@@ -388,8 +390,7 @@ async function executeConfirm() {
                       variant="ghost"
                       size="xs"
                       class="text-destructive hover:bg-destructive/10 hover:text-destructive"
-                      :disabled="proj.id === 'proj-default'"
-                      :title="proj.id === 'proj-default' ? '默认项目不可删除' : '删除项目'"
+                      title="删除项目"
                       @click="askDelete(proj)"
                     >
                       <Trash2 class="h-3 w-3" /> 删除

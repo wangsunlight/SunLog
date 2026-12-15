@@ -9,12 +9,11 @@ services:
     environment:
       # Default zero-config storage: SQLite WAL + FTS5
       SUNLOG_STORAGE_PROVIDER: sqlite
-      SUNLOG_STORAGE_CONNECTION: "Data Source=/app/data/sunlog.db"
+      SUNLOG_SQLITE_PATH: /app/data/sunlog.db
       # Default administrator account seeded on first boot: admin / admin123
       # Override before exposing to public networks:
       SUNLOG_ADMIN_PASSWORD: "${SUNLOG_ADMIN_PASSWORD:-admin123}"
       # SUNLOG_TOKEN_SECRET: "change_me_random_32_char_secret"
-      # SUNLOG_REQUIRE_API_KEY: "true"
     volumes:
       # Named volume stays on native Linux ext4 (full SQLite WAL performance across Windows/macOS/Linux).
       # On native Linux ext4/xfs hosts only, you may optionally switch to a bind mount: ./sunlog-data:/app/data

@@ -28,7 +28,7 @@ try
         {
             Id = $"ev_{i:D8}",
             Timestamp = baseTs.AddMilliseconds(i * 150),
-            ProjectId = "proj-default",
+            ProjectId = "proj-bench",
             Level = isErr ? LogEventLevel.Error : LogEventLevel.Info,
             EventType = isErr ? LogEventType.Error : LogEventType.Log,
             ServiceName = isErr ? "payment-gateway" : "order-service",
@@ -80,7 +80,7 @@ try
     var swHist = Stopwatch.StartNew();
     var hist = await store.GetHistogramAsync(new HistogramQuery
     {
-        ProjectId = "proj-default",
+        ProjectId = "proj-bench",
         FromUtc = DateTimeOffset.UtcNow.AddHours(-24),
         ToUtc = DateTimeOffset.UtcNow,
         BucketMinutes = 60

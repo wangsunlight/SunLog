@@ -8,7 +8,7 @@ builder.Services.AddControllers();
 builder.AddSunLog(opt =>
 {
     opt.ServerUrl = Environment.GetEnvironmentVariable("SUNLOG_URL") ?? "http://localhost:5100";
-    opt.ApiKey = Environment.GetEnvironmentVariable("SUNLOG_API_KEY") ?? "sl_demo_default_key_sunlog";
+    opt.ApiKey = Environment.GetEnvironmentVariable("SUNLOG_API_KEY") ?? "<your-project-api-key>";
     opt.ServiceName = "sample-order-api";
     opt.Environment = builder.Environment.EnvironmentName.ToLowerInvariant();
     opt.Release = "1.0.0";

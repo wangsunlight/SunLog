@@ -3,14 +3,17 @@ using ClickHouse.Client.ADO;
 using ClickHouse.Client.Copy;
 using Dapper;
 using SunLog.Core.Models;
+using SunLog.Core.Storage;
 using SunLog.Storage.Common;
 
 namespace SunLog.Storage.ClickHouse;
 
 /// <summary>
-/// High-scale ClickHouse OLAP event store (ReplacingMergeTree + daily partition + BloomFilter + ClickHouseBulkCopy).
+/// High-scale ClickHouse single-DB &amp; OLAP store (implements both ISunLogEventStore and ISunLogMetadataStore):
+/// - Events: ReplacingMergeTree + daily partition + BloomFilter + ClickHouseBulkCopy
+/// - Metadata: ReplacingMergeTree(ver) soft-tombstone upserts &amp; batched stack aggregation via ClickHouseBulkCopy (zero ALTER TABLE UPDATE mutations).
 /// </summary>
-public sealed class ClickHouseEventStore : DapperOlapStore
+public sealed partial class ClickHouseEventStore : DapperOlapStore, ISunLogMetadataStore
 {
     private readonly string _connectionString;
     private readonly string _database;
@@ -32,6 +35,28 @@ public sealed class ClickHouseEventStore : DapperOlapStore
         : this(connectionString, database)
     {
         _httpClient = httpClient ?? throw new ArgumentNullException(nameof(httpClient));
+    }
+
+    public static string BuildConnectionString(
+        string? host,
+        int? port = null,
+        string? database = null,
+        string? user = null,
+        string? password = null,
+        bool? ssl = null)
+    {
+        var useHttps = ssl == true;
+        var resolvedPort = StorageHelpers.ValidatePort(port, useHttps ? 8443 : 8123, "ClickHouse");
+        var csb = new ClickHouseConnectionStringBuilder
+        {
+            Host = string.IsNullOrWhiteSpace(host) ? "localhost" : host.Trim(),
+            Port = (ushort)resolvedPort,
+            Database = string.IsNullOrWhiteSpace(database) ? "sunlog" : database.Trim(),
+            Username = string.IsNullOrWhiteSpace(user) ? "default" : user.Trim(),
+            Password = password ?? string.Empty,
+            Protocol = useHttps ? "https" : "http"
+        };
+        return csb.ToString();
     }
 
     public override string TargetFingerprint => _targetFingerprint;
@@ -92,6 +117,8 @@ public sealed class ClickHouseEventStore : DapperOlapStore
 
         await using var db = await OpenAsync(ct);
         await db.ExecuteAsync(Command(BuildCreateTableDdl(_database), ct));
+        foreach (var ddl in BuildMetadataSchemaDdls(_database))
+            await db.ExecuteAsync(Command(ddl, ct));
     }
 
     public override async Task WriteBatchAsync(IReadOnlyList<LogEvent> events, CancellationToken ct = default)

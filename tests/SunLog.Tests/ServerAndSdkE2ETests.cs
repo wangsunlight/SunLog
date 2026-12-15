@@ -40,15 +40,16 @@ public sealed class ServerAndSdkE2ETests : IAsyncLifetime
     [Fact]
     public async Task EndToEnd_DotNetSdk_Otlp_Clef_And_McpTools_AllSucceed()
     {
-        // 1. Health check
+        // 1. Health check & create dedicated project (no default project seeded)
         var health = await _http.GetAsync("/health");
         Assert.Equal(HttpStatusCode.OK, health.StatusCode);
+        var project = await TestHarness.CreateProjectAsync(_http, "E2E 主项目");
 
         // 2. Self-developed .NET SDK ingestion (with Gzip + breadcrumbs + exception)
         await using (var sdk = new SunLogClient(new SunLogClientOptions
         {
             ServerUrl = _http.BaseAddress!.ToString().TrimEnd('/'),
-            ApiKey = "sl_demo_default_key_sunlog",
+            ApiKey = project.ApiKey,
             ServiceName = "e2e-order-service",
             Environment = "staging",
             Release = "3.0.0",
@@ -88,7 +89,7 @@ public sealed class ServerAndSdkE2ETests : IAsyncLifetime
         """;
         using (var req = new HttpRequestMessage(HttpMethod.Post, "/v1/logs"))
         {
-            req.Headers.Add("X-SunLog-Key", "sl_demo_default_key_sunlog");
+            req.Headers.Add("X-SunLog-Key", project.ApiKey);
             req.Content = new StringContent(otlpJson, Encoding.UTF8, "application/json");
             var otlpResp = await _http.SendAsync(req);
             Assert.Equal(HttpStatusCode.OK, otlpResp.StatusCode);
@@ -98,7 +99,7 @@ public sealed class ServerAndSdkE2ETests : IAsyncLifetime
         var clef = "{\"@t\":\"2026-12-12T10:00:00Z\",\"@m\":\"CLEF payment reconciled\",\"@l\":\"Warning\",\"ServiceName\":\"clef-billing\"}\n";
         using (var req = new HttpRequestMessage(HttpMethod.Post, "/api/events/raw"))
         {
-            req.Headers.Add("X-Seq-ApiKey", "sl_demo_default_key_sunlog");
+            req.Headers.Add("X-Seq-ApiKey", project.ApiKey);
             req.Content = new StringContent(clef, Encoding.UTF8, "application/vnd.serilog.clef");
             var clefResp = await _http.SendAsync(req);
             Assert.Equal(HttpStatusCode.Created, clefResp.StatusCode);

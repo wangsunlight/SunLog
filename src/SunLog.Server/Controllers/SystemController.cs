@@ -1,12 +1,10 @@
-using System.Globalization;
-using System.Security.Cryptography;
-using System.Text;
 using Microsoft.AspNetCore.Mvc;
 using SunLog.Core.Models;
 using SunLog.Core.Storage;
 using SunLog.Pipeline;
 using SunLog.Server.Contracts;
 using SunLog.Server.Security;
+using SunLog.Server.Services;
 using SunLog.Server.Storage;
 
 namespace SunLog.Server.Controllers;
@@ -32,9 +30,8 @@ public sealed class SystemController(
         {
             status = overallHealthy ? "healthy" : "unhealthy",
             service = "SunLog.Server",
-            version = "1.1.0",
-            metadataProvider = meta.ProviderName,
-            eventProvider = events.ProviderName,
+            version = SunLogVersion.Current,
+            provider = meta.ProviderName,
             metadataHealthy = metaHealthy,
             eventStoreHealthy = eventHealthy,
             queued = pipeline.QueuedCount,
@@ -49,39 +46,6 @@ public sealed class SystemController(
         return overallHealthy
             ? Ok(payload)
             : StatusCode(StatusCodes.Status503ServiceUnavailable, payload);
-    }
-
-    /// <summary>
-    /// Lightweight Prometheus text exposition endpoint (0.0.4).
-    /// Protected by Admin session, SUNLOG_METRICS_TOKEN Bearer auth, or explicit SUNLOG_ALLOW_ANONYMOUS_METRICS=true.
-    /// </summary>
-    [HttpGet("/metrics")]
-    public async Task<IActionResult> PrometheusMetrics(CancellationToken ct)
-    {
-        if (!await IsAuthorizedForMetricsAsync(ct))
-            return UnauthorizedJson("访问 /metrics 需要超级管理员权限或配置有效的 SUNLOG_METRICS_TOKEN");
-
-        var (metaHealthy, eventHealthy) = await ProbeStorageHealthAsync(ct);
-        using var countCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        countCts.CancelAfter(TimeSpan.FromSeconds(3));
-        var openIssues = metaHealthy
-            ? await meta.GetOpenIssueCountAsync(null, ct: countCts.Token)
-            : 0L;
-
-        var sb = new StringBuilder(1024);
-        AppendMetric(sb, "sunlog_up", "gauge", "Whether SunLog metadata and event stores are healthy (1 = healthy, 0 = degraded).", (metaHealthy && eventHealthy) ? 1 : 0);
-        AppendMetric(sb, "sunlog_storage_metadata_healthy", "gauge", "Metadata storage probe health.", metaHealthy ? 1 : 0);
-        AppendMetric(sb, "sunlog_storage_events_healthy", "gauge", "Event storage probe health.", eventHealthy ? 1 : 0);
-        AppendMetric(sb, "sunlog_pipeline_queued_events", "gauge", "Current number of events queued in the ingestion pipeline.", pipeline.QueuedCount);
-        AppendMetric(sb, "sunlog_pipeline_ingested_events_total", "counter", "Total events ingested since server boot.", pipeline.TotalIngested);
-        AppendMetric(sb, "sunlog_pipeline_dropped_events_total", "counter", "Total events dropped due to channel backpressure.", pipeline.TotalDropped);
-        AppendMetric(sb, "sunlog_pipeline_quota_dropped_events_total", "counter", "Total events rejected by per-project daily event quotas.", pipeline.TotalQuotaDropped);
-        AppendMetric(sb, "sunlog_pipeline_duplicates_skipped_total", "counter", "Total duplicate event IDs skipped idempotently.", pipeline.TotalDuplicatesSkipped);
-        AppendMetric(sb, "sunlog_pipeline_poison_quarantined_total", "counter", "Total unrecoverable poison WAL events quarantined.", pipeline.TotalPoisonQuarantined);
-        AppendMetric(sb, "sunlog_live_tail_subscribers", "gauge", "Current number of active SSE Live Tail subscribers.", liveTailHub.ActiveSubscribers);
-        AppendMetric(sb, "sunlog_issues_open_total", "gauge", "Current number of active unresolved issues.", openIssues);
-
-        return Content(sb.ToString(), "text/plain; version=0.0.4; charset=utf-8");
     }
 
     [HttpGet("/api/system/storage")]
@@ -99,8 +63,7 @@ public sealed class SystemController(
             health = new
             {
                 status = metaHealthy && eventHealthy ? "healthy" : "unhealthy",
-                metadataHealthy = metaHealthy,
-                eventStoreHealthy = eventHealthy,
+                healthy = metaHealthy && eventHealthy,
                 utcTime = DateTimeOffset.UtcNow
             },
             runtime = new
@@ -124,11 +87,8 @@ public sealed class SystemController(
             security = new
             {
                 authEnabled = authService.IsAuthEnabled,
-                securityOptions.RequireApiKey,
                 securityOptions.IngestRateLimitPerMinute,
-                securityOptions.AllowPrivateAlertWebhooks,
-                metricsTokenConfigured = !string.IsNullOrWhiteSpace(securityOptions.MetricsToken),
-                allowAnonymousMetrics = securityOptions.AllowAnonymousMetrics
+                securityOptions.AllowPrivateAlertWebhooks
             },
             settings = new
             {
@@ -221,31 +181,6 @@ public sealed class SystemController(
         return Ok(res);
     }
 
-    private async Task<bool> IsAuthorizedForMetricsAsync(CancellationToken ct)
-    {
-        if (securityOptions.AllowAnonymousMetrics)
-            return true;
-
-        if (!string.IsNullOrWhiteSpace(securityOptions.MetricsToken))
-        {
-            var authHeader = Request.Headers.Authorization.ToString();
-            if (authHeader.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase))
-            {
-                var supplied = authHeader["Bearer ".Length..].Trim();
-                var expectedBytes = Encoding.UTF8.GetBytes(securityOptions.MetricsToken.Trim());
-                var suppliedBytes = Encoding.UTF8.GetBytes(supplied);
-                if (expectedBytes.Length == suppliedBytes.Length
-                    && CryptographicOperations.FixedTimeEquals(expectedBytes, suppliedBytes))
-                {
-                    return true;
-                }
-            }
-        }
-
-        var user = await authService.ResolveRequestUserAsync(Request, meta, ct, allowMcpToken: false);
-        return user is { Enabled: true, Role: UserRole.Admin, MustChangePassword: false };
-    }
-
     private async Task<(bool MetaHealthy, bool EventHealthy)> ProbeStorageHealthAsync(CancellationToken ct)
     {
         using var probeCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -255,12 +190,5 @@ public sealed class SystemController(
             ? metaHealthy
             : await events.PingAsync(probeCts.Token);
         return (metaHealthy, eventHealthy);
-    }
-
-    private static void AppendMetric(StringBuilder sb, string name, string type, string help, long value)
-    {
-        sb.Append("# HELP ").Append(name).Append(' ').AppendLine(help);
-        sb.Append("# TYPE ").Append(name).Append(' ').AppendLine(type);
-        sb.Append(name).Append(' ').AppendLine(value.ToString(CultureInfo.InvariantCulture));
     }
 }

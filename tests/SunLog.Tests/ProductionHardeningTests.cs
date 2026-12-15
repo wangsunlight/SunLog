@@ -24,8 +24,7 @@ public sealed class ProductionHardeningTests : IAsyncLifetime
     {
         _factory = TestHarness.CreateFactory(_tempDir, "hardening.db", new Dictionary<string, string>
         {
-            ["SunLog:Security:InitialAdminPassword"] = "SuperAdmin#2026",
-            ["SunLog:Security:RequireApiKey"] = "true"
+            ["SunLog:Security:InitialAdminPassword"] = "SuperAdmin#2026"
         });
         _http = _factory.CreateClient(new WebApplicationFactoryClientOptions { HandleCookies = true });
         return Task.CompletedTask;
@@ -48,20 +47,15 @@ public sealed class ProductionHardeningTests : IAsyncLifetime
         var unauthMcp = await _http.PostAsJsonAsync("/mcp", new { jsonrpc = "2.0", id = 1, method = "ping" });
         Assert.Equal(HttpStatusCode.Unauthorized, unauthMcp.StatusCode);
 
-        // 2. Strict RequireApiKey rejects anonymous ingestion
+        // 2. Mandatory API key rejects anonymous ingestion across all ingestion protocols (no env switch needed)
         var anonIngest = await _http.PostAsync("/api/v1/ingest", new StringContent("{\"message\":\"anon\"}", Encoding.UTF8, "application/json"));
         Assert.Equal(HttpStatusCode.Unauthorized, anonIngest.StatusCode);
+        var anonOtlp = await _http.PostAsync("/v1/logs", new StringContent("{\"resourceLogs\":[]}", Encoding.UTF8, "application/json"));
+        Assert.Equal(HttpStatusCode.Unauthorized, anonOtlp.StatusCode);
+        var anonClef = await _http.PostAsync("/api/events/raw", new StringContent("{\"@m\":\"anon\"}", Encoding.UTF8, "application/vnd.serilog.clef"));
+        Assert.Equal(HttpStatusCode.Unauthorized, anonClef.StatusCode);
 
-        // 3. Malformed JSON returns 400 Bad Request instead of 500
-        using (var badReq = new HttpRequestMessage(HttpMethod.Post, "/api/v1/ingest"))
-        {
-            badReq.Headers.Add("X-SunLog-Key", "sl_demo_default_key_sunlog");
-            badReq.Content = new StringContent("{not-valid-json", Encoding.UTF8, "application/json");
-            var badResp = await _http.SendAsync(badReq);
-            Assert.Equal(HttpStatusCode.BadRequest, badResp.StatusCode);
-        }
-
-        // 4. Admin login succeeds and unlocks console APIs
+        // 3. Admin login succeeds, fresh instance starts with 0 projects, and creating a project issues an API key
         var badLogin = await _http.PostAsJsonAsync("/api/auth/login", new { username = "admin", password = "wrong" });
         Assert.Equal(HttpStatusCode.Unauthorized, badLogin.StatusCode);
 
@@ -71,6 +65,28 @@ public sealed class ProductionHardeningTests : IAsyncLifetime
         var token = loginDoc.RootElement.GetProperty("token").GetString();
         Assert.False(string.IsNullOrWhiteSpace(token));
         _http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
+
+        var initialProjects = await _http.GetFromJsonAsync<List<ProjectInfo>>("/api/projects", SunLogJson.Default);
+        Assert.NotNull(initialProjects);
+        Assert.Empty(initialProjects!);
+
+        var project = await TestHarness.CreateProjectAsync(_http, "生产压测项目");
+
+        // Even after a project exists, anonymous ingestion without an API key is still rejected with 401
+        using (var anonAfterProj = new HttpRequestMessage(HttpMethod.Post, "/api/v1/ingest"))
+        {
+            anonAfterProj.Content = new StringContent("{\"message\":\"anon\"}", Encoding.UTF8, "application/json");
+            Assert.Equal(HttpStatusCode.Unauthorized, (await _http.SendAsync(anonAfterProj)).StatusCode);
+        }
+
+        // 4. Malformed JSON with a valid project key returns 400 Bad Request instead of 500
+        using (var badReq = new HttpRequestMessage(HttpMethod.Post, "/api/v1/ingest"))
+        {
+            badReq.Headers.Add("X-SunLog-Key", project.ApiKey);
+            badReq.Content = new StringContent("{not-valid-json", Encoding.UTF8, "application/json");
+            var badResp = await _http.SendAsync(badReq);
+            Assert.Equal(HttpStatusCode.BadRequest, badResp.StatusCode);
+        }
 
         // 5. Ingest a frontend error + Chinese 2-char log ("超时")
         var frontendPayload = JsonSerializer.Serialize(new[]
@@ -88,7 +104,7 @@ public sealed class ProductionHardeningTests : IAsyncLifetime
         });
         using (var ingestReq = new HttpRequestMessage(HttpMethod.Post, "/api/v1/ingest"))
         {
-            ingestReq.Headers.Add("X-SunLog-Key", "sl_demo_default_key_sunlog");
+            ingestReq.Headers.Add("X-SunLog-Key", project.ApiKey);
             ingestReq.Content = new StringContent(frontendPayload, Encoding.UTF8, "application/json");
             var ingestResp = await _http.SendAsync(ingestReq);
             Assert.Equal(HttpStatusCode.Accepted, ingestResp.StatusCode);

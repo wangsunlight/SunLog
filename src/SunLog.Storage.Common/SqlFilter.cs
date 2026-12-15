@@ -18,6 +18,14 @@ public static partial class StorageHelpers
         return name;
     }
 
+    public static int ValidatePort(int? port, int defaultPort, string label)
+    {
+        if (!port.HasValue) return defaultPort;
+        if (port.Value is < 1 or > 65535)
+            throw new ArgumentOutOfRangeException(nameof(port), port.Value, $"Invalid {label} port: {port.Value}. Expected 1..65535.");
+        return port.Value;
+    }
+
     public static string? Truncate(string? value, int max)
         => value is not null && value.Length > max ? value[..max] : value;
 
@@ -45,7 +53,7 @@ public static partial class StorageHelpers
 }
 
 /// <summary>Predicate fragments come from the store. Values always travel as parameters.</summary>
-internal sealed class SqlFilter(bool clickHouse = false)
+public sealed class SqlFilter(bool clickHouse = false)
 {
     private readonly List<string> _predicates = [];
     public DynamicParameters Parameters { get; } = new();

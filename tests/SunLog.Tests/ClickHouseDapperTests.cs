@@ -39,6 +39,60 @@ public sealed class ClickHouseDapperTests
         Assert.DoesNotContain("param_pageSize", count.Parameters);
     }
 
+    [Fact]
+    public async Task MetadataQueries_ReadFinalActiveRows_WithTypedClickHouseParameters()
+    {
+        using var handler = new ClickHouseMetadataResponses();
+        using var client = new HttpClient(handler);
+        var store = new ClickHouseEventStore(
+            ClickHouseEventStore.BuildConnectionString("example.invalid", 8123, "logs", "default", ""),
+            "logs",
+            client);
+
+        var openCount = await store.GetOpenIssueCountAsync("proj-1", ["proj-1"], "prod");
+        Assert.Equal(7, openCount);
+
+        var stackCountReq = Assert.Single(handler.Requests);
+        Assert.Contains("FROM logs.sunlog_issue_stacks FINAL", stackCountReq.Sql);
+        Assert.Contains("is_deleted = 0", stackCountReq.Sql);
+        Assert.Contains("status = 0", stackCountReq.Sql);
+        Assert.Contains("{project_id:String}", stackCountReq.Sql);
+        Assert.Contains("param_project_id=proj-1", stackCountReq.Parameters);
+        Assert.Contains("param_environment=prod", stackCountReq.Parameters);
+    }
+
+    private sealed class ClickHouseMetadataResponses : HttpMessageHandler
+    {
+        public List<(string Sql, string Parameters)> Requests { get; } = [];
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            string sql;
+            if (request.Content!.Headers.ContentEncoding.Contains("gzip"))
+            {
+                await using var raw = await request.Content.ReadAsStreamAsync(ct);
+                await using var gzip = new System.IO.Compression.GZipStream(raw, System.IO.Compression.CompressionMode.Decompress);
+                using var reader = new StreamReader(gzip);
+                sql = await reader.ReadToEndAsync(ct);
+            }
+            else
+            {
+                sql = await request.Content.ReadAsStringAsync(ct);
+            }
+            if (sql.Contains("version()"))
+                return new(HttpStatusCode.OK) { Content = new StringContent("24.8.1.1\tUTC\n") };
+
+            Requests.Add((sql, request.RequestUri!.Query));
+            using var buffer = new MemoryStream();
+            using var writer = new BinaryWriter(buffer);
+            writer.Write((byte)1);
+            writer.Write("count()");
+            writer.Write("UInt64");
+            writer.Write(7UL);
+            return new(HttpStatusCode.OK) { Content = new ByteArrayContent(buffer.ToArray()) };
+        }
+    }
+
     // Exercise the actual driver, including its HTTP handshake and RowBinaryWithNamesAndTypes reader.
     private sealed class ClickHouseResponses : HttpMessageHandler
     {

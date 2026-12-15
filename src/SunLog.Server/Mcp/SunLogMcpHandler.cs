@@ -67,7 +67,7 @@ public sealed class SunLogMcpHandler
                     {
                         protocolVersion = negotiatedVersion,
                         capabilities = new { tools = new { listChanged = false } },
-                        serverInfo = new { name = "sunlog-mcp", version = "1.1.0" }
+                        serverInfo = new { name = "sunlog-mcp", version = SunLogVersion.Current }
                     });
                 }
                 case "ping":

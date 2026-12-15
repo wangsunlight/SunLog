@@ -42,7 +42,7 @@ Traditional self-hosted error tracking stacks require Elasticsearch, Redis, Kafk
 
 - **Single-Container Developer Console**: Embedded Vue 3 + **shadcn-vue** (Reka UI + Tailwind CSS v4) + ECharts console (Crisp Light default + Linear Obsidian Dark instant switch) with a monospace **Raw Logs** terminal stream (`tail -f` style + SSE Live Tail) and structured table view.
 - **Built-in User System & Project-Scoped RBAC**: Enabled by default with PBKDF2-SHA256 password hashing, HMAC-SHA256 stateless sessions, 3 roles (`Admin` / `Developer` / `Viewer`), and SQL-enforced per-project access control across both Console APIs and `/mcp`.
-- **5 Pluggable Storage Engines (Single DB & Hybrid OLAP)**:
+- **5 Pluggable Storage Engines (True Single-DB Mode Across All 5)**:
   - **SQLite 3** *(Default)*: WAL mode + FTS5 trigram full-text search, zero external dependencies.
   - **MySQL 8+**: InnoDB + `FULLTEXT KEY` (with automatic `LIKE` fallback for 1-character queries) + batched multi-row inserts.
   - **PostgreSQL 15+**: Npgsql Binary `COPY` + `JSONB` + `GIN` full-text index.
@@ -115,14 +115,13 @@ flowchart LR
         MCP["Streamable HTTP /mcp\n(RBAC + 10 Tools)"]
     end
 
-    subgraph Storage["Pluggable Storage"]
-        META["Metadata Store\n(SQLite / MySQL / PostgreSQL)"]
-        EVT["Event Store\n(SQLite / MySQL / PG / ClickHouse / Doris)"]
+    subgraph Storage["Unified Single-DB Storage (Metadata & Events Co-located)"]
+        DB["SQLite / MySQL / PostgreSQL\nClickHouse / Apache Doris"]
     end
 
     NET & WEB & STD --> ING --> PIPE
-    PIPE --> META & EVT & ALERT & TAIL
-    UI & MCP --> META & EVT
+    PIPE --> DB & ALERT & TAIL
+    UI & MCP --> DB
 ```
 
 ---
@@ -151,15 +150,15 @@ docker run -d --name sunlog \
 
 > **Storage Tip**: Using a Docker named volume (`sunlog_data:/app/data`) guarantees native Linux `ext4` locking and full SQLite WAL performance across Windows, macOS, and Linux (copy backups anytime with `docker cp sunlog:/app/data/sunlog.db ./`). On native Linux local disks (`ext4`/`xfs`), you may optionally bind-mount `-v ./sunlog-data:/app/data`.
 
-Open **`http://localhost:5100`** and sign in with **`admin` / `admin123`** (or your configured `SUNLOG_ADMIN_PASSWORD`). Copy your project API key from **Projects** and start shipping logs via `.NET SDK`, `@sunlog/browser`, OTLP, or CLEF.
+Open **`http://localhost:5100`** and sign in with **`admin` / `admin123`** (or your configured `SUNLOG_ADMIN_PASSWORD`). Create a project in **Projects**, copy its API key, and start shipping logs via `.NET SDK`, `@sunlog/browser`, OTLP, or CLEF (a valid project API key is always required for ingestion).
 
-> **Docker Hub**: [`wsunlight55/sunlog`](https://hub.docker.com/r/wsunlight55/sunlog) · **GHCR**: [`ghcr.io/wangsunlight/sunlog`](https://github.com/wangsunlight/SunLog/pkgs/container/sunlog) · **Default Demo Project Key**: `sl_demo_default_key_sunlog`
+> **Docker Hub**: [`wsunlight55/sunlog`](https://hub.docker.com/r/wsunlight55/sunlog) · **GHCR**: [`ghcr.io/wangsunlight/sunlog`](https://github.com/wangsunlight/SunLog/pkgs/container/sunlog)
 
 ---
 
 ## 🗄️ Pluggable 5-Database Storage Matrix
 
-Switch storage engines purely via `SUNLOG_STORAGE_PROVIDER` on the same `wsunlight55/sunlog:latest` image with zero code changes (ClickHouse and Apache Doris automatically store lightweight metadata in embedded SQLite inside `/app/data`):
+Switch storage engines purely via dedicated per-database environment variables on the same `wsunlight55/sunlog:latest` image with zero code changes and no connection strings — **all 5 engines run in true single-database mode** (events + metadata stored in the same engine with zero local SQLite required for ClickHouse / Apache Doris; issue stacks are batch-aggregated in memory per flush):
 
 | Storage Engine | Recommended Scale | Key Optimizations | Provider Env |
 | :--- | :--- | :--- | :--- |
@@ -176,33 +175,50 @@ Switch storage engines purely via `SUNLOG_STORAGE_PROVIDER` on the same `wsunlig
 # MySQL 8+
 docker run -d --name sunlog -p 5100:5100 -v sunlog_data:/app/data --restart unless-stopped \
   -e SUNLOG_STORAGE_PROVIDER=mysql \
-  -e SUNLOG_STORAGE_CONNECTION="Server=mysql-host;Port=3306;Database=sunlog;Uid=sunlog;Pwd=your_pass;" \
+  -e SUNLOG_MYSQL_HOST=mysql-host \
+  -e SUNLOG_MYSQL_PORT=3306 \
+  -e SUNLOG_MYSQL_DATABASE=sunlog \
+  -e SUNLOG_MYSQL_USER=sunlog \
+  -e SUNLOG_MYSQL_PASSWORD="your_pass" \
   -e SUNLOG_ADMIN_PASSWORD="ChangeMe#2026" \
   wsunlight55/sunlog:latest
 
 # PostgreSQL 15+
 docker run -d --name sunlog -p 5100:5100 -v sunlog_data:/app/data --restart unless-stopped \
   -e SUNLOG_STORAGE_PROVIDER=postgres \
-  -e SUNLOG_STORAGE_CONNECTION="Host=pg-host;Port=5432;Database=sunlog;Username=sunlog;Password=your_pass" \
+  -e SUNLOG_POSTGRES_HOST=pg-host \
+  -e SUNLOG_POSTGRES_PORT=5432 \
+  -e SUNLOG_POSTGRES_DATABASE=sunlog \
+  -e SUNLOG_POSTGRES_USER=sunlog \
+  -e SUNLOG_POSTGRES_PASSWORD="your_pass" \
   -e SUNLOG_ADMIN_PASSWORD="ChangeMe#2026" \
   wsunlight55/sunlog:latest
 
-# ClickHouse (metadata auto-persisted in embedded SQLite)
+# ClickHouse (true single-DB mode: events + metadata in ClickHouse, zero SQLite)
 docker run -d --name sunlog -p 5100:5100 -v sunlog_data:/app/data --restart unless-stopped \
   -e SUNLOG_STORAGE_PROVIDER=clickhouse \
-  -e SUNLOG_STORAGE_CONNECTION="Host=ch-host;Port=8123;Database=sunlog;Username=default;Password=your_pass" \
+  -e SUNLOG_CLICKHOUSE_HOST=ch-host \
+  -e SUNLOG_CLICKHOUSE_PORT=8123 \
+  -e SUNLOG_CLICKHOUSE_DATABASE=sunlog \
+  -e SUNLOG_CLICKHOUSE_USER=default \
+  -e SUNLOG_CLICKHOUSE_PASSWORD="your_pass" \
   -e SUNLOG_ADMIN_PASSWORD="ChangeMe#2026" \
   wsunlight55/sunlog:latest
 
-# Apache Doris (Stream Load URL http://<Server>:8030, DB & credentials auto-derived from connection string; metadata auto-persisted in embedded SQLite)
+# Apache Doris (true single-DB mode: events + metadata in Doris, zero SQLite)
 docker run -d --name sunlog -p 5100:5100 -v sunlog_data:/app/data --restart unless-stopped \
   -e SUNLOG_STORAGE_PROVIDER=doris \
-  -e SUNLOG_STORAGE_CONNECTION="Server=doris-fe;Port=9030;Database=sunlog;Uid=root;Pwd=your_pass;" \
+  -e SUNLOG_DORIS_HOST=doris-fe \
+  -e SUNLOG_DORIS_QUERY_PORT=9030 \
+  -e SUNLOG_DORIS_HTTP_PORT=8030 \
+  -e SUNLOG_DORIS_DATABASE=sunlog \
+  -e SUNLOG_DORIS_USER=root \
+  -e SUNLOG_DORIS_PASSWORD="your_pass" \
   -e SUNLOG_ADMIN_PASSWORD="ChangeMe#2026" \
   wsunlight55/sunlog:latest
 ```
 
-> If your Apache Doris FE HTTP port is not the default `8030`, pass `-e SUNLOG_DORIS_STREAM_LOAD_URL="http://doris-fe:<port>"`.
+> Ports and database names have sensible defaults and can be omitted: MySQL `3306`, PostgreSQL `5432`, ClickHouse `8123`, Apache Doris query port `9030` + HTTP Stream Load port `8030`, database `sunlog`. Each network database also supports its own `SUNLOG_<DB>_SSL=true|false` flag. When database privileges allow, SunLog automatically creates the target database and all tables on first startup.
 
 </details>
 
@@ -229,7 +245,7 @@ var builder = WebApplication.CreateBuilder(args);
 builder.AddSunLog(opt =>
 {
     opt.ServerUrl = "http://localhost:5100";
-    opt.ApiKey = "sl_demo_default_key_sunlog";
+    opt.ApiKey = "<your-project-api-key>";
     opt.ServiceName = "order-api";
     opt.Release = "1.0.0";
 });
@@ -253,7 +269,7 @@ import App from './App.vue';
 const app = createApp(App);
 app.use(SunLogVuePlugin, {
   serverUrl: 'http://localhost:5100',
-  apiKey: 'sl_demo_default_key_sunlog',
+  apiKey: '<your-project-api-key>',
   serviceName: 'mall-web-vue',
   release: '1.0.0'
 });
@@ -309,17 +325,18 @@ Connect Cursor, Claude Code, or Antigravity directly to your self-hosted SunLog 
 | Environment Variable | Default | Purpose |
 | :--- | :--- | :--- |
 | `ASPNETCORE_URLS` | `http://0.0.0.0:5100` | HTTP bind URL(s) for Kestrel. |
-| `SUNLOG_STORAGE_PROVIDER` | `sqlite` | Storage engine: `sqlite`, `mysql`, `postgres`, `clickhouse`, `doris`. |
-| `SUNLOG_STORAGE_CONNECTION` | `Data Source=data/sunlog.db` | Primary database connection string. |
+| `SUNLOG_STORAGE_PROVIDER` | `sqlite` | Storage engine (true single-DB mode): `sqlite`, `mysql`, `postgres`, `clickhouse`, `doris`. |
+| `SUNLOG_SQLITE_PATH` | `data/sunlog.db` | SQLite database file path (`/app/data/sunlog.db` in Docker). |
+| `SUNLOG_MYSQL_*` | `3306` / `sunlog` / `root` | MySQL variables: `SUNLOG_MYSQL_HOST`, `PORT`, `DATABASE`, `USER`, `PASSWORD`, `SSL`. |
+| `SUNLOG_POSTGRES_*` | `5432` / `sunlog` / `postgres` | PostgreSQL variables: `SUNLOG_POSTGRES_HOST`, `PORT`, `DATABASE`, `USER`, `PASSWORD`, `SSL`. |
+| `SUNLOG_CLICKHOUSE_*` | `8123` / `sunlog` / `default` | ClickHouse variables: `SUNLOG_CLICKHOUSE_HOST`, `PORT`, `DATABASE`, `USER`, `PASSWORD`, `SSL`. |
+| `SUNLOG_DORIS_*` | `9030` / `8030` / `sunlog` / `root` | Apache Doris variables: `SUNLOG_DORIS_HOST`, `QUERY_PORT`, `HTTP_PORT`, `DATABASE`, `USER`, `PASSWORD`, `SSL`. |
 | `SUNLOG_ADMIN_PASSWORD` | `admin123` | Initial seeded `admin` password on first boot. |
 | `SUNLOG_TOKEN_SECRET` | *(auto-persisted)* | Fixed HMAC-SHA256 signing secret for multi-replica deployments. |
-| `SUNLOG_REQUIRE_API_KEY` | `false` | Set `true` in production to reject anonymous ingestion without `X-SunLog-Key`. |
 | `SUNLOG_CORS_ORIGINS` | *(empty)* | Comma-separated cross-origin Console/API origins allowed with credentials (ingestion endpoints accept browser telemetry via `X-SunLog-Key`). |
 | `SUNLOG_TRUSTED_PROXIES` | *(empty)* | Comma-separated reverse-proxy IPs/CIDRs for `X-Forwarded-For` rate limiting & secure cookies. |
 | `SUNLOG_ALLOW_PRIVATE_WEBHOOKS` | `false` | Blocks private/loopback/IPv6-mapped SSRF webhook targets by default; set `true` only if alerting internal receivers. |
 | `SUNLOG_PUBLIC_BASE_URL` | *(empty)* | Public console URL (e.g. `https://log.company.com`) embedded as clickable issue deep links inside outbound alert notifications (also configurable in System Settings). |
-| `SUNLOG_METRICS_TOKEN` | *(empty)* | Optional static Bearer token allowing Prometheus scrapers to fetch `GET /metrics` without an admin session. |
-| `SUNLOG_ALLOW_ANONYMOUS_METRICS` | `false` | Set `true` only on isolated private networks to allow unauthenticated `GET /metrics` scraping. |
 | `SUNLOG_DISABLE_AUTH` | `false` | Disables console auth — **use only in isolated local development**. |
 
 ---
@@ -351,7 +368,7 @@ cd web && npm install && npm run build && cd ..
 # 2. Build @sunlog/browser SDK
 cd sdks/web/sunlog-browser && npm install && npm run build && cd ../../..
 
-# 3. Run full solution tests (90 unit, storage, pipeline, RBAC & security tests)
+# 3. Run full solution tests (94 unit, storage, pipeline, RBAC & security tests)
 dotnet test SunLog.sln -c Release
 
 # 4. Run SunLog Server locally (http://localhost:5100)

@@ -79,21 +79,21 @@ public sealed class AuditRound3RegressionTests
     }
 
     [Theory]
-    [InlineData("clickhouse", "clickhouse", "sqlite", "clickhouse")]
-    [InlineData("doris", "doris", "sqlite", "doris")]
-    public void StorageFactory_HandlesSameOlapProviderAndEventProviderWithoutSqliteCrash(
-        string provider, string eventProvider, string expectedMeta, string expectedEvent)
+    [InlineData("clickhouse")]
+    [InlineData("doris")]
+    public void StorageFactory_OlapProvidersRunInTrueSingleDbMode(string provider)
     {
         var (meta, evs) = StorageFactory.Create(new SunLogStorageOptions
         {
             Provider = provider,
-            EventProvider = eventProvider,
-            ConnectionString = "Host=clickhouse;Port=8123;Database=sunlog",
-            DorisStreamLoadUrl = "http://doris:8030"
+            ClickHouse = new ClickHouseStorageOptions { Host = "clickhouse", Port = 8123, Database = "sunlog" },
+            Doris = new DorisStorageOptions { Host = "doris", QueryPort = 9030, HttpPort = 8030, Database = "sunlog" }
         });
 
-        Assert.Equal(expectedMeta, meta.ProviderName);
-        Assert.Equal(expectedEvent, evs.ProviderName);
+        Assert.Equal(provider, meta.ProviderName);
+        Assert.Equal(provider, evs.ProviderName);
+        Assert.True(ReferenceEquals(meta, evs));
+        Assert.Equal(provider, StorageFactory.DescribeTopology(meta, evs).Provider);
     }
 
     [Fact]
@@ -160,6 +160,7 @@ public sealed class AuditRound3RegressionTests
         {
             using var store = new SqliteSunLogStorage($"Data Source={Path.Combine(dir, "p.db")};Pooling=False");
             await store.InitializeAsync();
+            await TestHarness.SeedProjectAsync(store);
             var poisonEvents = new PermanentSingleEventFailureStore(store) { PoisonId = "proj-default:poison-1" };
             using var http = new HttpClient();
             var pipe = TestHarness.CreatePipeline(store, poisonEvents, walDir, http);
@@ -231,10 +232,11 @@ public sealed class AuditRound3RegressionTests
             var batchResp = await http.PostAsJsonAsync("/mcp", hugeBatch);
             Assert.Equal(HttpStatusCode.BadRequest, batchResp.StatusCode);
 
-            // 2. Ingest frontend error -> GET /api/events/{id} returns parsed V8 frames!
+            // 2. Create project & ingest frontend error -> GET /api/events/{id} returns parsed V8 frames!
+            var proj = await TestHarness.CreateProjectAsync(http, "R3 前端项目");
             using (var ingestReq = new HttpRequestMessage(HttpMethod.Post, "/api/v1/ingest"))
             {
-                ingestReq.Headers.Add("X-SunLog-Key", "sl_demo_default_key_sunlog");
+                ingestReq.Headers.Add("X-SunLog-Key", proj.ApiKey);
                 ingestReq.Content = new StringContent(JsonSerializer.Serialize(new object[]
                 {
                     new
@@ -254,7 +256,7 @@ public sealed class AuditRound3RegressionTests
 
             await factory.Services.GetRequiredService<SunLogIngestionPipeline>().FlushNowAsync();
 
-            var evDetail = await http.GetFromJsonAsync<LogEvent>("/api/events/proj-default:fe-sm-1", SunLogJson.Default);
+            var evDetail = await http.GetFromJsonAsync<LogEvent>($"/api/events/{proj.Id}:fe-sm-1", SunLogJson.Default);
             Assert.NotNull(evDetail);
             Assert.Contains(evDetail!.StackFrames, f => f.Function == "new CheckoutFlow" && f.FileName == "https://cdn.example.com/assets/app-hash.js");
 
@@ -262,11 +264,11 @@ public sealed class AuditRound3RegressionTests
             var exportedJson = await http.GetStringAsync("/api/events/export?format=json&level=warning&environment=production");
             var exported = JsonSerializer.Deserialize<List<LogEvent>>(exportedJson, SunLogJson.Default)!;
             Assert.Single(exported);
-            Assert.Equal("proj-default:fe-sm-2", exported[0].Id);
+            Assert.Equal($"{proj.Id}:fe-sm-2", exported[0].Id);
 
             // 4. Dashboard hides server-wide pipeline counters on single-project scope
             var globalDash = await http.GetFromJsonAsync<DashboardStats>("/api/dashboard", SunLogJson.Default);
-            var scopedDash = await http.GetFromJsonAsync<DashboardStats>("/api/dashboard?projectId=proj-default", SunLogJson.Default);
+            var scopedDash = await http.GetFromJsonAsync<DashboardStats>($"/api/dashboard?projectId={proj.Id}", SunLogJson.Default);
             Assert.True(globalDash!.TotalIngestedSinceBoot >= 2);
             Assert.Equal(0, scopedDash!.TotalIngestedSinceBoot);
 
@@ -274,13 +276,13 @@ public sealed class AuditRound3RegressionTests
             var meta = factory.Services.GetRequiredService<ISunLogMetadataStore>();
             var createdRule = await (await http.PostAsJsonAsync("/api/alerts", new
             {
-                name = "Spike Rule", projectId = "proj-default", triggerType = "spikeRate",
+                name = "Spike Rule", projectId = proj.Id, triggerType = "spikeRate",
                 windowMinutes = 5, threshold = 2, cooldownMinutes = 10, channelType = "webhook",
                 webhookUrl = "https://hooks.example.com/sunlog", enabled = true
             })).Content.ReadFromJsonAsync<AlertRule>(SunLogJson.Default);
-            await meta.SetSettingAsync($"alert_cd:{createdRule!.Id}:proj-default:abc", DateTimeOffset.UtcNow.ToString("O"));
+            await meta.SetSettingAsync($"alert_cd:{createdRule!.Id}:{proj.Id}:abc", DateTimeOffset.UtcNow.ToString("O"));
             Assert.Equal(HttpStatusCode.NoContent, (await http.DeleteAsync($"/api/alerts/{createdRule.Id}")).StatusCode);
-            Assert.Null(await meta.GetSettingAsync($"alert_cd:{createdRule.Id}:proj-default:abc"));
+            Assert.Null(await meta.GetSettingAsync($"alert_cd:{createdRule.Id}:{proj.Id}:abc"));
         }
         finally
         {

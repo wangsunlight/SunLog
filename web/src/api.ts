@@ -259,14 +259,11 @@ interface SurroundingEventsResponse {
 
 export interface SystemStorageInfo {
   topology: {
-    metadataProvider: string;
-    eventProvider: string;
-    isHybridMode: boolean;
+    provider: string;
   };
   health: {
     status: string;
-    metadataHealthy: boolean;
-    eventStoreHealthy: boolean;
+    healthy: boolean;
     utcTime: string;
   };
   runtime: {
@@ -287,11 +284,8 @@ export interface SystemStorageInfo {
   };
   security: {
     authEnabled: boolean;
-    requireApiKey: boolean;
     ingestRateLimitPerMinute: number;
     allowPrivateAlertWebhooks: boolean;
-    metricsTokenConfigured?: boolean;
-    allowAnonymousMetrics?: boolean;
   };
   settings: {
     publicBaseUrl?: string | null;

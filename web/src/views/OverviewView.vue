@@ -22,6 +22,8 @@ import UiSelect from '@/components/ui/UiSelect.vue';
 
 const props = defineProps<{
   projectId: string;
+  projectsCount?: number;
+  isAdmin?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -356,10 +358,14 @@ onBeforeUnmount(() => {
       </div>
 
       <div v-if="topIssues.length === 0" class="flex flex-col items-center justify-center gap-3 py-14 text-center">
-        <p class="text-xs text-muted-foreground">当前暂无聚合异常数据，接入 .NET / 浏览器 SDK 或 OTLP 后异常会自动归组展示</p>
+        <p class="text-xs text-muted-foreground">
+          {{ props.projectsCount === 0 && props.isAdmin
+            ? '尚未创建项目，先创建首个项目获取 API Key 后，接入 SDK / OTLP / CLEF 即可在此查看聚合异常'
+            : '当前暂无聚合异常数据，接入 .NET / 浏览器 SDK 或 OTLP 后异常会自动归组展示' }}
+        </p>
         <UiButton variant="outline" size="sm" @click="emit('jump-projects')">
           <FolderKanban class="h-3.5 w-3.5" />
-          查看项目与 API Key
+          {{ props.projectsCount === 0 && props.isAdmin ? '创建首个项目' : '查看项目与 API Key' }}
         </UiButton>
       </div>
 

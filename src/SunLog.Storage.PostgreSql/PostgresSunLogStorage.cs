@@ -23,6 +23,28 @@ public sealed class PostgresSunLogStorage : DapperRelationalStore
         _targetFingerprint = StorageHelpers.ComputeTargetFingerprint("postgres", $"{csb.Host}:{csb.Port}/{csb.Database}");
     }
 
+    public static string BuildConnectionString(
+        string? host,
+        int? port = null,
+        string? database = null,
+        string? user = null,
+        string? password = null,
+        bool? ssl = null)
+    {
+        var resolvedPort = StorageHelpers.ValidatePort(port, 5432, "PostgreSQL");
+        var csb = new NpgsqlConnectionStringBuilder
+        {
+            Host = string.IsNullOrWhiteSpace(host) ? "localhost" : host.Trim(),
+            Port = resolvedPort,
+            Database = string.IsNullOrWhiteSpace(database) ? "sunlog" : database.Trim(),
+            Username = string.IsNullOrWhiteSpace(user) ? "postgres" : user.Trim(),
+            Password = password ?? string.Empty
+        };
+        if (ssl.HasValue)
+            csb.SslMode = ssl.Value ? SslMode.Require : SslMode.Disable;
+        return csb.ConnectionString;
+    }
+
     public override string TargetFingerprint => _targetFingerprint;
 
     public static string BuildSchemaDdl() => """
@@ -220,6 +242,32 @@ public sealed class PostgresSunLogStorage : DapperRelationalStore
 
     protected override DbConnection CreateConnection() => new NpgsqlConnection(_connectionString);
     protected override string SchemaSql => BuildSchemaDdl();
+
+    public override async Task InitializeAsync(CancellationToken ct = default)
+    {
+        var csb = new NpgsqlConnectionStringBuilder(_connectionString);
+        if (!string.IsNullOrWhiteSpace(csb.Database)
+            && !string.Equals(csb.Database.Trim(), "postgres", StringComparison.OrdinalIgnoreCase))
+        {
+            var dbName = StorageHelpers.ValidateIdentifier(csb.Database.Trim(), "PostgreSQL");
+            try
+            {
+                var bootstrapCsb = new NpgsqlConnectionStringBuilder(_connectionString) { Database = "postgres" };
+                await using var bootstrap = new NpgsqlConnection(bootstrapCsb.ConnectionString);
+                await bootstrap.OpenAsync(ct);
+                var exists = await bootstrap.ExecuteScalarAsync<int>(Command(
+                    "SELECT 1 FROM pg_database WHERE datname = @dbName", ct, new { dbName }));
+                if (exists != 1)
+                    await bootstrap.ExecuteAsync(Command($"CREATE DATABASE \"{dbName}\"", ct));
+            }
+            catch (PostgresException)
+            {
+                // Managed DB users may lack CREATEDB privileges when the target DB already exists
+            }
+        }
+
+        await base.InitializeAsync(ct);
+    }
 
     public override Task<HashSet<string>> WriteBatchIdempotentAsync(IReadOnlyList<LogEvent> events, CancellationToken ct = default)
     {

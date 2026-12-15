@@ -397,8 +397,14 @@ public sealed class M1ProductionAndMcpV2Tests : IDisposable
         var setResp = await adminHttp.PutAsJsonAsync("/api/system/settings", new { publicBaseUrl = "https://sunlog.internal.io/" });
         Assert.Equal(HttpStatusCode.OK, setResp.StatusCode);
         var sysInfo = await adminHttp.GetFromJsonAsync<JsonElement>("/api/system/storage", SunLogJson.Default);
+        Assert.Equal("sqlite", sysInfo.GetProperty("topology").GetProperty("provider").GetString());
         Assert.Equal("healthy", sysInfo.GetProperty("health").GetProperty("status").GetString());
+        Assert.True(sysInfo.GetProperty("health").GetProperty("healthy").GetBoolean());
         Assert.Equal("https://sunlog.internal.io", sysInfo.GetProperty("settings").GetProperty("publicBaseUrl").GetString());
+
+        var healthInfo = await adminHttp.GetFromJsonAsync<JsonElement>("/health", SunLogJson.Default);
+        Assert.Equal(SunLog.Server.Services.SunLogVersion.Current, healthInfo.GetProperty("version").GetString());
+        Assert.Equal("sqlite", healthInfo.GetProperty("provider").GetString());
 
         var purgeResp = await adminHttp.PostAsync("/api/system/purge", null);
         Assert.Equal(HttpStatusCode.OK, purgeResp.StatusCode);
@@ -431,7 +437,11 @@ public sealed class M1ProductionAndMcpV2Tests : IDisposable
         using var mcpClient = factory.CreateClient();
         mcpClient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", mcpToken);
 
-        // Verify tools/list exposes all M1+ MCP 2.0 tools
+        // Verify initialize exposes dynamic server version and tools/list exposes all M1+ MCP 2.0 tools
+        using var initResp = await TestHarness.CallMcpAsync(mcpClient, "initialize", new { });
+        Assert.Equal(SunLog.Server.Services.SunLogVersion.Current,
+            initResp.RootElement.GetProperty("result").GetProperty("serverInfo").GetProperty("version").GetString());
+
         using var listResp = await TestHarness.CallMcpAsync(mcpClient, "tools/list", new { });
         var tools = listResp.RootElement.GetProperty("result").GetProperty("tools");
         Assert.True(tools.GetArrayLength() >= 10);

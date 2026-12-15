@@ -119,9 +119,6 @@ public sealed class ProjectsController(
     {
         if (!IsAdmin) return ForbiddenJson();
 
-        if (string.Equals(id, "proj-default", StringComparison.OrdinalIgnoreCase))
-            return BadRequest(new { error = "默认示例项目不可删除" });
-
         var existing = await meta.GetProjectByIdAsync(id, ct);
         if (existing is null) return NotFound();
 

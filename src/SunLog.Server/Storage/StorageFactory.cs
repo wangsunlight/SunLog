@@ -9,86 +9,90 @@ using SunLog.Storage.Sqlite;
 namespace SunLog.Server.Storage;
 
 public sealed record StorageTopologyInfo(
-    string MetadataProvider,
-    string EventProvider,
-    bool IsHybridMode
+    string Provider
 );
 
 /// <summary>
-/// Instantiates the active metadata and event storage engines from configuration.
-/// Supports zero-config SQLite, single-DB MySQL/PostgreSQL, and hybrid OLAP (ClickHouse / Apache Doris).
+/// Instantiates the active single-database storage engine from per-database configuration.
+/// All five engines (SQLite, MySQL, PostgreSQL, ClickHouse, Apache Doris) store both metadata
+/// and events in the same database using their own dedicated configuration variables.
 /// </summary>
 public static class StorageFactory
 {
     public static (ISunLogMetadataStore Metadata, ISunLogEventStore Events) Create(SunLogStorageOptions options)
     {
-        var primary = NormalizeProvider(options.Provider);
-        var eventOverride = string.IsNullOrWhiteSpace(options.EventProvider)
-            ? null
-            : NormalizeProvider(options.EventProvider);
+        var provider = NormalizeProvider(options.Provider);
+        var connectionString = ResolveConnectionString(options);
 
-        // If user set Provider directly to an OLAP store (clickhouse / doris), pair with local SQLite metadata store
-        if (primary is "clickhouse" or "doris" && (eventOverride is null || string.Equals(eventOverride, primary, StringComparison.OrdinalIgnoreCase)))
+        switch (provider)
         {
-            var metaSqlite = new SqliteSunLogStorage("Data Source=data/sunlog-meta.db");
-            var olapConn = string.IsNullOrWhiteSpace(options.EventConnectionString)
-                ? options.ConnectionString
-                : options.EventConnectionString;
-            var olapEvents = CreateEventStore(primary, olapConn, options);
-            return (metaSqlite, olapEvents);
+            case "mysql":
+            {
+                var store = new MySqlSunLogStorage(connectionString);
+                return (store, store);
+            }
+            case "postgres":
+            {
+                var store = new PostgresSunLogStorage(connectionString);
+                return (store, store);
+            }
+            case "clickhouse":
+            {
+                var cfg = options.ClickHouse ?? new ClickHouseStorageOptions();
+                var store = new ClickHouseEventStore(connectionString, cfg.Database);
+                return (store, store);
+            }
+            case "doris":
+            {
+                var cfg = options.Doris ?? new DorisStorageOptions();
+                var streamLoadUrl = DorisEventStore.BuildStreamLoadBaseUrl(cfg.Host, cfg.HttpPort, cfg.Ssl);
+                var store = new DorisEventStore(
+                    mysqlQueryConnectionString: connectionString,
+                    streamLoadBaseUrl: streamLoadUrl,
+                    database: cfg.Database,
+                    user: cfg.User,
+                    password: cfg.Password);
+                return (store, store);
+            }
+            default:
+            {
+                var store = new SqliteSunLogStorage(connectionString);
+                return (store, store);
+            }
         }
-
-        // Single-store shared instance when EventProvider is omitted, OR matches Provider without a distinct EventConnectionString
-        var hasDistinctEventConn = !string.IsNullOrWhiteSpace(options.EventConnectionString)
-            && !string.Equals(options.EventConnectionString.Trim(), options.ConnectionString.Trim(), StringComparison.OrdinalIgnoreCase);
-
-        if (eventOverride is null || (string.Equals(primary, eventOverride, StringComparison.OrdinalIgnoreCase) && !hasDistinctEventConn))
-        {
-            var shared = CreateRelationalStore(primary, options.ConnectionString);
-            return (shared, shared);
-        }
-
-        // Hybrid mode: OLTP relational metadata + OLAP / separate event store
-        var metadata = CreateRelationalStore(primary, options.ConnectionString);
-        var eventConn = string.IsNullOrWhiteSpace(options.EventConnectionString)
-            ? options.ConnectionString
-            : options.EventConnectionString;
-        var events = CreateEventStore(eventOverride, eventConn, options);
-        return (metadata, events);
     }
 
     public static StorageTopologyInfo DescribeTopology(ISunLogMetadataStore metadata, ISunLogEventStore events)
-    {
-        return new StorageTopologyInfo(
-            MetadataProvider: metadata.ProviderName,
-            EventProvider: events.ProviderName,
-            IsHybridMode: !ReferenceEquals(metadata, events)
-        );
-    }
+        => new(Provider: metadata.ProviderName);
 
-    private static SunLog.Storage.Common.DapperRelationalStore CreateRelationalStore(string provider, string connectionString)
-        => provider switch
-        {
-            "mysql" => new MySqlSunLogStorage(connectionString),
-            "postgres" => new PostgresSunLogStorage(connectionString),
-            _ => new SqliteSunLogStorage(connectionString)
-        };
-
-    private static ISunLogEventStore CreateEventStore(string provider, string connectionString, SunLogStorageOptions options)
+    public static string ResolveConnectionString(SunLogStorageOptions options)
     {
-        return provider switch
+        var provider = NormalizeProvider(options.Provider);
+        switch (provider)
         {
-            "mysql" => new MySqlSunLogStorage(connectionString),
-            "postgres" => new PostgresSunLogStorage(connectionString),
-            "clickhouse" => new ClickHouseEventStore(connectionString, options.ClickHouseDatabase),
-            "doris" => new DorisEventStore(
-                mysqlQueryConnectionString: connectionString,
-                streamLoadBaseUrl: options.DorisStreamLoadUrl,
-                database: options.DorisDatabase,
-                user: options.DorisUser,
-                password: options.DorisPassword),
-            _ => new SqliteSunLogStorage(connectionString)
-        };
+            case "mysql":
+            {
+                var cfg = options.MySql ?? new MySqlStorageOptions();
+                return MySqlSunLogStorage.BuildConnectionString(cfg.Host, cfg.Port, cfg.Database, cfg.User, cfg.Password, cfg.Ssl);
+            }
+            case "postgres":
+            {
+                var cfg = options.Postgres ?? new PostgresStorageOptions();
+                return PostgresSunLogStorage.BuildConnectionString(cfg.Host, cfg.Port, cfg.Database, cfg.User, cfg.Password, cfg.Ssl);
+            }
+            case "clickhouse":
+            {
+                var cfg = options.ClickHouse ?? new ClickHouseStorageOptions();
+                return ClickHouseEventStore.BuildConnectionString(cfg.Host, cfg.Port, cfg.Database, cfg.User, cfg.Password, cfg.Ssl);
+            }
+            case "doris":
+            {
+                var cfg = options.Doris ?? new DorisStorageOptions();
+                return DorisEventStore.BuildConnectionString(cfg.Host, cfg.QueryPort, cfg.Database, cfg.User, cfg.Password, cfg.Ssl);
+            }
+            default:
+                return SqliteSunLogStorage.BuildConnectionStringFromPath(options.Sqlite?.Path);
+        }
     }
 
     private static string NormalizeProvider(string? provider) => (provider ?? "sqlite").Trim().ToLowerInvariant() switch

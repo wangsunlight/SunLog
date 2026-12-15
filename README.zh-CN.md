@@ -42,7 +42,7 @@
 
 - **单容器现代控制台**：内置 Vue 3 + **shadcn-vue**（Reka UI + Tailwind CSS v4）+ ECharts 开发者控制台（清爽浅色默认 + Linear 暗夜极客主题一键秒切），提供等宽 **原始日志终端流 Tab**（`tail -f` 风格 + SSE 实时流）与结构化表格双视图。
 - **完整用户体系与项目级 RBAC 权限隔离**：默认启用认证鉴权，PBKDF2-SHA256 加盐密码哈希 + HMAC-SHA256 会话令牌，支持 **超级管理员 / 研发成员 / 只读成员** 三级角色与 SQL 下推的项目级隔离（全覆盖控制台 API 与 `/mcp`）。
-- **五大可插拔存储引擎（单库一体化 & 混合 OLAP）**：
+- **五大可插拔存储引擎（全引擎真正单库运行）**：
   - **SQLite 3**（默认零配置）：WAL 并发模式 + FTS5 Trigram 全文检索。
   - **MySQL 8+**：InnoDB + `FULLTEXT KEY`（单字检索自动降级 `LIKE`）+ 批量多行极速写入。
   - **PostgreSQL 15+**：Npgsql Binary `COPY` 极速导入 + `JSONB` + `GIN` 全文索引。
@@ -115,14 +115,13 @@ flowchart LR
         MCP["Streamable HTTP /mcp\n(RBAC + 10 个工具)"]
     end
 
-    subgraph Storage["可插拔存储层"]
-        META["元数据与聚合库\n(SQLite / MySQL / PostgreSQL)"]
-        EVT["海量日志事件库\n(SQLite / MySQL / PG / ClickHouse / Doris)"]
+    subgraph Storage["统一单库存储层（元数据与海量日志同库存储）"]
+        DB["SQLite / MySQL / PostgreSQL\nClickHouse / Apache Doris"]
     end
 
     NET & WEB & STD --> ING --> PIPE
-    PIPE --> META & EVT & ALERT & TAIL
-    UI & MCP --> META & EVT
+    PIPE --> DB & ALERT & TAIL
+    UI & MCP --> DB
 ```
 
 ---
@@ -151,15 +150,15 @@ docker run -d --name sunlog \
 
 > **持久化建议**：默认使用 Docker 命名卷（`sunlog_data:/app/data`），数据落在原生 Linux `ext4` 上，Windows / macOS / Linux 全平台零权限报错且发挥满血 SQLite WAL 性能（随时可用 `docker cp sunlog:/app/data/sunlog.db ./` 导出备份）。如部署在原生 Linux 本地磁盘（`ext4`/`xfs`），也可按需改为目录挂载 `-v ./sunlog-data:/app/data`。
 
-浏览器访问 **`http://localhost:5100`**，使用默认管理员账号 **`admin` / `admin123`**（或你通过 `SUNLOG_ADMIN_PASSWORD` 指定的密码）登录，在 **项目管理** 中获取 API Key 后即可接入 `.NET SDK`、`@sunlog/browser`、OTLP 或 CLEF。
+浏览器访问 **`http://localhost:5100`**，使用默认管理员账号 **`admin` / `admin123`**（或你通过 `SUNLOG_ADMIN_PASSWORD` 指定的密码）登录，在 **项目管理** 中新建项目并获取专属 API Key 后，即可接入 `.NET SDK`、`@sunlog/browser`、OTLP 或 CLEF（所有上报接口强制校验有效项目 API Key）。
 
-> **Docker Hub**：[`wsunlight55/sunlog`](https://hub.docker.com/r/wsunlight55/sunlog) · **GHCR**：[`ghcr.io/wangsunlight/sunlog`](https://github.com/wangsunlight/SunLog/pkgs/container/sunlog) · **默认示例项目 API Key**：`sl_demo_default_key_sunlog`
+> **Docker Hub**：[`wsunlight55/sunlog`](https://hub.docker.com/r/wsunlight55/sunlog) · **GHCR**：[`ghcr.io/wangsunlight/sunlog`](https://github.com/wangsunlight/SunLog/pkgs/container/sunlog)
 
 ---
 
 ## 🗄️ 五大可插拔存储引擎矩阵
 
-同一个线上镜像 `wsunlight55/sunlog:latest` 只需修改 `SUNLOG_STORAGE_PROVIDER` 环境变量即可一键切换，无需重新编译（使用 ClickHouse / Apache Doris 时，少量业务元数据会自动保存在容器本地 SQLite `/app/data/sunlog-meta.db` 中）：
+同一个线上镜像 `wsunlight55/sunlog:latest` 只需通过各数据库专属环境变量即可一键切换，**五大引擎全部支持真正单库运行**（业务元数据与海量日志同库存储，ClickHouse / Apache Doris 无需额外本地 SQLite 或外部 MySQL/PG；热点异常聚合按批次合并写入，避免单行高频更新冲击）：
 
 | 存储引擎 | 推荐日日志量 | 核心性能特性 | 切换环境变量 |
 | :--- | :--- | :--- | :--- |
@@ -176,33 +175,50 @@ docker run -d --name sunlog \
 # MySQL 8+
 docker run -d --name sunlog -p 5100:5100 -v sunlog_data:/app/data --restart unless-stopped \
   -e SUNLOG_STORAGE_PROVIDER=mysql \
-  -e SUNLOG_STORAGE_CONNECTION="Server=mysql-host;Port=3306;Database=sunlog;Uid=sunlog;Pwd=your_pass;" \
+  -e SUNLOG_MYSQL_HOST=mysql-host \
+  -e SUNLOG_MYSQL_PORT=3306 \
+  -e SUNLOG_MYSQL_DATABASE=sunlog \
+  -e SUNLOG_MYSQL_USER=sunlog \
+  -e SUNLOG_MYSQL_PASSWORD="your_pass" \
   -e SUNLOG_ADMIN_PASSWORD="ChangeMe#2026" \
   wsunlight55/sunlog:latest
 
 # PostgreSQL 15+
 docker run -d --name sunlog -p 5100:5100 -v sunlog_data:/app/data --restart unless-stopped \
   -e SUNLOG_STORAGE_PROVIDER=postgres \
-  -e SUNLOG_STORAGE_CONNECTION="Host=pg-host;Port=5432;Database=sunlog;Username=sunlog;Password=your_pass" \
+  -e SUNLOG_POSTGRES_HOST=pg-host \
+  -e SUNLOG_POSTGRES_PORT=5432 \
+  -e SUNLOG_POSTGRES_DATABASE=sunlog \
+  -e SUNLOG_POSTGRES_USER=sunlog \
+  -e SUNLOG_POSTGRES_PASSWORD="your_pass" \
   -e SUNLOG_ADMIN_PASSWORD="ChangeMe#2026" \
   wsunlight55/sunlog:latest
 
-# ClickHouse（元数据自动存容器内置 SQLite）
+# ClickHouse（单库全量模式：日志与业务元数据全存 ClickHouse，零 SQLite）
 docker run -d --name sunlog -p 5100:5100 -v sunlog_data:/app/data --restart unless-stopped \
   -e SUNLOG_STORAGE_PROVIDER=clickhouse \
-  -e SUNLOG_STORAGE_CONNECTION="Host=ch-host;Port=8123;Database=sunlog;Username=default;Password=your_pass" \
+  -e SUNLOG_CLICKHOUSE_HOST=ch-host \
+  -e SUNLOG_CLICKHOUSE_PORT=8123 \
+  -e SUNLOG_CLICKHOUSE_DATABASE=sunlog \
+  -e SUNLOG_CLICKHOUSE_USER=default \
+  -e SUNLOG_CLICKHOUSE_PASSWORD="your_pass" \
   -e SUNLOG_ADMIN_PASSWORD="ChangeMe#2026" \
   wsunlight55/sunlog:latest
 
-# Apache Doris（自动从连接串推导 http://<Server>:8030 Stream Load、库名与账密；元数据自动存容器内置 SQLite）
+# Apache Doris（单库全量模式：日志与业务元数据全存 Doris，零 SQLite）
 docker run -d --name sunlog -p 5100:5100 -v sunlog_data:/app/data --restart unless-stopped \
   -e SUNLOG_STORAGE_PROVIDER=doris \
-  -e SUNLOG_STORAGE_CONNECTION="Server=doris-fe;Port=9030;Database=sunlog;Uid=root;Pwd=your_pass;" \
+  -e SUNLOG_DORIS_HOST=doris-fe \
+  -e SUNLOG_DORIS_QUERY_PORT=9030 \
+  -e SUNLOG_DORIS_HTTP_PORT=8030 \
+  -e SUNLOG_DORIS_DATABASE=sunlog \
+  -e SUNLOG_DORIS_USER=root \
+  -e SUNLOG_DORIS_PASSWORD="your_pass" \
   -e SUNLOG_ADMIN_PASSWORD="ChangeMe#2026" \
   wsunlight55/sunlog:latest
 ```
 
-> 如你的 Apache Doris FE HTTP 端口不是默认的 `8030`，额外传入 `-e SUNLOG_DORIS_STREAM_LOAD_URL="http://doris-fe:<端口>"` 即可覆盖。
+> 端口与数据库名均有默认值，可按需省略：MySQL 默认 `3306`、PostgreSQL 默认 `5432`、ClickHouse 默认 `8123`、Apache Doris 默认查询端口 `9030` + HTTP Stream Load 端口 `8030`，数据库默认 `sunlog`；每种数据库还支持各自的 `SUNLOG_<DB>_SSL=true|false` 变量。若账号具备建库权限，首次启动会自动创建目标数据库与全部表结构。
 
 </details>
 
@@ -229,7 +245,7 @@ var builder = WebApplication.CreateBuilder(args);
 builder.AddSunLog(opt =>
 {
     opt.ServerUrl = "http://localhost:5100";
-    opt.ApiKey = "sl_demo_default_key_sunlog";
+    opt.ApiKey = "<你的项目 API Key>";
     opt.ServiceName = "order-api";
     opt.Release = "1.0.0";
 });
@@ -253,7 +269,7 @@ import App from './App.vue';
 const app = createApp(App);
 app.use(SunLogVuePlugin, {
   serverUrl: 'http://localhost:5100',
-  apiKey: 'sl_demo_default_key_sunlog',
+  apiKey: '<你的项目 API Key>',
   serviceName: 'mall-web-vue',
   release: '1.0.0'
 });
@@ -309,17 +325,18 @@ app.mount('#app');
 | 环境变量 | 默认值 | 说明 |
 | :--- | :--- | :--- |
 | `ASPNETCORE_URLS` | `http://0.0.0.0:5100` | Kestrel 监听地址与端口。 |
-| `SUNLOG_STORAGE_PROVIDER` | `sqlite` | 存储引擎：`sqlite`、`mysql`、`postgres`、`clickhouse`、`doris`。 |
-| `SUNLOG_STORAGE_CONNECTION` | `Data Source=data/sunlog.db` | 主存储连接字符串。 |
+| `SUNLOG_STORAGE_PROVIDER` | `sqlite` | 存储引擎（全引擎单库运行）：`sqlite`、`mysql`、`postgres`、`clickhouse`、`doris`。 |
+| `SUNLOG_SQLITE_PATH` | `data/sunlog.db` | SQLite 数据文件路径（容器内默认 `/app/data/sunlog.db`）。 |
+| `SUNLOG_MYSQL_*` | `3306` / `sunlog` / `root` | MySQL 专属配置：`SUNLOG_MYSQL_HOST` / `PORT` / `DATABASE` / `USER` / `PASSWORD` / `SSL`。 |
+| `SUNLOG_POSTGRES_*` | `5432` / `sunlog` / `postgres` | PostgreSQL 专属配置：`SUNLOG_POSTGRES_HOST` / `PORT` / `DATABASE` / `USER` / `PASSWORD` / `SSL`。 |
+| `SUNLOG_CLICKHOUSE_*` | `8123` / `sunlog` / `default` | ClickHouse 专属配置：`SUNLOG_CLICKHOUSE_HOST` / `PORT` / `DATABASE` / `USER` / `PASSWORD` / `SSL`。 |
+| `SUNLOG_DORIS_*` | `9030` / `8030` / `sunlog` / `root` | Apache Doris 专属配置：`SUNLOG_DORIS_HOST` / `QUERY_PORT` / `HTTP_PORT` / `DATABASE` / `USER` / `PASSWORD` / `SSL`。 |
 | `SUNLOG_ADMIN_PASSWORD` | `admin123` | 首次初始化超级管理员 `admin` 的默认密码。 |
 | `SUNLOG_TOKEN_SECRET` | *（自动持久化生成）* | 多副本部署建议显式指定固定 HMAC-SHA256 签名密钥。 |
-| `SUNLOG_REQUIRE_API_KEY` | `false` | 生产环境建议设为 `true`，拒绝无 `X-SunLog-Key` 的匿名上报。 |
 | `SUNLOG_CORS_ORIGINS` | *（空）* | 允许携带凭证跨域访问控制台 API 的 Origin 列表（逗号分隔；前端遥测上报接口独立通过 `X-SunLog-Key` 鉴权）。 |
 | `SUNLOG_TRUSTED_PROXIES` | *（空）* | 反向代理可信 IP / CIDR 列表，用于准确识别 `X-Forwarded-For` 与 HTTPS Cookie。 |
 | `SUNLOG_ALLOW_PRIVATE_WEBHOOKS` | `false` | 默认拦截内网/回环/IPv6 映射地址防 SSRF；如需向内网机器人推送再设为 `true`。 |
 | `SUNLOG_PUBLIC_BASE_URL` | *（空）* | 控制台公开访问地址（如 `https://log.company.com`），用于飞书/钉钉/企微告警卡片附带异常详情深链（亦可在「系统运维」页动态配置）。 |
-| `SUNLOG_METRICS_TOKEN` | *（空）* | 可选静态 Bearer 令牌，供 Prometheus 采集器无需管理员会话拉取 `GET /metrics`。 |
-| `SUNLOG_ALLOW_ANONYMOUS_METRICS` | `false` | 仅限隔离内网环境下设为 `true` 以允许匿名抓取 `GET /metrics`。 |
 | `SUNLOG_DISABLE_AUTH` | `false` | 关闭鉴权开关——**仅限完全隔离的本地开发调试使用**。 |
 
 ---
@@ -351,7 +368,7 @@ cd web && npm install && npm run build && cd ..
 # 2. 构建前端浏览器 SDK
 cd sdks/web/sunlog-browser && npm install && npm run build && cd ../../..
 
-# 3. 运行全套单元测试、安全回归与端到端集成测试（90 项测试）
+# 3. 运行全套单元测试、安全回归与端到端集成测试（94 项测试）
 dotnet test SunLog.sln -c Release
 
 # 4. 启动服务端（默认监听 http://localhost:5100）

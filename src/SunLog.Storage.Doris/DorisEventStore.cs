@@ -9,16 +9,17 @@ using System.Text.Json;
 using Dapper;
 using MySqlConnector;
 using SunLog.Core.Models;
+using SunLog.Core.Storage;
 using SunLog.Storage.Common;
 
 namespace SunLog.Storage.Doris;
 
 /// <summary>
-/// Enterprise Apache Doris OLAP event store:
-/// - Writes via native HTTP Stream Load (PUT /api/{db}/sunlog_events/_stream_load with JSON array + 307 BE redirect)
-/// - Queries via MySQL wire protocol (FE port 9030) leveraging Doris Inverted Index &amp; UNIQUE KEY Merge-on-Write model.
+/// Enterprise Apache Doris single-DB &amp; OLAP store (implements both ISunLogEventStore and ISunLogMetadataStore):
+/// - High-throughput events &amp; batched stack aggregation via native HTTP Stream Load (PUT /api/{db}/{table}/_stream_load + 307 BE redirect)
+/// - Queries &amp; low-frequency metadata CRUD via MySQL wire protocol (FE port 9030) leveraging Doris Inverted Index &amp; UNIQUE KEY Merge-on-Write.
 /// </summary>
-public sealed class DorisEventStore : DapperOlapStore
+public sealed partial class DorisEventStore : DapperOlapStore, ISunLogMetadataStore
 {
     private static readonly JsonSerializerOptions StreamLoadJsonOptions = new()
     {
@@ -60,6 +61,37 @@ public sealed class DorisEventStore : DapperOlapStore
         _password = password ?? csb.Password ?? string.Empty;
         _ownsHttp = httpClient is null;
         _http = httpClient ?? new HttpClient(new HttpClientHandler { AllowAutoRedirect = false }) { Timeout = TimeSpan.FromSeconds(30) };
+    }
+
+    public static string BuildConnectionString(
+        string? host,
+        int? port = null,
+        string? database = null,
+        string? user = null,
+        string? password = null,
+        bool? ssl = null)
+    {
+        var resolvedPort = StorageHelpers.ValidatePort(port, 9030, "Apache Doris");
+        var csb = new MySqlConnectionStringBuilder
+        {
+            Server = string.IsNullOrWhiteSpace(host) ? "localhost" : host.Trim(),
+            Port = (uint)resolvedPort,
+            Database = string.IsNullOrWhiteSpace(database) ? "sunlog" : database.Trim(),
+            UserID = string.IsNullOrWhiteSpace(user) ? "root" : user.Trim(),
+            Password = password ?? string.Empty
+        };
+        if (ssl.HasValue)
+            csb.SslMode = ssl.Value ? MySqlSslMode.Required : MySqlSslMode.None;
+        return csb.ConnectionString;
+    }
+
+    public static string BuildStreamLoadBaseUrl(string? host, int? httpPort = null, bool? ssl = null)
+    {
+        var rawHost = string.IsNullOrWhiteSpace(host) ? "localhost" : host.Trim();
+        var hostForUrl = rawHost.Contains(':') && !rawHost.StartsWith('[') ? $"[{rawHost}]" : rawHost;
+        var resolvedPort = StorageHelpers.ValidatePort(httpPort, 8030, "Apache Doris HTTP");
+        var scheme = ssl == true ? "https" : "http";
+        return $"{scheme}://{hostForUrl}:{resolvedPort}";
     }
 
     public override string TargetFingerprint => _targetFingerprint;
@@ -170,6 +202,8 @@ public sealed class DorisEventStore : DapperOlapStore
         await db.OpenAsync(ct);
         await db.ExecuteAsync(Command($"CREATE DATABASE IF NOT EXISTS `{_database}`", ct));
         await db.ExecuteAsync(Command(BuildCreateTableDdl(_database), ct));
+        foreach (var ddl in BuildMetadataSchemaDdls(_database))
+            await db.ExecuteAsync(Command(ddl, ct));
     }
 
     public override async Task WriteBatchAsync(IReadOnlyList<LogEvent> events, CancellationToken ct = default)
@@ -178,10 +212,20 @@ public sealed class DorisEventStore : DapperOlapStore
 
         var deduped = events.DistinctBy(e => e.Id, StringComparer.Ordinal).ToList();
         var payload = BuildStreamLoadJsonPayload(deduped);
-        var label = BuildDeterministicLabel(deduped);
-        var feUrl = $"{_streamLoadBaseUrl}/api/{_database}/sunlog_events/_stream_load";
+        var label = BuildDeterministicLabel("sunlog", deduped.Select(e => e.Id));
+        await StreamLoadJsonAsync("sunlog_events", payload, label, deduped.Count, ct);
+    }
 
-        using var feReq = CreateStreamLoadRequest(feUrl, payload, label);
+    private async Task StreamLoadJsonAsync(
+        string tableName,
+        string jsonPayload,
+        string label,
+        int expectedRowCount,
+        CancellationToken ct)
+    {
+        var feUrl = $"{_streamLoadBaseUrl}/api/{_database}/{tableName}/_stream_load";
+
+        using var feReq = CreateStreamLoadRequest(feUrl, jsonPayload, label);
         using var feResp = await _http.SendAsync(feReq, ct);
 
         HttpResponseMessage? redirectedResp = null;
@@ -192,15 +236,15 @@ public sealed class DorisEventStore : DapperOlapStore
                 feResp.Headers.Location is { } redirectUri)
             {
                 var beUrl = redirectUri.IsAbsoluteUri ? redirectUri.ToString() : new Uri(new Uri(feUrl), redirectUri).ToString();
-                using var beReq = CreateStreamLoadRequest(beUrl, payload, label);
+                using var beReq = CreateStreamLoadRequest(beUrl, jsonPayload, label);
                 redirectedResp = await _http.SendAsync(beReq, ct);
                 finalResp = redirectedResp;
             }
 
             var body = await finalResp.Content.ReadAsStringAsync(ct);
-            if (!finalResp.IsSuccessStatusCode || !IsStreamLoadSucceeded(body, deduped.Count))
+            if (!finalResp.IsSuccessStatusCode || !IsStreamLoadSucceeded(body, expectedRowCount))
             {
-                throw new InvalidOperationException($"Apache Doris Stream Load failed ({finalResp.StatusCode}): {body}");
+                throw new InvalidOperationException($"Apache Doris Stream Load into {tableName} failed ({finalResp.StatusCode}): {body}");
             }
         }
         finally
@@ -209,12 +253,12 @@ public sealed class DorisEventStore : DapperOlapStore
         }
     }
 
-    private static string BuildDeterministicLabel(IReadOnlyList<LogEvent> events)
+    private static string BuildDeterministicLabel(string prefix, IEnumerable<string> keys)
     {
-        // Deterministic label per batch ID set makes Doris Stream Load atomically idempotent on retry
-        var canonical = string.Join('\n', events.Select(e => e.Id).OrderBy(id => id, StringComparer.Ordinal));
+        // Deterministic label per batch makes Doris Stream Load atomically idempotent on retry
+        var canonical = string.Join('\n', keys.OrderBy(id => id, StringComparer.Ordinal));
         var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(canonical))).ToLowerInvariant();
-        return $"sunlog_{hash[..32]}";
+        return $"{prefix}_{hash[..32]}";
     }
 
     private static bool IsStreamLoadSucceeded(string body, int expectedRowCount)

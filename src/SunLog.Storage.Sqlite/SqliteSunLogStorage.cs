@@ -78,6 +78,12 @@ public sealed class SqliteSunLogStorage : DapperRelationalStore
             EnsureDirectoryExists(csb);
     }
 
+    public static string BuildConnectionStringFromPath(string? path)
+    {
+        var resolved = string.IsNullOrWhiteSpace(path) ? "data/sunlog.db" : path.Trim();
+        return new SqliteConnectionStringBuilder { DataSource = resolved }.ConnectionString;
+    }
+
     public override string TargetFingerprint => _targetFingerprint;
     public string ActiveProfileName => _activeProfile.Name;
     public string ActiveJournalMode => _activeJournalMode;

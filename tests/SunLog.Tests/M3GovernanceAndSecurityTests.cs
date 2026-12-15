@@ -33,7 +33,7 @@ public sealed class M3GovernanceAndSecurityTests : IDisposable
     }
 
     [Fact]
-    public async Task Quota_AuditLogs_SystemSettings_PasswordPolicy_AndMetrics_EndToEnd()
+    public async Task Quota_AuditLogs_SystemSettings_AndPasswordPolicy_EndToEnd()
     {
         using var factory = TestHarness.CreateFactory(_tempDir, "m3-e2e.db");
         using var adminHttp = factory.CreateClient();
@@ -149,17 +149,10 @@ public sealed class M3GovernanceAndSecurityTests : IDisposable
         Assert.Contains("system.settings_update", actions);
         Assert.Contains("logs.export", actions);
 
-        // 6. Prometheus /metrics endpoint: rejects anonymous & non-admin, succeeds for admin
-        using var anonHttp = factory.CreateClient();
-        Assert.Equal(HttpStatusCode.Unauthorized, (await anonHttp.GetAsync("/metrics")).StatusCode);
-        Assert.Equal(HttpStatusCode.Unauthorized, (await devHttp.GetAsync("/metrics")).StatusCode);
-
-        var metricsResp = await adminHttp.GetAsync("/metrics");
-        Assert.Equal(HttpStatusCode.OK, metricsResp.StatusCode);
-        Assert.Contains("text/plain", metricsResp.Content.Headers.ContentType!.MediaType);
-        var metricsText = await metricsResp.Content.ReadAsStringAsync();
-        Assert.Contains("sunlog_up 1", metricsText);
-        Assert.Contains("sunlog_pipeline_quota_dropped_events_total 1", metricsText);
-        Assert.Contains("sunlog_issues_open_total", metricsText);
+        // 6. System storage telemetry reflects quota drops accurately
+        var sysResp = await adminHttp.GetAsync("/api/system/storage");
+        Assert.Equal(HttpStatusCode.OK, sysResp.StatusCode);
+        using var sysDoc = JsonDocument.Parse(await sysResp.Content.ReadAsStringAsync());
+        Assert.Equal(1, sysDoc.RootElement.GetProperty("runtime").GetProperty("quotaDropped").GetInt64());
     }
 }

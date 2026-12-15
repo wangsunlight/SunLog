@@ -80,6 +80,7 @@ const collapsed = ref(false);
 const mobileNavOpen = ref(false);
 const activeTab = ref<NavKey>('overview');
 const projects = ref<ProjectInfo[]>([]);
+const projectsLoaded = ref(false);
 const selectedProjectId = ref<string>('');
 const selectedIssueId = ref<string>('');
 const selectedTraceId = ref<string>('');
@@ -185,6 +186,7 @@ async function loadMcpStatus() {
 async function loadProjects() {
   try {
     projects.value = await api.getProjects();
+    projectsLoaded.value = true;
     if (selectedProjectId.value && !projects.value.some((p) => p.id === selectedProjectId.value)) {
       selectedProjectId.value = '';
     }
@@ -263,6 +265,7 @@ function resetWorkspaceState() {
   currentUser.value = null;
   usingDefaultPassword.value = false;
   projects.value = [];
+  projectsLoaded.value = false;
   selectedProjectId.value = '';
   selectedIssueId.value = '';
   selectedTraceId.value = '';
@@ -779,9 +782,23 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
+        <!-- First-Boot Admin Onboarding Banner (No Projects Yet) -->
+        <div
+          v-if="isAdmin && projectsLoaded && projects.length === 0 && activeTab !== 'projects'"
+          class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-primary/30 bg-primary/[0.06] px-4 py-2.5 text-xs"
+        >
+          <div class="flex items-center gap-2 text-foreground">
+            <FolderKanban class="h-4 w-4 shrink-0 text-primary" />
+            <span>
+              当前尚未创建任何项目。请先在「项目管理」中创建首个项目并获取专属 API Key，再配置 SDK / OTLP / CLEF 上报日志。
+            </span>
+          </div>
+          <UiButton size="xs" @click="selectNav('projects')">前往创建项目</UiButton>
+        </div>
+
         <!-- Unassigned Non-Admin Project Notice -->
         <div
-          v-if="!isAdmin && projects.length === 0"
+          v-if="!isAdmin && projectsLoaded && projects.length === 0"
           class="flex items-center gap-2.5 rounded-xl border border-blue-500/25 bg-blue-500/[0.06] px-4 py-3 text-xs text-muted-foreground"
         >
           <Info class="h-4 w-4 shrink-0 text-blue-600 dark:text-blue-400" />
@@ -791,6 +808,8 @@ onBeforeUnmount(() => {
         <OverviewView
           v-if="activeTab === 'overview'"
           :project-id="selectedProjectId"
+          :projects-count="projects.length"
+          :is-admin="isAdmin"
           @open-issue="openIssue"
           @jump-issues="selectNav('issues')"
           @jump-logs="jumpLogs"

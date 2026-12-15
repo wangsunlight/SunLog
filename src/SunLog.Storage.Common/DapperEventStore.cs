@@ -223,7 +223,7 @@ public abstract class DapperEventStore : ISunLogEventStore
         return string.Join(' ', tokens.Select(t => $"+{t}*"));
     }
 
-    private protected static async Task<PagedResult<T>> ReadPageAsync<T>(DbConnection db, string columns, string table,
+    protected static async Task<PagedResult<T>> ReadPageAsync<T>(DbConnection db, string columns, string table,
         SqlFilter filter, string order, int page, int size, CancellationToken ct, bool includeTotalCount = true)
     {
         var source = $"FROM {table}{filter.Where}";
