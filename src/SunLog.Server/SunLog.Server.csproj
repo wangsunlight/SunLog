@@ -1,8 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk.Web">
-  <PropertyGroup>
-    <RootNamespace>SunLog.Server</RootNamespace>
-    <AssemblyName>SunLog.Server</AssemblyName>
-  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="ModelContextProtocol.AspNetCore" />
+  </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\SunLog.Core\SunLog.Core.csproj" />
     <ProjectReference Include="..\SunLog.Pipeline\SunLog.Pipeline.csproj" />

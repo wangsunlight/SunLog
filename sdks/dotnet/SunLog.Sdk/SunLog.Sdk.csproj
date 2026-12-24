@@ -2,7 +2,8 @@
   <PropertyGroup>
     <TargetFramework />
     <TargetFrameworks>net8.0;net9.0;net10.0</TargetFrameworks>
-    <RootNamespace>SunLog.Sdk</RootNamespace>
+    <IsPackable>true</IsPackable>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
     <PackageId>SunLog.Sdk</PackageId>
     <Description>High-performance, zero-dependency .NET client SDK for SunLog error tracking and structured logging.</Description>
     <PackageTags>sunlog;logging;error-tracking;observability;apm;structured-logging</PackageTags>

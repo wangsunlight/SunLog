@@ -4,20 +4,22 @@ using SunLog.Sdk;
 namespace SunLog.Sample.WebApi.Controllers;
 
 [ApiController]
-public sealed class OrdersController(SunLogClient sunlog, ILogger<OrdersController> logger) : ControllerBase
+public sealed partial class OrdersController(SunLogClient sunlog, ILogger<OrdersController> logger) : ControllerBase
 {
+    private static readonly string[] SampleEndpoints = ["/api/orders", "/api/orders/boom"];
+
     [HttpGet("/")]
     public IActionResult Index() => Ok(new
     {
         service = "SunLog.Sample.WebApi",
-        endpoints = new[] { "/api/orders", "/api/orders/boom" }
+        endpoints = SampleEndpoints
     });
 
     [HttpGet("/api/orders")]
     public IActionResult ListOrders()
     {
         sunlog.AddBreadcrumb("db", "Querying top 20 active orders");
-        logger.LogInformation("Fetched active orders list successfully");
+        LogFetchedActiveOrders(logger);
         return Ok(new { count = 20, status = "ok" });
     }
 
@@ -27,4 +29,7 @@ public sealed class OrdersController(SunLogClient sunlog, ILogger<OrdersControll
         sunlog.AddBreadcrumb("payment", "Preparing charge request for order #9527");
         throw new InvalidOperationException("Simulated payment gateway signature mismatch on order #9527");
     }
+
+    [LoggerMessage(Level = LogLevel.Information, Message = "Fetched active orders list successfully")]
+    private static partial void LogFetchedActiveOrders(ILogger logger);
 }

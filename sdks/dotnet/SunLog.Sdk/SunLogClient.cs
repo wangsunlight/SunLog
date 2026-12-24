@@ -14,6 +14,9 @@ namespace SunLog.Sdk;
 /// </summary>
 public sealed class SunLogClient : IAsyncDisposable, IDisposable
 {
+    private static readonly string SdkTag =
+        $"sunlog-dotnet/{typeof(SunLogClient).Assembly.GetName().Version?.ToString(3) ?? "1.2.1"}";
+
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web)
     {
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
@@ -42,27 +45,35 @@ public sealed class SunLogClient : IAsyncDisposable, IDisposable
     private long _notAdmittedCount;
     private long _unconfirmedAdmissionCount;
 
+    /// <summary>Gets the active client configuration options.</summary>
     public SunLogClientOptions Options => _options;
 
+    /// <summary>Gets the total number of events enqueued for delivery.</summary>
     public long EnqueuedCount => Volatile.Read(ref _enqueuedCount);
 
-    /// <summary>Events sent in requests that received an HTTP success status.</summary>
+    /// <summary>Gets the number of events sent in requests that received an HTTP success status.</summary>
     public long SentCount => Volatile.Read(ref _sentCount);
 
+    /// <summary>Gets the number of events dropped due to queue saturation, serialization failure, or delivery failure.</summary>
     public long DroppedCount => Volatile.Read(ref _droppedCount);
 
-    /// <summary>Events the server confirmed entering its queue, not necessarily persisted.</summary>
+    /// <summary>Gets the number of events the server confirmed entering its queue, not necessarily persisted.</summary>
     public long AdmittedCount => Volatile.Read(ref _admittedCount);
 
-    /// <summary>Events the server confirmed it did not enqueue in successful HTTP requests.</summary>
+    /// <summary>Gets the number of events the server confirmed it did not enqueue in successful HTTP requests.</summary>
     public long NotAdmittedCount => Volatile.Read(ref _notAdmittedCount);
 
-    /// <summary>Events sent successfully over HTTP without a usable admission receipt.</summary>
+    /// <summary>Gets the number of events sent successfully over HTTP without a usable admission receipt.</summary>
     public long UnconfirmedAdmissionCount => Volatile.Read(ref _unconfirmedAdmissionCount);
 
+    /// <summary>
+    /// Initializes a new instance of <see cref="SunLogClient"/> and starts its background micro-batching worker.
+    /// </summary>
+    /// <param name="options">Client connection, batching, and retry options.</param>
     public SunLogClient(SunLogClientOptions options)
     {
-        _options = options ?? throw new ArgumentNullException(nameof(options));
+        ArgumentNullException.ThrowIfNull(options);
+        _options = options;
         var baseUrl = string.IsNullOrWhiteSpace(_options.ServerUrl)
             ? "http://localhost:5100"
             : _options.ServerUrl.TrimEnd('/');
@@ -75,11 +86,21 @@ public sealed class SunLogClient : IAsyncDisposable, IDisposable
         _workerTask = Task.Run(() => WorkerLoopAsync(_loopCts.Token, _shutdownCts.Token));
     }
 
+    /// <summary>
+    /// Starts a fresh async-local breadcrumb scope for the current request or logical operation.
+    /// </summary>
     public void BeginScopeBreadcrumbs()
     {
         _requestBreadcrumbs.Value = new ConcurrentQueue<SunLogBreadcrumb>();
     }
 
+    /// <summary>
+    /// Appends a contextual breadcrumb to the current async-local scope.
+    /// </summary>
+    /// <param name="category">Logical breadcrumb category (for example, <c>db</c> or <c>http.request</c>).</param>
+    /// <param name="message">Human-readable breadcrumb message.</param>
+    /// <param name="level">Severity level of the breadcrumb (default <c>info</c>).</param>
+    /// <param name="data">Optional key/value metadata attached to the breadcrumb.</param>
     public void AddBreadcrumb(string category, string message, string level = "info", Dictionary<string, string>? data = null)
     {
         var q = _requestBreadcrumbs.Value;
@@ -103,6 +124,18 @@ public sealed class SunLogClient : IAsyncDisposable, IDisposable
             q.TryDequeue(out _);
     }
 
+    /// <summary>
+    /// Captures and enqueues an exception event along with stack trace, HTTP metadata, and current scope breadcrumbs.
+    /// </summary>
+    /// <param name="exception">The exception to capture.</param>
+    /// <param name="message">Optional override message (defaults to <see cref="Exception.Message"/>).</param>
+    /// <param name="http">Optional HTTP request/response context.</param>
+    /// <param name="tags">Optional event tags.</param>
+    /// <param name="properties">Optional structured event properties.</param>
+    /// <param name="userId">Optional authenticated user identifier.</param>
+    /// <param name="userEmail">Optional authenticated user email.</param>
+    /// <param name="durationMs">Optional operation duration in milliseconds.</param>
+    /// <param name="traceId">Optional fallback distributed trace identifier.</param>
     public void CaptureException(
         Exception exception,
         string? message = null,
@@ -125,6 +158,19 @@ public sealed class SunLogClient : IAsyncDisposable, IDisposable
         Enqueue(payload);
     }
 
+    /// <summary>
+    /// Enqueues a structured log or error event if <paramref name="level"/> meets <see cref="SunLogClientOptions.MinimumLevel"/>.
+    /// </summary>
+    /// <param name="level">Severity level string (for example, <c>info</c>, <c>warning</c>, or <c>error</c>).</param>
+    /// <param name="message">Event message text.</param>
+    /// <param name="tags">Optional event tags.</param>
+    /// <param name="properties">Optional structured properties.</param>
+    /// <param name="durationMs">Optional operation duration in milliseconds.</param>
+    /// <param name="userId">Optional user identifier.</param>
+    /// <param name="http">Optional HTTP context.</param>
+    /// <param name="exception">Optional exception associated with the log entry.</param>
+    /// <param name="traceId">Optional fallback distributed trace identifier.</param>
+    /// <param name="exceptionType">Optional explicit exception type name when <paramref name="exception"/> is null.</param>
     public void Log(
         string level,
         string message,
@@ -159,17 +205,29 @@ public sealed class SunLogClient : IAsyncDisposable, IDisposable
         Enqueue(payload);
     }
 
+    /// <summary>Enqueues an informational log event.</summary>
+    /// <param name="message">Event message text.</param>
+    /// <param name="properties">Optional structured properties.</param>
     public void Info(string message, Dictionary<string, object?>? properties = null) => Log("info", message, properties: properties);
+
+    /// <summary>Enqueues a warning log event.</summary>
+    /// <param name="message">Event message text.</param>
+    /// <param name="properties">Optional structured properties.</param>
     public void Warn(string message, Dictionary<string, object?>? properties = null) => Log("warning", message, properties: properties);
+
+    /// <summary>Enqueues an error log event with an optional exception.</summary>
+    /// <param name="message">Event message text.</param>
+    /// <param name="ex">Optional exception to attach.</param>
+    /// <param name="properties">Optional structured properties.</param>
     public void Error(string message, Exception? ex = null, Dictionary<string, object?>? properties = null) => Log("error", message, properties: properties, exception: ex);
 
     /// <summary>
     /// Atomically drains and ships all queued events to SunLog Server.
     /// </summary>
     public Task FlushAsync(CancellationToken ct = default)
-        => FlushInternalAsync(ct, maxRetriesOverride: null);
+        => FlushInternalAsync(maxRetriesOverride: null, ct);
 
-    private async Task FlushInternalAsync(CancellationToken ct, int? maxRetriesOverride)
+    private async Task FlushInternalAsync(int? maxRetriesOverride, CancellationToken ct)
     {
         await _sendLock.WaitAsync(ct);
         try
@@ -189,7 +247,7 @@ public sealed class SunLogClient : IAsyncDisposable, IDisposable
                 if (batch.Count == 0)
                     break;
 
-                await SendBatchCoreAsync(batch, ct, maxRetriesOverride);
+                await SendBatchCoreAsync(batch, maxRetriesOverride, ct);
             }
         }
         finally
@@ -211,8 +269,8 @@ public sealed class SunLogClient : IAsyncDisposable, IDisposable
     {
         var mergedTags = new Dictionary<string, string>(_options.DefaultTags, StringComparer.OrdinalIgnoreCase)
         {
-            ["sdk"] = "sunlog-dotnet/1.1.0",
-            ["machine"] = System.Environment.MachineName
+            ["sdk"] = SdkTag,
+            ["machine"] = Environment.MachineName
         };
         if (tags is not null)
         {
@@ -308,20 +366,21 @@ public sealed class SunLogClient : IAsyncDisposable, IDisposable
                 }
 
                 if (Volatile.Read(ref _currentQueued) > 0)
-                    await FlushInternalAsync(sendCt, maxRetriesOverride: null);
+                    await FlushInternalAsync(maxRetriesOverride: null, sendCt);
             }
             catch (OperationCanceledException) when (loopCt.IsCancellationRequested || sendCt.IsCancellationRequested)
             {
                 break;
             }
-            catch
+            catch (Exception)
             {
-                try { await Task.Delay(300, loopCt); } catch { break; }
+                try { await Task.Delay(300, loopCt); }
+                catch (OperationCanceledException) { break; }
             }
         }
     }
 
-    private async Task SendBatchCoreAsync(List<SunLogPayload> batch, CancellationToken ct, int? maxRetriesOverride = null)
+    private async Task SendBatchCoreAsync(List<SunLogPayload> batch, int? maxRetriesOverride = null, CancellationToken ct = default)
     {
         var (jsonBytes, validCount, serializeDropped) = SerializeBatchSafe(batch);
         if (serializeDropped > 0)
@@ -538,12 +597,17 @@ public sealed class SunLogClient : IAsyncDisposable, IDisposable
         {
             return value.ToString() ?? "[Unserializable]";
         }
-        catch
+        catch (Exception)
         {
             return $"[Unserializable:{value.GetType().Name}]";
         }
     }
 
+    /// <summary>
+    /// Determines whether the specified severity level passes the configured <see cref="SunLogClientOptions.MinimumLevel"/>.
+    /// </summary>
+    /// <param name="level">Severity level name to evaluate.</param>
+    /// <returns><see langword="true"/> if events at <paramref name="level"/> will be enqueued; otherwise <see langword="false"/>.</returns>
     public bool IsLevelEnabled(string level) => LevelRank(level) >= LevelRank(_options.MinimumLevel);
 
     private static int LevelRank(string? level) => (level ?? "info").ToLowerInvariant() switch
@@ -568,6 +632,9 @@ public sealed class SunLogClient : IAsyncDisposable, IDisposable
         _ => "info"
     };
 
+    /// <summary>
+    /// Gracefully stops the background worker, drains buffered events within a bounded shutdown window, and releases resources.
+    /// </summary>
     public async ValueTask DisposeAsync()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0)
@@ -583,9 +650,10 @@ public sealed class SunLogClient : IAsyncDisposable, IDisposable
         {
             // Only abort in-flight HTTP send if the remote server is genuinely unresponsive past the grace timeout
             await _shutdownCts.CancelAsync();
-            try { await _workerTask; } catch { }
+            try { await _workerTask; }
+            catch (Exception) { }
         }
-        catch
+        catch (Exception)
         {
             // Worker exited cleanly or canceled
         }
@@ -594,9 +662,9 @@ public sealed class SunLogClient : IAsyncDisposable, IDisposable
         try
         {
             using var drainCts = new CancellationTokenSource(TimeSpan.FromSeconds(4));
-            await FlushInternalAsync(drainCts.Token, maxRetriesOverride: 0);
+            await FlushInternalAsync(maxRetriesOverride: 0, drainCts.Token);
         }
-        catch { }
+        catch (Exception) { }
 
         _loopCts.Dispose();
         _shutdownCts.Dispose();
@@ -605,6 +673,7 @@ public sealed class SunLogClient : IAsyncDisposable, IDisposable
         _httpClient.Dispose();
     }
 
+    /// <inheritdoc />
     public void Dispose()
     {
         // Offload to thread pool to avoid sync-over-async deadlocks under single-threaded SynchronizationContexts

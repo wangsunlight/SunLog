@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Net;
 using System.Text;
 using ClickHouse.Client.ADO;
@@ -166,7 +167,7 @@ public sealed class MultiStorageContractTests
 
         Assert.Equal(provider, meta.ProviderName);
         Assert.Equal(provider, evs.ProviderName);
-        Assert.Equal(provider, StorageFactory.DescribeTopology(meta, evs).Provider);
+        Assert.Equal(provider, StorageFactory.DescribeTopology(meta).Provider);
         Assert.True(ReferenceEquals(meta, evs));
     }
 
@@ -240,7 +241,7 @@ public sealed class MultiStorageContractTests
         var (mysqlMeta, mysqlEvents) = StorageFactory.Create(mysqlOptions);
         Assert.Equal("mysql", mysqlMeta.ProviderName);
         Assert.True(ReferenceEquals(mysqlMeta, mysqlEvents));
-        Assert.Equal("mysql", StorageFactory.DescribeTopology(mysqlMeta, mysqlEvents).Provider);
+        Assert.Equal("mysql", StorageFactory.DescribeTopology(mysqlMeta).Provider);
 
         var resolvedMysqlCsb = new MySqlConnectionStringBuilder(StorageFactory.ResolveConnectionString(mysqlOptions));
         Assert.Equal("mysql-meta", resolvedMysqlCsb.Server);
@@ -288,7 +289,7 @@ public sealed class MultiStorageContractTests
         Assert.Equal("doris", dorisEvents.ProviderName);
         Assert.True(ReferenceEquals(dorisMeta, dorisEvents));
         Assert.True(dorisMeta.SupportsBatchedStackUpsert);
-        Assert.Equal("doris", StorageFactory.DescribeTopology(dorisMeta, dorisEvents).Provider);
+        Assert.Equal("doris", StorageFactory.DescribeTopology(dorisMeta).Provider);
         var resolvedDorisCsb = new MySqlConnectionStringBuilder(StorageFactory.ResolveConnectionString(dorisOptions));
         Assert.Equal("doris-direct", resolvedDorisCsb.Server);
         Assert.Equal(9031u, resolvedDorisCsb.Port);
@@ -312,13 +313,13 @@ public sealed class MultiStorageContractTests
         Assert.Equal("clickhouse", chSingleEvents.ProviderName);
         Assert.True(ReferenceEquals(chSingleMeta, chSingleEvents));
         Assert.True(chSingleMeta.SupportsBatchedStackUpsert);
-        Assert.Equal("clickhouse", StorageFactory.DescribeTopology(chSingleMeta, chSingleEvents).Provider);
+        Assert.Equal("clickhouse", StorageFactory.DescribeTopology(chSingleMeta).Provider);
     }
 
     [Fact]
     public async Task OlapBatchStackMerge_AggregatesDeduplicatesReopensSnoozed_AndStreamsOncePerTableToDoris()
     {
-        var t0 = DateTimeOffset.Parse("2026-12-15T01:00:00Z");
+        var t0 = DateTimeOffset.Parse("2026-12-15T01:00:00Z", CultureInfo.InvariantCulture);
         var t1 = t0.AddSeconds(5);
         var t2 = t0.AddSeconds(10);
         var t3 = t0.AddHours(2);
@@ -481,7 +482,7 @@ public sealed class MultiStorageContractTests
             })
             .Build();
 
-        var opts = SunLogServerExtensions.BindStorageOptions(config);
+        var opts = SunLogOptionsBinder.BindStorageOptions(config);
         Assert.Equal("mysql", opts.Provider);
         Assert.Equal("/app/data/custom.db", opts.Sqlite.Path);
         Assert.Equal("mysql.internal", opts.MySql.Host);

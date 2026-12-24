@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
@@ -12,7 +13,6 @@ using SunLog.Core.Stacking;
 using SunLog.Core.Storage;
 using SunLog.Pipeline;
 using SunLog.Sdk;
-using SunLog.Server.Mcp;
 using SunLog.Server.Storage;
 using SunLog.Storage.ClickHouse;
 using SunLog.Storage.Common;
@@ -93,7 +93,7 @@ public sealed class AuditRound3RegressionTests
         Assert.Equal(provider, meta.ProviderName);
         Assert.Equal(provider, evs.ProviderName);
         Assert.True(ReferenceEquals(meta, evs));
-        Assert.Equal(provider, StorageFactory.DescribeTopology(meta, evs).Provider);
+        Assert.Equal(provider, StorageFactory.DescribeTopology(meta).Provider);
     }
 
     [Fact]
@@ -136,7 +136,7 @@ public sealed class AuditRound3RegressionTests
         using var client = new HttpClient(handler);
         var store = new ClickHouseEventStore("Host=example.invalid;Port=8123;Database=logs;Compression=false", "logs", client);
 
-        var ts = DateTimeOffset.Parse("2026-06-01T12:00:00Z");
+        var ts = DateTimeOffset.Parse("2026-06-01T12:00:00Z", CultureInfo.InvariantCulture);
         var inserted = await store.WriteBatchIdempotentAsync(
         [
             new LogEvent { Id = "p1:e1", ProjectId = "p1", Timestamp = ts, Message = "ok" }
@@ -211,25 +211,17 @@ public sealed class AuditRound3RegressionTests
             var (adminToken, _) = await TestHarness.LoginAsync(http, "admin", "admin123");
             http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", adminToken);
 
-            // 1. MCP handles string/null limit without -32603 crash, rejects invalid status, rejects >20 batch
-            var strLimitResp = await http.PostAsJsonAsync("/mcp", new
-            {
-                jsonrpc = "2.0", id = 1, method = "tools/call",
-                @params = new { name = "search_logs", arguments = new { limit = "10" } }
-            });
-            Assert.Equal(HttpStatusCode.OK, strLimitResp.StatusCode);
-            Assert.Contains("\"isError\":false", await strLimitResp.Content.ReadAsStringAsync());
+            // 1. MCP handles string/null limit without -32603 crash, rejects invalid status, rejects JSON-RPC batch arrays
+            using var strLimitDoc = await TestHarness.CallMcpAsync(http, "tools/call",
+                new { name = "search_logs", arguments = new { limit = "10" } }, id: 1);
+            Assert.False(strLimitDoc.RootElement.GetProperty("result").GetProperty("isError").GetBoolean(), strLimitDoc.RootElement.GetRawText());
 
-            var badStatusResp = await http.PostAsJsonAsync("/mcp", new
-            {
-                jsonrpc = "2.0", id = 2, method = "tools/call",
-                @params = new { name = "list_issues", arguments = new { status = "BogusStatus" } }
-            });
-            Assert.Equal(HttpStatusCode.OK, badStatusResp.StatusCode);
-            Assert.Contains("\"isError\":true", await badStatusResp.Content.ReadAsStringAsync());
+            using var badStatusDoc = await TestHarness.CallMcpAsync(http, "tools/call",
+                new { name = "list_issues", arguments = new { status = "BogusStatus" } }, id: 2);
+            Assert.True(badStatusDoc.RootElement.GetProperty("result").GetProperty("isError").GetBoolean(), badStatusDoc.RootElement.GetRawText());
 
             var hugeBatch = Enumerable.Range(0, 25).Select(i => new { jsonrpc = "2.0", id = i, method = "ping" }).ToArray();
-            var batchResp = await http.PostAsJsonAsync("/mcp", hugeBatch);
+            using var batchResp = await TestHarness.PostMcpRawAsync(http, hugeBatch);
             Assert.Equal(HttpStatusCode.BadRequest, batchResp.StatusCode);
 
             // 2. Create project & ingest frontend error -> GET /api/events/{id} returns parsed V8 frames!

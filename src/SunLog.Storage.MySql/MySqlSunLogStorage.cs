@@ -1,4 +1,5 @@
 using System.Data.Common;
+using System.Globalization;
 using System.Text;
 using Dapper;
 using MySqlConnector;
@@ -17,7 +18,8 @@ public sealed class MySqlSunLogStorage : DapperRelationalStore
 
     public MySqlSunLogStorage(string connectionString) : base("mysql")
     {
-        _connectionString = connectionString ?? throw new ArgumentNullException(nameof(connectionString));
+        ArgumentNullException.ThrowIfNull(connectionString);
+        _connectionString = connectionString;
         var csb = new MySqlConnectionStringBuilder(_connectionString);
         _targetFingerprint = StorageHelpers.ComputeTargetFingerprint("mysql", $"{csb.Server}:{csb.Port}/{csb.Database}");
     }
@@ -301,7 +303,7 @@ public sealed class MySqlSunLogStorage : DapperRelationalStore
         {
             if (i > 0) sql.Append(',');
             var ev = events[i];
-            sql.Append($"(@id{i},@ms{i},@utc{i},@pid{i},@lvl{i},@et{i},@svc{i},@env{i},@rel{i},@sh{i},@tid{i},@sid{i},@dur{i},@uid{i},@uem{i},@msg{i},@ext{i},@st{i},@fr{i},@bc{i},@hp{i},@tg{i},@pr{i})");
+            sql.Append(CultureInfo.InvariantCulture, $"(@id{i},@ms{i},@utc{i},@pid{i},@lvl{i},@et{i},@svc{i},@env{i},@rel{i},@sh{i},@tid{i},@sid{i},@dur{i},@uid{i},@uem{i},@msg{i},@ext{i},@st{i},@fr{i},@bc{i},@hp{i},@tg{i},@pr{i})");
             var json = StorageHelpers.SerializeEventJson(ev);
             args.Add($"id{i}", StorageHelpers.Truncate(ev.Id, 128)!);
             args.Add($"ms{i}", ev.Timestamp.ToUnixTimeMilliseconds());

@@ -9,7 +9,7 @@ using SunLog.Server.Services;
 namespace SunLog.Server.Controllers;
 
 [Route("api/projects")]
-public sealed class ProjectsController(
+public sealed partial class ProjectsController(
     ISunLogMetadataStore meta,
     ISunLogEventStore events,
     SunLogIngestionPipeline pipeline,
@@ -136,7 +136,7 @@ public sealed class ProjectsController(
                 }
                 catch (Exception ex)
                 {
-                    logger.LogWarning(ex, "Best-effort OLAP cleanup failed after deleting project {ProjectId}", id);
+                    LogOlapCleanupFailed(logger, ex, id);
                 }
             }
         }, ct);
@@ -224,4 +224,7 @@ public sealed class ProjectsController(
         var result = sb.ToString().Trim('-');
         return string.IsNullOrEmpty(result) ? "project" : result;
     }
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Best-effort OLAP cleanup failed after deleting project {ProjectId}")]
+    private static partial void LogOlapCleanupFailed(ILogger logger, Exception ex, string projectId);
 }

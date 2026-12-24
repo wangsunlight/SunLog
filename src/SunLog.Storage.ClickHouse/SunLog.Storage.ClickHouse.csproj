@@ -1,7 +1,4 @@
 <Project Sdk="Microsoft.NET.Sdk">
-  <PropertyGroup>
-    <RootNamespace>SunLog.Storage.ClickHouse</RootNamespace>
-  </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="ClickHouse.Client" />
     <PackageReference Include="Dapper" />

@@ -96,8 +96,7 @@ public sealed partial class UsersController(ISunLogMetadataStore meta, UserAuthS
         if (existing.Role == UserRole.Admin && (nextRole != UserRole.Admin || !nextEnabled))
         {
             var allUsers = await meta.GetUsersAsync(ct);
-            var activeAdmins = allUsers.Count(u => u.Role == UserRole.Admin && u.Enabled && u.Id != existing.Id);
-            if (activeAdmins == 0)
+            if (!allUsers.Any(u => u.Role == UserRole.Admin && u.Enabled && u.Id != existing.Id))
                 return BadRequest(new { error = "系统至少需要保留一名启用状态的超级管理员" });
         }
 
@@ -184,7 +183,7 @@ public sealed partial class UsersController(ISunLogMetadataStore meta, UserAuthS
         if (existing.Role == UserRole.Admin)
         {
             var allUsers = await meta.GetUsersAsync(ct);
-            if (allUsers.Count(u => u.Role == UserRole.Admin && u.Enabled && u.Id != existing.Id) == 0)
+            if (!allUsers.Any(u => u.Role == UserRole.Admin && u.Enabled && u.Id != existing.Id))
                 return BadRequest(new { error = "不能删除最后一名系统管理员" });
         }
 

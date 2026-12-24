@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Security.Cryptography;
 
 namespace SunLog.Core.Security;
@@ -34,7 +35,7 @@ public static class PasswordHasher
         if (parts.Length != 4 || parts[0] != "pbkdf2_sha256")
             return false;
 
-        if (!int.TryParse(parts[1], out var iterations) || iterations < 10_000)
+        if (!int.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out var iterations) || iterations < 10_000)
             return false;
 
         try
@@ -44,7 +45,7 @@ public static class PasswordHasher
             var actualKey = Rfc2898DeriveBytes.Pbkdf2(password, salt, iterations, HashAlgorithmName.SHA256, expectedKey.Length);
             return CryptographicOperations.FixedTimeEquals(actualKey, expectedKey);
         }
-        catch
+        catch (FormatException)
         {
             return false;
         }

@@ -43,9 +43,9 @@ public sealed class SunLogSdkAdmissionTests
         Assert.Equal(2, handler.EventCount);
         Assert.Equal(2L, client.SentCount);
         Assert.Equal(0L, client.DroppedCount);
-        Assert.Equal((long)admitted, client.AdmittedCount);
-        Assert.Equal((long)notAdmitted, client.NotAdmittedCount);
-        Assert.Equal((long)unconfirmed, client.UnconfirmedAdmissionCount);
+        Assert.Equal(admitted, client.AdmittedCount);
+        Assert.Equal(notAdmitted, client.NotAdmittedCount);
+        Assert.Equal(unconfirmed, client.UnconfirmedAdmissionCount);
     }
 
     private sealed class ReceiptHandler(string? receipt) : HttpMessageHandler

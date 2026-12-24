@@ -1,7 +1,4 @@
 <Project Sdk="Microsoft.NET.Sdk">
-  <PropertyGroup>
-    <RootNamespace>SunLog.Storage.MySql</RootNamespace>
-  </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="MySqlConnector" />
     <PackageReference Include="Dapper" />

@@ -5,14 +5,6 @@ using SunLog.Core.Serialization;
 
 namespace SunLog.Storage.Common;
 
-public sealed record OlapStackBatchMerge(
-    List<IssueStack> StacksToWrite,
-    List<(string EventId, string ProjectId, long CreatedAtMs)> NewStackEvents,
-    List<(string StackId, string UserKey)> NewStackUsers,
-    List<IssueActivity> NewActivities,
-    List<StackUpsertResult?> Results
-);
-
 public abstract class DapperOlapStore(string providerName) : DapperEventStore(providerName), IDisposable
 {
     private readonly SemaphoreSlim _writeGate = new(1, 1);
@@ -66,7 +58,7 @@ public abstract class DapperOlapStore(string providerName) : DapperEventStore(pr
         {
             return JsonSerializer.Deserialize<List<string>>(json, SunLogJson.Default) ?? [];
         }
-        catch
+        catch (JsonException)
         {
             return [];
         }

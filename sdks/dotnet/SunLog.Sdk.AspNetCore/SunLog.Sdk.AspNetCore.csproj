@@ -2,7 +2,8 @@
   <PropertyGroup>
     <TargetFramework />
     <TargetFrameworks>net8.0;net9.0;net10.0</TargetFrameworks>
-    <RootNamespace>SunLog.Sdk.AspNetCore</RootNamespace>
+    <IsPackable>true</IsPackable>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
     <PackageId>SunLog.Sdk.AspNetCore</PackageId>
     <Description>One-line ASP.NET Core integration for SunLog (exception capture, ILogger sink, HTTP context &amp; TraceId enrichment).</Description>
     <PackageTags>sunlog;aspnetcore;logging;error-tracking;observability;middleware;ilogger</PackageTags>

@@ -8,10 +8,6 @@ using SunLog.Storage.Sqlite;
 
 namespace SunLog.Server.Storage;
 
-public sealed record StorageTopologyInfo(
-    string Provider
-);
-
 /// <summary>
 /// Instantiates the active single-database storage engine from per-database configuration.
 /// All five engines (SQLite, MySQL, PostgreSQL, ClickHouse, Apache Doris) store both metadata
@@ -62,7 +58,7 @@ public static class StorageFactory
         }
     }
 
-    public static StorageTopologyInfo DescribeTopology(ISunLogMetadataStore metadata, ISunLogEventStore events)
+    public static StorageTopologyInfo DescribeTopology(ISunLogMetadataStore metadata)
         => new(Provider: metadata.ProviderName);
 
     public static string ResolveConnectionString(SunLogStorageOptions options)

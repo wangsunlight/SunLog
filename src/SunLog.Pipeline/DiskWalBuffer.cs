@@ -22,7 +22,7 @@ public sealed class DiskWalBuffer
         if (_enabled)
         {
             try { Directory.CreateDirectory(_directory); }
-            catch { /* Handled gracefully during WriteSegmentAsync so boot never crashes on unwritable WAL path */ }
+            catch (Exception) { /* Handled gracefully during WriteSegmentAsync so boot never crashes on unwritable WAL path */ }
         }
     }
 
@@ -45,7 +45,7 @@ public sealed class DiskWalBuffer
                     await sw.WriteLineAsync(line.AsMemory(), ct);
                     written++;
                 }
-                catch
+                catch (Exception)
                 {
                     // Isolate poison event serialization failure; never fail the entire WAL segment.
                 }
@@ -63,7 +63,7 @@ public sealed class DiskWalBuffer
         return path;
     }
 
-    public void CommitSegment(string? segmentPath)
+    public static void CommitSegment(string? segmentPath)
     {
         if (string.IsNullOrWhiteSpace(segmentPath)) return;
         try
@@ -71,18 +71,10 @@ public sealed class DiskWalBuffer
             if (File.Exists(segmentPath))
                 File.Delete(segmentPath);
         }
-        catch
+        catch (Exception)
         {
             // Ignore transient lock; segment will be cleaned up on next pass.
         }
-    }
-
-    public async Task<List<(string Path, List<LogEvent> Events)>> ReadPendingSegmentsAsync(string? scopeTag = null, CancellationToken ct = default)
-    {
-        var results = new List<(string, List<LogEvent>)>();
-        await foreach (var seg in EnumeratePendingSegmentsAsync(scopeTag, ct))
-            results.Add(seg);
-        return results;
     }
 
     public async IAsyncEnumerable<(string Path, List<LogEvent> Events)> EnumeratePendingSegmentsAsync(
@@ -121,13 +113,13 @@ public sealed class DiskWalBuffer
                         var ev = JsonSerializer.Deserialize<LogEvent>(line, SunLogJson.Default);
                         if (ev is not null) events.Add(ev);
                     }
-                    catch
+                    catch (Exception)
                     {
                         // Skip only the corrupted/truncated JSON line; preserve all remaining healthy events in the segment!
                     }
                 }
             }
-            catch
+            catch (Exception)
             {
                 // Transient sharing violation / unreadable segment: do NOT delete!
                 readFailed = true;

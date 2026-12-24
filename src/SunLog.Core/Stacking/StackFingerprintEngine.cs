@@ -1,16 +1,11 @@
+using System.Diagnostics.CodeAnalysis;
+using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
 using SunLog.Core.Models;
 
 namespace SunLog.Core.Stacking;
-
-public sealed record FingerprintResult(
-    string StackHash,
-    string Title,
-    string Culprit,
-    List<StackFrameInfo> ParsedFrames
-);
 
 /// <summary>
 /// Exceptionless/Sentry-grade Smart Stacking engine supporting both .NET and Frontend JS/TS stack traces.
@@ -31,6 +26,7 @@ public sealed partial class StackFingerprintEngine
         "chunk-"
     ];
 
+    [SuppressMessage("Performance", "CA1822:Mark members as static", Justification = "Retained as an instance method for DI registration and backwards-compatible service usage.")]
     public FingerprintResult Compute(LogEvent ev)
     {
         var frames = ev.StackFrames.Count > 0
@@ -103,8 +99,8 @@ public sealed partial class StackFingerprintEngine
                     ? jsMatch.Groups["fn"].Value.Trim()
                     : "<anonymous>";
                 var file = jsMatch.Groups["file"].Value.Trim();
-                int? lineNo = int.TryParse(jsMatch.Groups["line"].Value, out var l) ? l : null;
-                int? colNo = int.TryParse(jsMatch.Groups["col"].Value, out var c) ? c : null;
+                int? lineNo = int.TryParse(jsMatch.Groups["line"].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var l) ? l : null;
+                int? colNo = int.TryParse(jsMatch.Groups["col"].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var c) ? c : null;
                 frames.Add(new StackFrameInfo
                 {
                     Function = fn,
@@ -122,7 +118,7 @@ public sealed partial class StackFingerprintEngine
             {
                 var fn = NormalizeFunctionName(dotnetMatch.Groups["fn"].Value.Trim());
                 var file = dotnetMatch.Groups["file"].Success ? dotnetMatch.Groups["file"].Value.Trim() : null;
-                int? lineNo = dotnetMatch.Groups["line"].Success && int.TryParse(dotnetMatch.Groups["line"].Value, out var l) ? l : null;
+                int? lineNo = dotnetMatch.Groups["line"].Success && int.TryParse(dotnetMatch.Groups["line"].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var l) ? l : null;
                 frames.Add(new StackFrameInfo
                 {
                     Function = fn,

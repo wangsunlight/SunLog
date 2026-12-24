@@ -131,7 +131,7 @@ public sealed class AuthController(UserAuthService authService, ISunLogMetadataS
         {
             try
             {
-                var rawBody = await ProtocolDecoders.ReadRequestBodyTextAsync(Request, 4096, ct);
+                var rawBody = await RequestBodyReader.ReadTextAsync(Request, 4096, ct);
                 if (!string.IsNullOrWhiteSpace(rawBody))
                 {
                     var body = JsonSerializer.Deserialize<CreateMcpTokenRequest>(rawBody, SunLogJson.Default);

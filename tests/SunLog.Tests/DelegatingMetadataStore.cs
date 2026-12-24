@@ -1,0 +1,60 @@
+using SunLog.Core.Models;
+using SunLog.Core.Storage;
+
+namespace SunLog.Tests;
+
+internal class DelegatingMetadataStore(ISunLogMetadataStore inner) : ISunLogMetadataStore
+{
+    public virtual string ProviderName => inner.ProviderName;
+    public virtual Task InitializeAsync(CancellationToken ct = default) => inner.InitializeAsync(ct);
+    public virtual Task<bool> PingAsync(CancellationToken ct = default) => inner.PingAsync(ct);
+    public virtual Task<List<ProjectInfo>> GetProjectsAsync(CancellationToken ct = default) => inner.GetProjectsAsync(ct);
+    public virtual Task<ProjectInfo?> GetProjectByIdAsync(string projectId, CancellationToken ct = default) => inner.GetProjectByIdAsync(projectId, ct);
+    public virtual Task<ProjectInfo?> GetProjectByApiKeyAsync(string apiKey, CancellationToken ct = default) => inner.GetProjectByApiKeyAsync(apiKey, ct);
+    public virtual Task<ProjectInfo> UpsertProjectAsync(ProjectInfo project, CancellationToken ct = default) => inner.UpsertProjectAsync(project, ct);
+    public virtual Task DeleteProjectAsync(string projectId, CancellationToken ct = default) => inner.DeleteProjectAsync(projectId, ct);
+    public virtual bool SupportsBatchedStackUpsert => inner.SupportsBatchedStackUpsert;
+    public virtual Task<StackUpsertResult?> UpsertStackOccurrenceAsync(StackOccurrenceUpdate update, CancellationToken ct = default) => inner.UpsertStackOccurrenceAsync(update, ct);
+    public virtual Task<List<StackUpsertResult?>> UpsertStackOccurrencesBatchAsync(IReadOnlyList<StackOccurrenceUpdate> updates, CancellationToken ct = default) => inner.UpsertStackOccurrencesBatchAsync(updates, ct);
+    public virtual Task<PagedResult<IssueStack>> QueryStacksAsync(StackQuery query, CancellationToken ct = default) => inner.QueryStacksAsync(query, ct);
+    public virtual Task<IssueStack?> GetStackAsync(string stackId, CancellationToken ct = default) => inner.GetStackAsync(stackId, ct);
+    public virtual Task UpdateStackStatusAsync(string stackId, IssueStatus status, DateTimeOffset? snoozeUntil = null, CancellationToken ct = default) => inner.UpdateStackStatusAsync(stackId, status, snoozeUntil, ct);
+    public virtual Task<IssueActivity> AddIssueActivityAsync(IssueActivity activity, CancellationToken ct = default) => inner.AddIssueActivityAsync(activity, ct);
+    public virtual Task<List<IssueActivity>> GetIssueActivitiesAsync(string issueId, int limit = 100, CancellationToken ct = default) => inner.GetIssueActivitiesAsync(issueId, limit, ct);
+    public virtual Task<IssueActivity?> GetIssueActivityByIdAsync(string activityId, CancellationToken ct = default) => inner.GetIssueActivityByIdAsync(activityId, ct);
+    public virtual Task<bool> DeleteIssueActivityAsync(string activityId, CancellationToken ct = default) => inner.DeleteIssueActivityAsync(activityId, ct);
+    public virtual Task<List<SavedLogView>> GetSavedViewsAsync(string userId, string? projectId, IReadOnlyCollection<string>? allowedProjectIds, CancellationToken ct = default) => inner.GetSavedViewsAsync(userId, projectId, allowedProjectIds, ct);
+    public virtual Task<SavedLogView?> GetSavedViewByIdAsync(string viewId, CancellationToken ct = default) => inner.GetSavedViewByIdAsync(viewId, ct);
+    public virtual Task<SavedLogView> UpsertSavedViewAsync(SavedLogView view, CancellationToken ct = default) => inner.UpsertSavedViewAsync(view, ct);
+    public virtual Task<bool> DeleteSavedViewAsync(string viewId, CancellationToken ct = default) => inner.DeleteSavedViewAsync(viewId, ct);
+    public virtual Task RecordAuditLogAsync(AuditLogRecord record, CancellationToken ct = default) => inner.RecordAuditLogAsync(record, ct);
+    public virtual Task<PagedResult<AuditLogRecord>> QueryAuditLogsAsync(AuditLogQuery query, CancellationToken ct = default) => inner.QueryAuditLogsAsync(query, ct);
+    public virtual Task<long> PurgeAuditLogsOlderThanAsync(DateTimeOffset cutoffUtc, CancellationToken ct = default) => inner.PurgeAuditLogsOlderThanAsync(cutoffUtc, ct);
+    public virtual Task<long> GetOpenIssueCountAsync(string? projectId, IReadOnlyCollection<string>? allowedProjectIds = null, string? environment = null, CancellationToken ct = default) => inner.GetOpenIssueCountAsync(projectId, allowedProjectIds, environment, ct);
+    public virtual Task<string?> GetSettingAsync(string key, CancellationToken ct = default) => inner.GetSettingAsync(key, ct);
+    public virtual Task SetSettingAsync(string key, string value, CancellationToken ct = default) => inner.SetSettingAsync(key, value, ct);
+    public virtual Task<bool> TrySetSettingIfAbsentAsync(string key, string value, CancellationToken ct = default) => inner.TrySetSettingIfAbsentAsync(key, value, ct);
+    public virtual Task DeleteSettingsByPrefixAsync(string prefix, CancellationToken ct = default) => inner.DeleteSettingsByPrefixAsync(prefix, ct);
+    public virtual Task<long> PurgeStackEventsOlderThanAsync(DateTimeOffset cutoffUtc, string? projectId = null, CancellationToken ct = default) => inner.PurgeStackEventsOlderThanAsync(cutoffUtc, projectId, ct);
+    public virtual Task<List<AlertRule>> GetAlertRulesAsync(string? projectId = null, CancellationToken ct = default) => inner.GetAlertRulesAsync(projectId, ct);
+    public virtual Task<AlertRule?> GetAlertRuleByIdAsync(string ruleId, CancellationToken ct = default) => inner.GetAlertRuleByIdAsync(ruleId, ct);
+    public virtual Task UpsertAlertRuleAsync(AlertRule rule, CancellationToken ct = default) => inner.UpsertAlertRuleAsync(rule, ct);
+    public virtual Task DeleteAlertRuleAsync(string ruleId, CancellationToken ct = default) => inner.DeleteAlertRuleAsync(ruleId, ct);
+    public virtual Task MarkAlertTriggeredAsync(string ruleId, DateTimeOffset triggeredAt, CancellationToken ct = default) => inner.MarkAlertTriggeredAsync(ruleId, triggeredAt, ct);
+    public virtual Task RecordAlertDeliveryAsync(AlertDeliveryRecord record, CancellationToken ct = default) => inner.RecordAlertDeliveryAsync(record, ct);
+    public virtual Task<PagedResult<AlertDeliveryRecord>> QueryAlertDeliveriesAsync(AlertDeliveryQuery query, CancellationToken ct = default) => inner.QueryAlertDeliveriesAsync(query, ct);
+    public virtual Task<long> PurgeAlertDeliveriesOlderThanAsync(DateTimeOffset cutoffUtc, CancellationToken ct = default) => inner.PurgeAlertDeliveriesOlderThanAsync(cutoffUtc, ct);
+    public virtual Task<List<UserAccount>> GetUsersAsync(CancellationToken ct = default) => inner.GetUsersAsync(ct);
+    public virtual Task<UserAccount?> GetUserByIdAsync(string userId, CancellationToken ct = default) => inner.GetUserByIdAsync(userId, ct);
+    public virtual Task<UserAccount?> GetUserByUsernameAsync(string username, CancellationToken ct = default) => inner.GetUserByUsernameAsync(username, ct);
+    public virtual Task<UserAccount> UpsertUserAsync(UserAccount user, CancellationToken ct = default) => inner.UpsertUserAsync(user, ct);
+    public virtual Task DeleteUserAsync(string userId, CancellationToken ct = default) => inner.DeleteUserAsync(userId, ct);
+    public virtual Task UpdateUserLastLoginAsync(string userId, DateTimeOffset at, CancellationToken ct = default) => inner.UpdateUserLastLoginAsync(userId, at, ct);
+    public virtual Task EnsureDefaultAdminAsync(string initialPassword, CancellationToken ct = default) => inner.EnsureDefaultAdminAsync(initialPassword, ct);
+    public virtual Task<UserMcpToken?> GetUserMcpTokenByUserIdAsync(string userId, CancellationToken ct = default) => inner.GetUserMcpTokenByUserIdAsync(userId, ct);
+    public virtual Task<UserMcpToken?> GetUserMcpTokenByHashAsync(string tokenHash, CancellationToken ct = default) => inner.GetUserMcpTokenByHashAsync(tokenHash, ct);
+    public virtual Task<HashSet<string>> GetUserIdsWithMcpTokenAsync(CancellationToken ct = default) => inner.GetUserIdsWithMcpTokenAsync(ct);
+    public virtual Task<UserMcpToken> UpsertUserMcpTokenAsync(UserMcpToken token, CancellationToken ct = default) => inner.UpsertUserMcpTokenAsync(token, ct);
+    public virtual Task DeleteUserMcpTokenByUserIdAsync(string userId, CancellationToken ct = default) => inner.DeleteUserMcpTokenByUserIdAsync(userId, ct);
+    public virtual Task UpdateUserMcpTokenLastUsedAsync(string tokenId, DateTimeOffset at, CancellationToken ct = default) => inner.UpdateUserMcpTokenLastUsedAsync(tokenId, at, ct);
+}

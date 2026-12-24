@@ -92,38 +92,39 @@ public abstract class DapperEventStore : ISunLogEventStore
             $"SELECT {EventColumns} FROM {EventQuerySource}{f.Where} LIMIT 1", ct, f.Parameters));
     }
 
-    public async Task<PagedResult<LogEvent>> QueryEventsAsync(EventQuery q, CancellationToken ct = default)
+    public async Task<PagedResult<LogEvent>> QueryEventsAsync(EventQuery query, CancellationToken ct = default)
     {
-        var page = Math.Max(1, q.Page);
-        var size = Math.Clamp(q.PageSize, 1, 200);
-        if (q.AllowedProjectIds is { Count: 0 }) return new([], 0, page, size);
+        var page = Math.Max(1, query.Page);
+        var size = Math.Clamp(query.PageSize, 1, 200);
+        if (query.AllowedProjectIds is { Count: 0 }) return new([], 0, page, size);
 
         var f = Filter();
-        f.Projects(q.ProjectId, q.AllowedProjectIds);
-        if (q.MinLevel is { } min) f.Add($"level >= {f.Bind("minLevel", (int)min)}");
-        if (q.ExactLevel is { } level) f.Add($"level = {f.Bind("level", (int)level)}");
-        if (q.EventType is { } type) f.Add($"event_type = {f.Bind("eventType", (int)type)}");
-        f.Equal("service_name", q.ServiceName);
-        f.Equal("environment", q.Environment);
-        f.Equal("user_id", q.UserId);
-        f.Equal("release_version", q.Release);
-        f.Equal("stack_hash", q.StackHash);
-        f.Equal("trace_id", q.TraceId);
-        if (q.MinDurationMs is { } minDur && minDur > 0)
+        f.Projects(query.ProjectId, query.AllowedProjectIds);
+        if (query.MinLevel is { } min) f.Add($"level >= {f.Bind("minLevel", (int)min)}");
+        if (query.ExactLevel is { } level) f.Add($"level = {f.Bind("level", (int)level)}");
+        if (query.EventType is { } type) f.Add($"event_type = {f.Bind("eventType", (int)type)}");
+        f.Equal("service_name", query.ServiceName);
+        f.Equal("environment", query.Environment);
+        f.Equal("user_id", query.UserId);
+        f.Equal("release_version", query.Release);
+        f.Equal("stack_hash", query.StackHash);
+        f.Equal("trace_id", query.TraceId);
+        if (query.MinDurationMs is { } minDur && minDur > 0)
             f.Add($"duration_ms >= {f.Bind("minDur", minDur)}");
-        if (q.FromUtc is { } from) f.Add($"timestamp_ms >= {f.Bind("startMs", from.ToUnixTimeMilliseconds())}");
-        if (q.ToUtc is { } to) f.Add($"timestamp_ms <= {f.Bind("endMs", to.ToUnixTimeMilliseconds())}");
-        if (q.CursorTimestampMs is { } cMs && !string.IsNullOrWhiteSpace(q.CursorEventId))
+        if (query.FromUtc is { } from) f.Add($"timestamp_ms >= {f.Bind("startMs", from.ToUnixTimeMilliseconds())}");
+        if (query.ToUtc is { } to) f.Add($"timestamp_ms <= {f.Bind("endMs", to.ToUnixTimeMilliseconds())}");
+        if (query.CursorTimestampMs is { } cMs && !string.IsNullOrWhiteSpace(query.CursorEventId))
         {
             var pMs = f.Bind("cursorMs", cMs);
-            var pId = f.Bind("cursorId", q.CursorEventId);
+            var pId = f.Bind("cursorId", query.CursorEventId);
             f.Add($"(timestamp_ms < {pMs} OR (timestamp_ms = {pMs} AND id < {pId}))");
             page = 1;
         }
-        if (!string.IsNullOrWhiteSpace(q.Search)) AddSearch(f, q.Search.Trim());
+        if (!string.IsNullOrWhiteSpace(query.Search))
+            AppendSearchFilter(ProviderName, f, query.Search.Trim());
 
         await using var db = await OpenAsync(ct);
-        return await ReadPageAsync<LogEvent>(db, EventColumns, EventQuerySource, f, "timestamp_ms DESC, id DESC", page, size, ct, q.IncludeTotalCount);
+        return await ReadPageAsync<LogEvent>(db, EventColumns, EventQuerySource, f, "timestamp_ms DESC, id DESC", page, size, ct, query.IncludeTotalCount);
     }
 
     /// <summary>
@@ -135,8 +136,6 @@ public abstract class DapperEventStore : ISunLogEventStore
         AppendSearchFilter(providerName, f, term.Trim());
         return f.Where;
     }
-
-    private void AddSearch(SqlFilter f, string term) => AppendSearchFilter(ProviderName, f, term);
 
     private static void AppendSearchFilter(string providerName, SqlFilter f, string term)
     {
@@ -241,14 +240,14 @@ public abstract class DapperEventStore : ISunLogEventStore
 
     private const int MaxHistogramBuckets = 720;
 
-    public async Task<List<HistogramBucket>> GetHistogramAsync(HistogramQuery q, CancellationToken ct = default)
+    public async Task<List<HistogramBucket>> GetHistogramAsync(HistogramQuery query, CancellationToken ct = default)
     {
-        if (q.AllowedProjectIds is { Count: 0 }) return [];
-        var from = q.FromUtc.ToUnixTimeMilliseconds();
-        var to = q.ToUtc.ToUnixTimeMilliseconds();
+        if (query.AllowedProjectIds is { Count: 0 }) return [];
+        var from = query.FromUtc.ToUnixTimeMilliseconds();
+        var to = query.ToUtc.ToUnixTimeMilliseconds();
         if (to < from) return [];
 
-        var interval = Math.Max(1, q.BucketMinutes) * 60_000L;
+        var interval = Math.Max(1, query.BucketMinutes) * 60_000L;
         var spanMs = to - from;
         if (spanMs / interval >= MaxHistogramBuckets)
         {
@@ -256,9 +255,9 @@ public abstract class DapperEventStore : ISunLogEventStore
             interval = Math.Max(1L, minMinutes) * 60_000L;
         }
         var f = Filter();
-        f.Projects(q.ProjectId, q.AllowedProjectIds);
-        f.Equal("environment", q.Environment);
-        f.Equal("stack_hash", q.StackHash);
+        f.Projects(query.ProjectId, query.AllowedProjectIds);
+        f.Equal("environment", query.Environment);
+        f.Equal("stack_hash", query.StackHash);
         f.Add($"timestamp_ms >= {f.Bind("startMs", from)}");
         f.Add($"timestamp_ms <= {f.Bind("endMs", to)}");
         var bucket = f.Bind("bucketMs", interval);

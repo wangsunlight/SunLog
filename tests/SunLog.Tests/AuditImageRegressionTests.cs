@@ -321,14 +321,9 @@ public sealed class AuditImageRegressionTests
             // MCP resolve_issue with numeric 99 or invalid string MUST return isError:true and NOT alter status!
             foreach (var badArg in new object[] { new { issueId = issue.Id, status = 99 }, new { issueId = issue.Id, status = "not_a_status" } })
             {
-                var mcpBody = await (await http.PostAsJsonAsync("/mcp", new
-                {
-                    jsonrpc = "2.0",
-                    id = 10,
-                    method = "tools/call",
-                    @params = new { name = "resolve_issue", arguments = badArg }
-                })).Content.ReadAsStringAsync();
-                Assert.Contains("\"isError\":true", mcpBody);
+                using var mcpDoc = await TestHarness.CallMcpAsync(http, "tools/call",
+                    new { name = "resolve_issue", arguments = badArg }, id: 10);
+                Assert.True(mcpDoc.RootElement.GetProperty("result").GetProperty("isError").GetBoolean(), mcpDoc.RootElement.GetRawText());
             }
 
             var stillFixed = Assert.Single((await http.GetFromJsonAsync<PagedResult<IssueStack>>($"/api/issues?projectId={proj.Id}&serviceName=ver-svc", SunLogJson.Default))!.Items);
@@ -376,16 +371,8 @@ public sealed class AuditImageRegressionTests
             var exportedEvents = await exportResp.Content.ReadFromJsonAsync<List<LogEvent>>(SunLogJson.Default);
             Assert.Equal(251, exportedEvents!.Count);
 
-            var traceMcpResp = await http.PostAsJsonAsync("/mcp", new
-            {
-                jsonrpc = "2.0",
-                id = 11,
-                method = "tools/call",
-                @params = new { name = "get_trace_timeline", arguments = new { traceId = "tr_full_115_check", projectId = bulkProj.Id } }
-            });
-            using var traceMcpDoc = JsonDocument.Parse(await traceMcpResp.Content.ReadAsStringAsync());
-            var traceText = traceMcpDoc.RootElement.GetProperty("result").GetProperty("content")[0].GetProperty("text").GetString()!;
-            using var traceData = JsonDocument.Parse(traceText);
+            using var traceData = await TestHarness.CallMcpToolJsonAsync(http, "get_trace_timeline",
+                new { traceId = "tr_full_115_check", projectId = bulkProj.Id });
             Assert.Equal(115, traceData.RootElement.GetProperty("total").GetInt64());
             Assert.Equal(115, traceData.RootElement.GetProperty("returned").GetInt32());
             Assert.Equal(115, traceData.RootElement.GetProperty("timeline").GetArrayLength());
@@ -455,7 +442,8 @@ public sealed class AuditImageRegressionTests
 
     private sealed class ThrowingObject
     {
-        public string Broken => throw new InvalidOperationException("Property getter failure");
+        private readonly string _failureMessage = "Property getter failure";
+        public string Broken => throw new InvalidOperationException(_failureMessage);
         public override string ToString() => throw new InvalidOperationException("ToString failure");
     }
 

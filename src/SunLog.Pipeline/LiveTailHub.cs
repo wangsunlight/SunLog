@@ -9,18 +9,10 @@ namespace SunLog.Pipeline;
 /// </summary>
 public sealed class LiveTailHub
 {
-    private sealed record SubscriberEntry(Channel<LogEvent> Channel, Func<LogEvent, bool>? Filter);
-
-    private readonly ConcurrentDictionary<Guid, SubscriberEntry> _subscribers = new();
+    private readonly ConcurrentDictionary<Guid, LiveTailSubscriberEntry> _subscribers = new();
     private readonly object _subscribeGate = new();
 
     public int ActiveSubscribers => _subscribers.Count;
-
-    public ChannelReader<LogEvent> Subscribe(out Guid subscriberId, Func<LogEvent, bool>? filter = null)
-    {
-        TrySubscribe(int.MaxValue, filter, out subscriberId, out var reader);
-        return reader!;
-    }
 
     /// <summary>
     /// Atomically enforces <paramref name="maxSubscribers"/> and registers a pre-filtered per-subscriber channel
@@ -48,7 +40,7 @@ public sealed class LiveTailHub
                 SingleReader = true,
                 SingleWriter = false
             });
-            _subscribers[subscriberId] = new SubscriberEntry(channel, filter);
+            _subscribers[subscriberId] = new LiveTailSubscriberEntry(channel, filter);
             reader = channel.Reader;
             return true;
         }
@@ -79,7 +71,7 @@ public sealed class LiveTailHub
                     {
                         if (!filter(ev)) continue;
                     }
-                    catch
+                    catch (Exception)
                     {
                         continue;
                     }

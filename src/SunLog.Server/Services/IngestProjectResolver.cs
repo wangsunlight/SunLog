@@ -11,9 +11,8 @@ namespace SunLog.Server.Services;
 public sealed class IngestProjectResolver(ISunLogMetadataStore meta)
 {
     private static readonly TimeSpan CacheTtl = TimeSpan.FromSeconds(10);
-    private sealed record CacheEntry(ProjectInfo Project, DateTimeOffset ExpiresAtUtc);
 
-    private readonly ConcurrentDictionary<string, CacheEntry> _apiKeyCache = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, ProjectCacheEntry> _apiKeyCache = new(StringComparer.Ordinal);
 
     public void InvalidateCache() => _apiKeyCache.Clear();
 
@@ -41,7 +40,7 @@ public sealed class IngestProjectResolver(ISunLogMetadataStore meta)
         if (project is not null)
         {
             if (_apiKeyCache.Count > 512) _apiKeyCache.Clear();
-            _apiKeyCache[apiKey] = new CacheEntry(project, now + CacheTtl);
+            _apiKeyCache[apiKey] = new ProjectCacheEntry(project, now + CacheTtl);
         }
         return project;
     }

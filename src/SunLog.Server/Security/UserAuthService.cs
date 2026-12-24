@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using SunLog.Core.Models;
@@ -19,12 +20,10 @@ public sealed class UserAuthService
     public const string McpTokenPrefix = "sl_mcp_";
     private const string SigningSecretSettingKey = "security.token_signing_secret";
 
-    private sealed record DefaultPwdCache(string PasswordHash, bool IsDefault);
-
     private readonly bool _disableAuth;
     private readonly string? _configuredSecret;
     private byte[] _signingKey;
-    private volatile DefaultPwdCache? _defaultAdminPwdCache;
+    private volatile DefaultPasswordCacheEntry? _defaultAdminPwdCache;
 
     public bool IsAuthEnabled => !_disableAuth;
 
@@ -62,7 +61,7 @@ public sealed class UserAuthService
             var canonical = await meta.GetSettingAsync(SigningSecretSettingKey, ct) ?? generated;
             _signingKey = SHA256.HashData(Encoding.UTF8.GetBytes(canonical));
         }
-        catch
+        catch (Exception)
         {
             // Keep process CSPRNG key if metadata store doesn't persist settings
         }
@@ -81,7 +80,7 @@ public sealed class UserAuthService
     {
         if (string.IsNullOrWhiteSpace(token)) return (null, null, null);
         var parts = token.Split('.');
-        if (parts.Length != 5 || parts[0] != "v2" || !long.TryParse(parts[2], out var exp))
+        if (parts.Length != 5 || parts[0] != "v2" || !long.TryParse(parts[2], NumberStyles.Integer, CultureInfo.InvariantCulture, out var exp))
             return (null, null, null);
 
         if (DateTimeOffset.UtcNow.ToUnixTimeSeconds() > exp)
@@ -109,7 +108,7 @@ public sealed class UserAuthService
             return cached.IsDefault;
 
         var isDefault = PasswordHasher.Verify("admin123", user.PasswordHash);
-        _defaultAdminPwdCache = new DefaultPwdCache(user.PasswordHash, isDefault);
+        _defaultAdminPwdCache = new DefaultPasswordCacheEntry(user.PasswordHash, isDefault);
         return isDefault;
     }
 
@@ -178,7 +177,8 @@ public sealed class UserAuthService
             var now = DateTimeOffset.UtcNow;
             if (record.LastUsedAt is null || (now - record.LastUsedAt.Value) >= TimeSpan.FromMinutes(1))
             {
-                try { await meta.UpdateUserMcpTokenLastUsedAsync(record.Id, now, ct); } catch { }
+                try { await meta.UpdateUserMcpTokenLastUsedAsync(record.Id, now, ct); }
+                catch (Exception) { }
             }
 
             return owner;

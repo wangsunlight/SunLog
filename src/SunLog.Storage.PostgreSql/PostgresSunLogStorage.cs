@@ -18,7 +18,8 @@ public sealed class PostgresSunLogStorage : DapperRelationalStore
 
     public PostgresSunLogStorage(string connectionString) : base("postgres")
     {
-        _connectionString = connectionString ?? throw new ArgumentNullException(nameof(connectionString));
+        ArgumentNullException.ThrowIfNull(connectionString);
+        _connectionString = connectionString;
         var csb = new NpgsqlConnectionStringBuilder(_connectionString);
         _targetFingerprint = StorageHelpers.ComputeTargetFingerprint("postgres", $"{csb.Host}:{csb.Port}/{csb.Database}");
     }

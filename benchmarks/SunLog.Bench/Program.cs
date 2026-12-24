@@ -1,9 +1,10 @@
 using System.Diagnostics;
+using System.Globalization;
 using SunLog.Core.Models;
 using SunLog.Core.Stacking;
 using SunLog.Storage.Sqlite;
 
-var totalEvents = args.Length > 0 && int.TryParse(args[0], out var n) ? Math.Clamp(n, 1000, 100_000) : 10_000;
+var totalEvents = args.Length > 0 && int.TryParse(args[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out var n) ? Math.Clamp(n, 1000, 100_000) : 10_000;
 const int batchSize = 500;
 var tempDb = Path.Combine(Path.GetTempPath(), $"sunlog-bench-{Guid.NewGuid():N}.db");
 
@@ -101,7 +102,7 @@ try
 }
 finally
 {
-    try { File.Delete(tempDb); } catch { }
-    try { File.Delete(tempDb + "-wal"); } catch { }
-    try { File.Delete(tempDb + "-shm"); } catch { }
+    try { File.Delete(tempDb); } catch (IOException) { }
+    try { File.Delete(tempDb + "-wal"); } catch (IOException) { }
+    try { File.Delete(tempDb + "-shm"); } catch (IOException) { }
 }

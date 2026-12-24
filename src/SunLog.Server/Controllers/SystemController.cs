@@ -56,7 +56,7 @@ public sealed class SystemController(
         var (metaHealthy, eventHealthy) = await ProbeStorageHealthAsync(ct);
 
         var publicBaseUrl = await alertEngine.ResolvePublicBaseUrlAsync(ct);
-        var topology = StorageFactory.DescribeTopology(meta, events);
+        var topology = StorageFactory.DescribeTopology(meta);
         return Ok(new
         {
             topology,

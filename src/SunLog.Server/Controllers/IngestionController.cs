@@ -24,7 +24,7 @@ public sealed class IngestionController(
     [HttpPost("/api/v1/ingest")]
     public Task<IActionResult> IngestNative(CancellationToken ct)
         => IngestCoreAsync(
-            ProtocolDecoders.DecodeNativePayloadTolerant,
+            NativeLogDecoder.DecodeTolerant,
             "无效的 SunLog 日志载荷格式",
             onQuotaExhausted: (proj, accepted, received, rejected, quotaRejected) =>
                 StatusCode(StatusCodes.Status429TooManyRequests, new
@@ -54,7 +54,7 @@ public sealed class IngestionController(
         }
 
         return IngestCoreAsync(
-            ProtocolDecoders.DecodeOtlpLogsJsonTolerant,
+            OtlpLogDecoder.DecodeTolerant,
             "无效的 OTLP JSON 日志载荷",
             onQuotaExhausted: (proj, _, _, rejected, quotaRejected) =>
                 StatusCode(StatusCodes.Status429TooManyRequests, new
@@ -78,7 +78,7 @@ public sealed class IngestionController(
     [HttpPost("/api/events/raw")]
     public Task<IActionResult> IngestClefRaw(CancellationToken ct)
         => IngestCoreAsync(
-            ProtocolDecoders.DecodeClefLinesTolerant,
+            ClefLogDecoder.DecodeTolerant,
             "无效的 CLEF 日志行格式",
             onQuotaExhausted: (proj, _, _, _, quotaRejected) =>
                 StatusCode(StatusCodes.Status429TooManyRequests, new
@@ -113,7 +113,7 @@ public sealed class IngestionController(
 
         try
         {
-            var body = await ProtocolDecoders.ReadRequestBodyTextAsync(Request, securityOptions.MaxIngestPayloadBytes, ct);
+            var body = await RequestBodyReader.ReadTextAsync(Request, securityOptions.MaxIngestPayloadBytes, ct);
             var (events, rejected) = decode(body, project.Id);
             var (accepted, quotaRejected) = pipeline.EnqueueBatchWithQuota(events, project.DailyEventQuota);
             var received = events.Count + rejected;

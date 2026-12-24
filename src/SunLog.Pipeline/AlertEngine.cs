@@ -1,7 +1,6 @@
 using System.Collections.Concurrent;
 using System.Globalization;
-using System.Security.Cryptography;
-using System.Text;
+using System.Net.Http.Headers;
 using System.Text.Json;
 using Microsoft.Extensions.Logging;
 using SunLog.Core.Models;
@@ -11,26 +10,16 @@ using SunLog.Core.Storage;
 
 namespace SunLog.Pipeline;
 
-public sealed record AlertDispatchResult(bool Success, int StatusCode, string Message);
-
 /// <summary>
 /// Intelligent alert engine supporting FirstSeen and sliding-window SpikeRate triggers
 /// with atomic in-memory + persistent cooldown deduplication, bounded memory pruning, SSRF protection,
 /// and native Feishu / DingTalk / WeCom / Slack / Webhook formatters.
 /// </summary>
-public sealed class AlertEngine : IDisposable
+public sealed partial class AlertEngine : IDisposable
 {
     public const string PublicBaseUrlSettingKey = "system.public_base_url";
     private const int MaxTrackedKeys = 10_000;
     private static readonly TimeSpan RulesCacheTtl = TimeSpan.FromSeconds(5);
-
-    private sealed class SpikeWindowBucket
-    {
-        public readonly List<DateTimeOffset> Timestamps = [];
-        public DateTimeOffset LastUpdatedUtc;
-    }
-
-    private sealed record CachedRules(List<AlertRule> Rules, DateTimeOffset ExpiresAtUtc);
 
     private readonly ISunLogMetadataStore _metadataStore;
     private readonly HttpClient _httpClient;
@@ -39,7 +28,7 @@ public sealed class AlertEngine : IDisposable
     private readonly string? _configuredPublicBaseUrl;
     private volatile string? _runtimePublicBaseUrl;
     private volatile bool _runtimePublicBaseUrlLoaded;
-    private volatile CachedRules? _rulesCache;
+    private volatile CachedAlertRules? _rulesCache;
     private readonly ConcurrentDictionary<string, SpikeWindowBucket> _spikeWindows = new();
     private readonly ConcurrentDictionary<string, DateTimeOffset> _cooldownMemory = new();
     private readonly ConcurrentDictionary<string, DateTimeOffset?> _persistedScopeCooldowns = new();
@@ -64,7 +53,8 @@ public sealed class AlertEngine : IDisposable
 
     public void Dispose()
     {
-        try { _shutdownCts.Cancel(); } catch { }
+        try { _shutdownCts.Cancel(); }
+        catch (ObjectDisposedException) { }
         _shutdownCts.Dispose();
         _dispatchGate.Dispose();
     }
@@ -86,7 +76,7 @@ public sealed class AlertEngine : IDisposable
                 var stored = await _metadataStore.GetSettingAsync(PublicBaseUrlSettingKey, ct);
                 _runtimePublicBaseUrl = NormalizePublicBaseUrl(stored);
             }
-            catch
+            catch (Exception)
             {
                 // Ignore read failure and fall back to configured value
             }
@@ -110,30 +100,6 @@ public sealed class AlertEngine : IDisposable
         return trimmed;
     }
 
-    public static (string Timestamp, string Sign) ComputeFeishuSignature(string secret, DateTimeOffset nowUtc)
-    {
-        var ts = nowUtc.ToUnixTimeSeconds().ToString(CultureInfo.InvariantCulture);
-        var keyBytes = Encoding.UTF8.GetBytes($"{ts}\n{secret}");
-        using var hmac = new HMACSHA256(keyBytes);
-        var sig = Convert.ToBase64String(hmac.ComputeHash([]));
-        return (ts, sig);
-    }
-
-    public static (string TimestampMs, string Sign) ComputeDingTalkSignature(string secret, DateTimeOffset nowUtc)
-    {
-        var ts = nowUtc.ToUnixTimeMilliseconds().ToString(CultureInfo.InvariantCulture);
-        var stringToSign = $"{ts}\n{secret}";
-        using var hmac = new HMACSHA256(Encoding.UTF8.GetBytes(secret));
-        var sig = Convert.ToBase64String(hmac.ComputeHash(Encoding.UTF8.GetBytes(stringToSign)));
-        return (ts, sig);
-    }
-
-    public static string ComputeGenericWebhookSignature(string secret, byte[] bodyBytes)
-    {
-        using var hmac = new HMACSHA256(Encoding.UTF8.GetBytes(secret));
-        return "sha256=" + Convert.ToHexStringLower(hmac.ComputeHash(bodyBytes));
-    }
-
     public async Task EvaluateAsync(IReadOnlyList<StackUpsertResult> upserts, CancellationToken ct = default)
     {
         if (upserts.Count == 0) return;
@@ -150,11 +116,11 @@ public sealed class AlertEngine : IDisposable
             try
             {
                 rules = await _metadataStore.GetAlertRulesAsync(null, ct);
-                _rulesCache = new CachedRules(rules, now + RulesCacheTtl);
+                _rulesCache = new CachedAlertRules(rules, now + RulesCacheTtl);
             }
             catch (Exception ex)
             {
-                _logger.LogWarning(ex, "Failed to load alert rules");
+                LogFailedToLoadAlertRules(_logger, ex);
                 return;
             }
         }
@@ -261,10 +227,13 @@ public sealed class AlertEngine : IDisposable
         try
         {
             var raw = await _metadataStore.GetSettingAsync($"alert_cd:{scopeKey}", ct);
-            if (!string.IsNullOrWhiteSpace(raw) && DateTimeOffset.TryParse(raw, out var parsed))
+            if (!string.IsNullOrWhiteSpace(raw)
+                && DateTimeOffset.TryParse(raw, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var parsed))
+            {
                 loaded = parsed.ToUniversalTime();
+            }
         }
-        catch
+        catch (Exception)
         {
             // Fall through safely
         }
@@ -283,7 +252,7 @@ public sealed class AlertEngine : IDisposable
         }
         catch (Exception ex)
         {
-            _logger.LogDebug(ex, "Failed to persist per-issue spike cooldown for {ScopeKey}", scopeKey);
+            LogFailedToPersistSpikeCooldown(_logger, ex, scopeKey);
         }
     }
 
@@ -318,7 +287,7 @@ public sealed class AlertEngine : IDisposable
         var prefix = $"{ruleId}:";
         RemoveKeysByPredicate(k => k.StartsWith(prefix, StringComparison.OrdinalIgnoreCase));
         try { await _metadataStore.DeleteSettingsByPrefixAsync($"alert_cd:{prefix}", ct); }
-        catch (Exception ex) { _logger.LogDebug(ex, "Failed to purge persisted cooldowns for rule {RuleId}", ruleId); }
+        catch (Exception ex) { LogFailedToPurgePersistedCooldowns(_logger, ex, ruleId); }
     }
 
     public void InvalidateProjectCooldowns(string projectId)
@@ -454,7 +423,7 @@ public sealed class AlertEngine : IDisposable
         }
         catch (Exception ex)
         {
-            _logger.LogWarning(ex, "Alert webhook dispatch failed for rule {RuleId}", rule.Id);
+            LogAlertWebhookDispatchFailed(_logger, ex, rule.Id);
             result = new AlertDispatchResult(false, 0, ex.Message);
         }
         finally
@@ -475,7 +444,7 @@ public sealed class AlertEngine : IDisposable
             }
             catch (Exception ex)
             {
-                _logger.LogDebug(ex, "Failed to persist alert trigger metadata for rule {RuleId}", rule.Id);
+                LogFailedToPersistAlertTriggerMetadata(_logger, ex, rule.Id);
             }
         }
         else
@@ -514,7 +483,7 @@ public sealed class AlertEngine : IDisposable
         }
         catch (Exception ex)
         {
-            _logger.LogDebug(ex, "Failed to persist alert delivery history for rule {RuleId}", rule.Id);
+            LogFailedToPersistAlertDeliveryHistory(_logger, ex, rule.Id);
         }
     }
 
@@ -538,104 +507,9 @@ public sealed class AlertEngine : IDisposable
                 : $"{baseUrl}/?tab=issues&projectId={Uri.EscapeDataString(stack.ProjectId)}&issueId={Uri.EscapeDataString(stack.Id)}";
         }
 
-        var nowUtc = DateTimeOffset.UtcNow;
         var channel = rule.ChannelType.ToLowerInvariant();
         var secret = string.IsNullOrWhiteSpace(rule.WebhookSecret) ? null : rule.WebhookSecret.Trim();
-        var targetUrl = rule.WebhookUrl.Trim();
-
-        var text = $"[SunLog 告警] {rule.Name}\n原因: {reason}\n服务: {stack.ServiceName} ({stack.Environment})\n异常: {stack.Title}\n定位: {stack.Culprit}\n累计次数: {stack.TotalOccurrences}";
-        if (issueUrl is not null)
-            text += $"\n查看详情: {issueUrl}";
-
-        object payload;
-        if (channel == "feishu")
-        {
-            if (secret is not null)
-            {
-                var (ts, sign) = ComputeFeishuSignature(secret, nowUtc);
-                payload = new
-                {
-                    timestamp = ts,
-                    sign,
-                    msg_type = "text",
-                    content = new { text }
-                };
-            }
-            else
-            {
-                payload = new
-                {
-                    msg_type = "text",
-                    content = new { text }
-                };
-            }
-        }
-        else if (channel == "dingtalk")
-        {
-            if (secret is not null)
-            {
-                var (ts, sign) = ComputeDingTalkSignature(secret, nowUtc);
-                var sep = targetUrl.Contains('?') ? "&" : "?";
-                targetUrl = $"{targetUrl}{sep}timestamp={ts}&sign={Uri.EscapeDataString(sign)}";
-            }
-
-            var md = $"### [SunLog 告警] {rule.Name}\n- **触发原因**: {reason}\n- **服务环境**: `{stack.ServiceName}` / `{stack.Environment}`\n- **异常标题**: {stack.Title}\n- **定位函数**: `{stack.Culprit}`\n- **累计发生**: {stack.TotalOccurrences} 次";
-            if (issueUrl is not null)
-                md += $"\n- **异常详情**: [点击前往控制台查看]({issueUrl})";
-
-            payload = new
-            {
-                msgtype = "markdown",
-                markdown = new
-                {
-                    title = $"[SunLog] {stack.Title}",
-                    text = md
-                }
-            };
-        }
-        else if (channel == "wecom")
-        {
-            var md = $"### [SunLog 告警] {rule.Name}\n> 原因：{reason}\n> 服务：`{stack.ServiceName}` ({stack.Environment})\n> 异常：{stack.Title}\n> 定位：`{stack.Culprit}`";
-            if (issueUrl is not null)
-                md += $"\n> 链接：[点击查看异常详情]({issueUrl})";
-
-            payload = new
-            {
-                msgtype = "markdown",
-                markdown = new { content = md }
-            };
-        }
-        else if (channel == "slack")
-        {
-            var slackText = issueUrl is not null
-                ? $"[SunLog 告警] {rule.Name}\n原因: {reason}\n服务: {stack.ServiceName} ({stack.Environment})\n异常: {stack.Title}\n定位: {stack.Culprit}\n累计次数: {stack.TotalOccurrences}\n<{issueUrl}|查看异常详情>"
-                : text;
-            payload = new { text = slackText };
-        }
-        else
-        {
-            payload = new
-            {
-                source = "SunLog",
-                rule = rule.Name,
-                trigger = rule.TriggerType.ToString(),
-                reason,
-                issueUrl,
-                issue = new
-                {
-                    stack.Id,
-                    stack.ProjectId,
-                    stack.Title,
-                    stack.ExceptionType,
-                    stack.Culprit,
-                    stack.ServiceName,
-                    stack.Environment,
-                    stack.Level,
-                    stack.TotalOccurrences,
-                    stack.LastSeenAt
-                }
-            };
-        }
+        var (targetUrl, payload) = AlertPayloadFormatter.BuildRequest(rule, stack, reason, issueUrl, DateTimeOffset.UtcNow);
 
         try
         {
@@ -644,12 +518,12 @@ public sealed class AlertEngine : IDisposable
             {
                 Content = new ByteArrayContent(bodyBytes)
             };
-            req.Content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/json")
+            req.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json")
             {
                 CharSet = "utf-8"
             };
             if (channel == "webhook" && secret is not null)
-                req.Headers.TryAddWithoutValidation("X-SunLog-Signature", ComputeGenericWebhookSignature(secret, bodyBytes));
+                req.Headers.TryAddWithoutValidation("X-SunLog-Signature", AlertPayloadFormatter.ComputeGenericWebhookSignature(secret, bodyBytes));
 
             using var resp = await _httpClient.SendAsync(req, ct);
             var ok = resp.IsSuccessStatusCode;
@@ -657,13 +531,37 @@ public sealed class AlertEngine : IDisposable
         }
         catch (InvalidOperationException ex)
         {
-            _logger.LogWarning(ex, "Alert webhook blocked by SSRF guard for rule {RuleId}", rule.Id);
+            LogAlertWebhookBlockedBySsrfGuard(_logger, ex, rule.Id);
             return new AlertDispatchResult(false, 0, ex.Message);
         }
         catch (Exception ex)
         {
-            _logger.LogWarning(ex, "Alert webhook request failed for rule {RuleId}", rule.Id);
+            LogAlertWebhookRequestFailed(_logger, ex, rule.Id);
             return new AlertDispatchResult(false, 0, "告警目标连接超时或不可达，请检查 Webhook 地址与网络策略");
         }
     }
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Failed to load alert rules")]
+    private static partial void LogFailedToLoadAlertRules(ILogger logger, Exception ex);
+
+    [LoggerMessage(Level = LogLevel.Debug, Message = "Failed to persist per-issue spike cooldown for {ScopeKey}")]
+    private static partial void LogFailedToPersistSpikeCooldown(ILogger logger, Exception ex, string scopeKey);
+
+    [LoggerMessage(Level = LogLevel.Debug, Message = "Failed to purge persisted cooldowns for rule {RuleId}")]
+    private static partial void LogFailedToPurgePersistedCooldowns(ILogger logger, Exception ex, string ruleId);
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Alert webhook dispatch failed for rule {RuleId}")]
+    private static partial void LogAlertWebhookDispatchFailed(ILogger logger, Exception ex, string ruleId);
+
+    [LoggerMessage(Level = LogLevel.Debug, Message = "Failed to persist alert trigger metadata for rule {RuleId}")]
+    private static partial void LogFailedToPersistAlertTriggerMetadata(ILogger logger, Exception ex, string ruleId);
+
+    [LoggerMessage(Level = LogLevel.Debug, Message = "Failed to persist alert delivery history for rule {RuleId}")]
+    private static partial void LogFailedToPersistAlertDeliveryHistory(ILogger logger, Exception ex, string ruleId);
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Alert webhook blocked by SSRF guard for rule {RuleId}")]
+    private static partial void LogAlertWebhookBlockedBySsrfGuard(ILogger logger, Exception ex, string ruleId);
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Alert webhook request failed for rule {RuleId}")]
+    private static partial void LogAlertWebhookRequestFailed(ILogger logger, Exception ex, string ruleId);
 }

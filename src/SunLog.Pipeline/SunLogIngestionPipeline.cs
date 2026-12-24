@@ -14,7 +14,7 @@ namespace SunLog.Pipeline;
 /// + Disk WAL (full event &amp; stack recovery) + Micro-Batching + Smart Stacking
 /// + Live Tail Broadcast + Atomic Cooldown Alerting + Per-Project Retention Purge.
 /// </summary>
-public sealed class SunLogIngestionPipeline : BackgroundService
+public sealed partial class SunLogIngestionPipeline : BackgroundService
 {
     private const int RecentDedupCapacity = 50_000;
     private const int MaxPartialWalRetries = 3;
@@ -39,14 +39,8 @@ public sealed class SunLogIngestionPipeline : BackgroundService
     // Tracks deleted projects so buffered/queued/WAL events are discarded instead of resurrecting zombie data
     private readonly ConcurrentDictionary<string, byte> _deletedProjects = new(StringComparer.OrdinalIgnoreCase);
     // Tracks repeated partial-failure retries per WAL segment to quarantine permanent poison rows without infinite replay
-    private sealed class DailyCounter
-    {
-        public int DayKey;
-        public long Count;
-    }
-
     private readonly ConcurrentDictionary<string, int> _walPartialRetryCounts = new(StringComparer.OrdinalIgnoreCase);
-    private readonly ConcurrentDictionary<string, DailyCounter> _dailyQuotaCounters = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, DailyEventCounter> _dailyQuotaCounters = new(StringComparer.OrdinalIgnoreCase);
     private readonly SemaphoreSlim _scopeLock = new(1, 1);
     private string? _storageScopeTag;
 
@@ -121,7 +115,7 @@ public sealed class SunLogIngestionPipeline : BackgroundService
     private bool TryRecordProjectDailyQuota(string projectId, long dailyQuota)
     {
         if (string.IsNullOrWhiteSpace(projectId)) return true;
-        var counter = _dailyQuotaCounters.GetOrAdd(projectId.Trim(), _ => new DailyCounter { DayKey = CurrentUtcDayKey() });
+        var counter = _dailyQuotaCounters.GetOrAdd(projectId.Trim(), _ => new DailyEventCounter { DayKey = CurrentUtcDayKey() });
         var today = CurrentUtcDayKey();
         lock (counter)
         {
@@ -232,13 +226,13 @@ public sealed class SunLogIngestionPipeline : BackgroundService
             // Include the event store's non-secret target fingerprint so distinct databases of the SAME provider
             // sharing one metadata store and WAL directory never replay or delete each other's WAL segments.
             var composite = $"{metaScope}:{_metadataStore.ProviderName}:{_eventStore.TargetFingerprint}";
-            var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(composite))).ToLowerInvariant();
+            var hash = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(composite)));
             _storageScopeTag = hash[..12];
             return _storageScopeTag;
         }
         catch (Exception ex)
         {
-            _logger.LogDebug(ex, "Unable to resolve WAL storage scope tag yet");
+            LogUnableToResolveWalScopeTag(_logger, ex);
             return null;
         }
         finally
@@ -269,8 +263,12 @@ public sealed class SunLogIngestionPipeline : BackgroundService
                 if (!hasFailures)
                 {
                     _walPartialRetryCounts.TryRemove(path, out _);
-                    _wal.CommitSegment(path);
-                    _logger.LogInformation("Replayed {Count}/{Total} events (with issue stacks) from WAL segment {Path}", committed, events.Count, Path.GetFileName(path));
+                    DiskWalBuffer.CommitSegment(path);
+                    if (_logger.IsEnabled(LogLevel.Information))
+                    {
+                        var fileName = Path.GetFileName(path);
+                        LogWalSegmentReplayed(_logger, committed, events.Count, fileName);
+                    }
                 }
                 else if (failedEventCount < prepared.Count)
                 {
@@ -282,25 +280,35 @@ public sealed class SunLogIngestionPipeline : BackgroundService
                         _walPartialRetryCounts.TryRemove(path, out _);
                         var quarantined = Math.Max(1, failedEventCount);
                         Interlocked.Add(ref _totalPoisonQuarantined, quarantined);
-                        _wal.CommitSegment(path);
-                        _logger.LogError(
-                            "Quarantined {Failed} unrecoverable poison event/stack failure(s) in WAL segment {Path} after {Attempts} partial retries",
-                            quarantined, Path.GetFileName(path), attempts);
+                        DiskWalBuffer.CommitSegment(path);
+                        if (_logger.IsEnabled(LogLevel.Error))
+                        {
+                            var fileName = Path.GetFileName(path);
+                            LogWalPoisonQuarantined(_logger, quarantined, fileName, attempts);
+                        }
                     }
                     else
                     {
-                        _logger.LogWarning("Partial replay ({Count}/{Total}, retry {Attempt}/{Max}) for WAL segment {Path}; retaining segment", committed, events.Count, attempts, MaxPartialWalRetries, Path.GetFileName(path));
+                        if (_logger.IsEnabled(LogLevel.Warning))
+                        {
+                            var fileName = Path.GetFileName(path);
+                            LogWalPartialReplayWithAttempts(_logger, committed, events.Count, attempts, MaxPartialWalRetries, fileName);
+                        }
                     }
                 }
                 else
                 {
-                    _logger.LogWarning("Partial replay ({Count}/{Total}) for WAL segment {Path}; retaining segment for retry", committed, events.Count, Path.GetFileName(path));
+                    if (_logger.IsEnabled(LogLevel.Warning))
+                    {
+                        var fileName = Path.GetFileName(path);
+                        LogWalPartialReplay(_logger, committed, events.Count, fileName);
+                    }
                 }
             }
             catch (Exception ex)
             {
                 // Full storage outage: never count toward poison quarantine; retain WAL indefinitely until DB recovers
-                _logger.LogWarning(ex, "Failed to replay WAL segment {Path}; keeping segment for retry", path);
+                LogWalReplayFailed(_logger, ex, path);
             }
             finally
             {
@@ -329,7 +337,7 @@ public sealed class SunLogIngestionPipeline : BackgroundService
                 await _metadataStore.PurgeStackEventsOlderThanAsync(cutoff, project.Id, ct);
                 totalDeleted += deleted;
                 if (deleted > 0)
-                    _logger.LogInformation("Purged {Deleted} expired events for project {ProjectId} (retention={Days}d)", deleted, project.Id, days);
+                    LogRetentionPurged(_logger, deleted, project.Id, days);
             }
 
             await _metadataStore.PurgeAlertDeliveriesOlderThanAsync(now.AddDays(-30), ct);
@@ -337,7 +345,7 @@ public sealed class SunLogIngestionPipeline : BackgroundService
         }
         catch (Exception ex)
         {
-            _logger.LogWarning(ex, "Per-project retention purge encountered an error");
+            LogRetentionPurgeFailed(_logger, ex);
         }
         return totalDeleted;
     }
@@ -383,7 +391,7 @@ public sealed class SunLogIngestionPipeline : BackgroundService
             }
             catch (Exception ex)
             {
-                _logger.LogError(ex, "Error in SunLog ingestion pipeline loop");
+                LogPipelineLoopError(_logger, ex);
                 try { await Task.Delay(400, stoppingToken); }
                 catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
             }
@@ -395,7 +403,7 @@ public sealed class SunLogIngestionPipeline : BackgroundService
         }
         catch (Exception ex)
         {
-            _logger.LogWarning(ex, "Error draining pipeline on shutdown");
+            LogPipelineShutdownDrainError(_logger, ex);
         }
     }
 
@@ -416,7 +424,7 @@ public sealed class SunLogIngestionPipeline : BackgroundService
         {
             // Never silently discard dequeued logs when WAL disk write fails: attempt direct DB write
             // and accurately increment TotalDropped for any event that also fails storage persistence!
-            _logger.LogError(walEx, "Failed to write WAL segment for {Count} events; attempting direct storage commit", prepared.Count);
+            LogWalWriteFailed(_logger, walEx, prepared.Count);
         }
 
         try
@@ -429,17 +437,17 @@ public sealed class SunLogIngestionPipeline : BackgroundService
             {
                 if (!hasFailures)
                 {
-                    _wal.CommitSegment(walPath);
+                    DiskWalBuffer.CommitSegment(walPath);
                 }
                 else
                 {
-                    _logger.LogWarning("Batch commit had recoverable partial/stack failures; retained WAL segment {Path} for recovery", walPath);
+                    LogBatchPartialWalRetained(_logger, walPath);
                 }
             }
             else if (failedEventCount > 0)
             {
                 Interlocked.Add(ref _totalDropped, failedEventCount);
-                _logger.LogError("Dropped {Count} events because both WAL write and storage persistence failed", failedEventCount);
+                LogEventsDroppedNoWal(_logger, failedEventCount);
             }
         }
         catch (Exception ex)
@@ -447,18 +455,18 @@ public sealed class SunLogIngestionPipeline : BackgroundService
             if (walPath is not null)
             {
                 // Keep WAL segment on disk if storage is temporarily unavailable; ReplayPendingWalAsync recovers it!
-                _logger.LogError(ex, "Batch commit failed; retained WAL segment {Path} for recovery", walPath);
+                LogBatchCommitFailedWalRetained(_logger, ex, walPath);
             }
             else
             {
                 Interlocked.Add(ref _totalDropped, prepared.Count);
-                _logger.LogError(ex, "Batch commit failed and WAL was unavailable; dropped {Count} events", prepared.Count);
+                LogBatchCommitFailedDropped(_logger, ex, prepared.Count);
             }
         }
     }
 
     private (List<LogEvent> Prepared, Dictionary<string, StackOccurrenceUpdate> StackUpdatesByEventId) PrepareEventsFaultTolerantly(
-        IReadOnlyList<LogEvent> rawBatch,
+        List<LogEvent> rawBatch,
         bool skipMemoryDedup)
     {
         var prepared = new List<LogEvent>(rawBatch.Count);
@@ -509,7 +517,7 @@ public sealed class SunLogIngestionPipeline : BackgroundService
             {
                 // Isolate single poison event so healthy events in the same batch are NEVER lost
                 Interlocked.Increment(ref _totalPoisonQuarantined);
-                _logger.LogWarning(ex, "Quarantined malformed event {EventId} without dropping batch", raw?.Id);
+                LogMalformedEventQuarantined(_logger, ex, raw?.Id);
             }
         }
 
@@ -547,7 +555,7 @@ public sealed class SunLogIngestionPipeline : BackgroundService
     }
 
     private async Task<(int NewlyInserted, int FailedEventCount, bool HasRecoverableFailures)> CommitPreparedBatchIdempotentlyAsync(
-        IReadOnlyList<LogEvent> prepared,
+        List<LogEvent> prepared,
         Dictionary<string, StackOccurrenceUpdate> stackUpdatesByEventId,
         CancellationToken ct)
     {
@@ -586,7 +594,7 @@ public sealed class SunLogIngestionPipeline : BackgroundService
         {
             // Fault-isolation fallback: persist healthy events individually, AND retain WAL if ANY event failed
             // so partial transient DB failures never lose data.
-            _logger.LogWarning(batchEx, "Batch write failed for {Count} events; falling back to per-event isolated writes", activePrepared.Count);
+            LogBatchWriteFallback(_logger, batchEx, activePrepared.Count);
             insertedIds = new HashSet<string>(StringComparer.Ordinal);
             Exception? lastSingleEx = null;
 
@@ -615,7 +623,7 @@ public sealed class SunLogIngestionPipeline : BackgroundService
             if (failedEventIds.Count > 0)
             {
                 hasRecoverableFailures = true;
-                _logger.LogWarning(lastSingleEx, "Partial batch write failure ({Failed}/{Total}); retaining WAL segment for recovery", failedEventIds.Count, activePrepared.Count);
+                LogPartialBatchWriteFailure(_logger, lastSingleEx, failedEventIds.Count, activePrepared.Count);
             }
         }
 
@@ -662,7 +670,7 @@ public sealed class SunLogIngestionPipeline : BackgroundService
                     {
                         _pendingStackEventIds[ev.Id] = 0;
                         hasRecoverableFailures = true;
-                        _logger.LogWarning(ex, "Failed to read canonical event {EventId} for stack recovery; retaining WAL", ev.Id);
+                        LogCanonicalEventReadFailed(_logger, ex, ev.Id);
                         continue;
                     }
                 }
@@ -689,7 +697,7 @@ public sealed class SunLogIngestionPipeline : BackgroundService
                         // Do NOT remember dedup key and DO retain WAL so retry / restart WAL replay recovers the missing occurrence!
                         _pendingStackEventIds[ev.Id] = 0;
                         hasRecoverableFailures = true;
-                        _logger.LogWarning(ex, "Failed to upsert issue stack for event {EventId}; marked pending recovery & retaining WAL", ev.Id);
+                        LogStackUpsertFailed(_logger, ex, ev.Id);
                     }
                 }
             }
@@ -721,7 +729,7 @@ public sealed class SunLogIngestionPipeline : BackgroundService
                 foreach (var (ev, _) in batchedStackCandidates)
                     _pendingStackEventIds[ev.Id] = 0;
                 hasRecoverableFailures = true;
-                _logger.LogWarning(ex, "Failed to batch-upsert {Count} issue stack occurrences; retaining WAL for recovery", batchedStackCandidates.Count);
+                LogBatchStackUpsertFailed(_logger, ex, batchedStackCandidates.Count);
             }
         }
 
@@ -754,4 +762,67 @@ public sealed class SunLogIngestionPipeline : BackgroundService
         if (rate <= 0.0) return false;
         return Random.Shared.NextDouble() <= rate;
     }
+
+    [LoggerMessage(Level = LogLevel.Debug, Message = "Unable to resolve WAL storage scope tag yet")]
+    private static partial void LogUnableToResolveWalScopeTag(ILogger logger, Exception ex);
+
+    [LoggerMessage(Level = LogLevel.Information, Message = "Replayed {Count}/{Total} events (with issue stacks) from WAL segment {Path}")]
+    private static partial void LogWalSegmentReplayed(ILogger logger, int count, int total, string path);
+
+    [LoggerMessage(Level = LogLevel.Error, Message = "Quarantined {Failed} unrecoverable poison event/stack failure(s) in WAL segment {Path} after {Attempts} partial retries")]
+    private static partial void LogWalPoisonQuarantined(ILogger logger, int failed, string path, int attempts);
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Partial replay ({Count}/{Total}, retry {Attempt}/{Max}) for WAL segment {Path}; retaining segment")]
+    private static partial void LogWalPartialReplayWithAttempts(ILogger logger, int count, int total, int attempt, int max, string path);
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Partial replay ({Count}/{Total}) for WAL segment {Path}; retaining segment for retry")]
+    private static partial void LogWalPartialReplay(ILogger logger, int count, int total, string path);
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Failed to replay WAL segment {Path}; keeping segment for retry")]
+    private static partial void LogWalReplayFailed(ILogger logger, Exception ex, string path);
+
+    [LoggerMessage(Level = LogLevel.Information, Message = "Purged {Deleted} expired events for project {ProjectId} (retention={Days}d)")]
+    private static partial void LogRetentionPurged(ILogger logger, long deleted, string projectId, int days);
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Per-project retention purge encountered an error")]
+    private static partial void LogRetentionPurgeFailed(ILogger logger, Exception ex);
+
+    [LoggerMessage(Level = LogLevel.Error, Message = "Error in SunLog ingestion pipeline loop")]
+    private static partial void LogPipelineLoopError(ILogger logger, Exception ex);
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Error draining pipeline on shutdown")]
+    private static partial void LogPipelineShutdownDrainError(ILogger logger, Exception ex);
+
+    [LoggerMessage(Level = LogLevel.Error, Message = "Failed to write WAL segment for {Count} events; attempting direct storage commit")]
+    private static partial void LogWalWriteFailed(ILogger logger, Exception ex, int count);
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Batch commit had recoverable partial/stack failures; retained WAL segment {Path} for recovery")]
+    private static partial void LogBatchPartialWalRetained(ILogger logger, string path);
+
+    [LoggerMessage(Level = LogLevel.Error, Message = "Dropped {Count} events because both WAL write and storage persistence failed")]
+    private static partial void LogEventsDroppedNoWal(ILogger logger, int count);
+
+    [LoggerMessage(Level = LogLevel.Error, Message = "Batch commit failed; retained WAL segment {Path} for recovery")]
+    private static partial void LogBatchCommitFailedWalRetained(ILogger logger, Exception ex, string path);
+
+    [LoggerMessage(Level = LogLevel.Error, Message = "Batch commit failed and WAL was unavailable; dropped {Count} events")]
+    private static partial void LogBatchCommitFailedDropped(ILogger logger, Exception ex, int count);
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Quarantined malformed event {EventId} without dropping batch")]
+    private static partial void LogMalformedEventQuarantined(ILogger logger, Exception ex, string? eventId);
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Batch write failed for {Count} events; falling back to per-event isolated writes")]
+    private static partial void LogBatchWriteFallback(ILogger logger, Exception ex, int count);
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Partial batch write failure ({Failed}/{Total}); retaining WAL segment for recovery")]
+    private static partial void LogPartialBatchWriteFailure(ILogger logger, Exception? ex, int failed, int total);
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Failed to read canonical event {EventId} for stack recovery; retaining WAL")]
+    private static partial void LogCanonicalEventReadFailed(ILogger logger, Exception ex, string eventId);
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Failed to upsert issue stack for event {EventId}; marked pending recovery & retaining WAL")]
+    private static partial void LogStackUpsertFailed(ILogger logger, Exception ex, string eventId);
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Failed to batch-upsert {Count} issue stack occurrences; retaining WAL for recovery")]
+    private static partial void LogBatchStackUpsertFailed(ILogger logger, Exception ex, int count);
 }

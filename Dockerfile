@@ -13,7 +13,7 @@ RUN mkdir -p /src/src/SunLog.Server/wwwroot && npm run build
 # =============================================================================
 FROM --platform=$BUILDPLATFORM mcr.microsoft.com/dotnet/sdk:10.0-noble AS dotnet-build
 WORKDIR /src
-COPY Directory.Build.props Directory.Packages.props ./
+COPY Directory.Build.props Directory.Packages.props .editorconfig ./
 COPY src/ src/
 RUN rm -rf ./src/SunLog.Server/wwwroot
 COPY --from=web-build /src/src/SunLog.Server/wwwroot ./src/SunLog.Server/wwwroot

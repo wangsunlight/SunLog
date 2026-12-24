@@ -125,34 +125,19 @@ public sealed class ServerAndSdkE2ETests : IAsyncLifetime
         var firstIssue = issues.Items[0];
 
         // 7. Verify Built-in Streamable HTTP MCP Server (/mcp) without any external AI dependency
-        var mcpListResp = await _http.PostAsJsonAsync("/mcp", new { jsonrpc = "2.0", id = 1, method = "tools/list" });
-        Assert.Equal(HttpStatusCode.OK, mcpListResp.StatusCode);
-        var mcpListBody = await mcpListResp.Content.ReadAsStringAsync();
+        using var mcpListDoc = await TestHarness.CallMcpAsync(_http, "tools/list", new { });
+        var mcpListBody = mcpListDoc.RootElement.GetRawText();
         Assert.Contains("list_issues", mcpListBody);
         Assert.Contains("get_issue_detail", mcpListBody);
         Assert.Contains("search_logs", mcpListBody);
         Assert.Contains("get_trace_timeline", mcpListBody);
 
-        var mcpCallResp = await _http.PostAsJsonAsync("/mcp", new
-        {
-            jsonrpc = "2.0",
-            id = 2,
-            method = "tools/call",
-            @params = new { name = "list_issues", arguments = new { limit = 10 } }
-        });
-        Assert.Equal(HttpStatusCode.OK, mcpCallResp.StatusCode);
-        var mcpCallJson = await mcpCallResp.Content.ReadAsStringAsync();
-        Assert.Contains(firstIssue.Id, mcpCallJson);
+        using var mcpCallDoc = await TestHarness.CallMcpAsync(_http, "tools/call",
+            new { name = "list_issues", arguments = new { limit = 10 } }, id: 2);
+        Assert.Contains(firstIssue.Id, mcpCallDoc.RootElement.GetRawText());
 
-        var mcpDetailResp = await _http.PostAsJsonAsync("/mcp", new
-        {
-            jsonrpc = "2.0",
-            id = 3,
-            method = "tools/call",
-            @params = new { name = "get_issue_detail", arguments = new { issueId = firstIssue.Id } }
-        });
-        Assert.Equal(HttpStatusCode.OK, mcpDetailResp.StatusCode);
-        var mcpDetailJson = await mcpDetailResp.Content.ReadAsStringAsync();
-        Assert.Contains(firstIssue.StackHash, mcpDetailJson);
+        using var mcpDetailDoc = await TestHarness.CallMcpAsync(_http, "tools/call",
+            new { name = "get_issue_detail", arguments = new { issueId = firstIssue.Id } }, id: 3);
+        Assert.Contains(firstIssue.StackHash, mcpDetailDoc.RootElement.GetRawText());
     }
 }

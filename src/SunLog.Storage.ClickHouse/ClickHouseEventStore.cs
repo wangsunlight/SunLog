@@ -22,7 +22,8 @@ public sealed partial class ClickHouseEventStore : DapperOlapStore, ISunLogMetad
 
     public ClickHouseEventStore(string connectionString, string? database = null) : base("clickhouse")
     {
-        _connectionString = connectionString ?? throw new ArgumentNullException(nameof(connectionString));
+        ArgumentNullException.ThrowIfNull(connectionString);
+        _connectionString = connectionString;
         var csb = new ClickHouseConnectionStringBuilder(_connectionString);
         var resolvedDb = !string.IsNullOrWhiteSpace(database)
             ? database.Trim()
@@ -34,7 +35,8 @@ public sealed partial class ClickHouseEventStore : DapperOlapStore, ISunLogMetad
     public ClickHouseEventStore(string connectionString, string? database, HttpClient httpClient)
         : this(connectionString, database)
     {
-        _httpClient = httpClient ?? throw new ArgumentNullException(nameof(httpClient));
+        ArgumentNullException.ThrowIfNull(httpClient);
+        _httpClient = httpClient;
     }
 
     public static string BuildConnectionString(

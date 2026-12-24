@@ -25,6 +25,7 @@ namespace SunLog.Tests;
 /// </summary>
 public sealed class SecurityAndAuditRegressionTests
 {
+    private static readonly string[] NonExistentProjectIds = ["proj-nonexistent"];
     private static WebApplicationFactory<Program> CreateFactory(string tempDir, Dictionary<string, string>? extraSettings = null)
         => TestHarness.CreateFactory(tempDir, "audit.db", extraSettings);
 
@@ -537,15 +538,9 @@ public sealed class SecurityAndAuditRegressionTests
             Assert.Equal(HttpStatusCode.Unauthorized, (await devMcpClient.GetAsync("/api/projects")).StatusCode);
 
             // 2. /mcp works & strictly inherits Developer's project scope (sees Alpha, never Beta)
-            var mcpListResp = await devMcpClient.PostAsJsonAsync("/mcp", new
-            {
-                jsonrpc = "2.0",
-                id = 1,
-                method = "tools/call",
-                @params = new { name = "list_issues", arguments = new { limit = 20 } }
-            });
-            Assert.Equal(HttpStatusCode.OK, mcpListResp.StatusCode);
-            var mcpListBody = await mcpListResp.Content.ReadAsStringAsync();
+            using var mcpListDoc = await TestHarness.CallMcpAsync(devMcpClient, "tools/call",
+                new { name = "list_issues", arguments = new { limit = 20 } }, id: 1);
+            var mcpListBody = mcpListDoc.RootElement.GetRawText();
             Assert.Contains(issueA.Id, mcpListBody);
             Assert.DoesNotContain(issueB.Id, mcpListBody);
 
@@ -554,14 +549,9 @@ public sealed class SecurityAndAuditRegressionTests
             Assert.NotNull(usedSummary!.LastUsedAt);
 
             // Cross-project resolve blocked with -32003
-            var crossResolve = await devMcpClient.PostAsJsonAsync("/mcp", new
-            {
-                jsonrpc = "2.0",
-                id = 2,
-                method = "tools/call",
-                @params = new { name = "resolve_issue", arguments = new { issueId = issueB.Id } }
-            });
-            Assert.Contains("-32003", await crossResolve.Content.ReadAsStringAsync());
+            using var crossResolve = await TestHarness.CallMcpAsync(devMcpClient, "tools/call",
+                new { name = "resolve_issue", arguments = new { issueId = issueB.Id } }, id: 2);
+            Assert.Equal(-32003, crossResolve.RootElement.GetProperty("error").GetProperty("code").GetInt32());
 
             // 3. Viewer creates their own independent MCP token -> sees ONLY Beta & cannot mutate
             using var viewerHttp = factory.CreateClient();
@@ -573,45 +563,36 @@ public sealed class SecurityAndAuditRegressionTests
 
             using var viewerMcpClient = factory.CreateClient();
             viewerMcpClient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", viewerMcpToken);
-            var viewerListBody = await (await viewerMcpClient.PostAsJsonAsync("/mcp", new
-            {
-                jsonrpc = "2.0",
-                id = 3,
-                method = "tools/call",
-                @params = new { name = "list_issues", arguments = new { limit = 20 } }
-            })).Content.ReadAsStringAsync();
+            using var viewerListDoc = await TestHarness.CallMcpAsync(viewerMcpClient, "tools/call",
+                new { name = "list_issues", arguments = new { limit = 20 } }, id: 3);
+            var viewerListBody = viewerListDoc.RootElement.GetRawText();
             Assert.Contains(issueB.Id, viewerListBody);
             Assert.DoesNotContain(issueA.Id, viewerListBody);
 
-            var viewerResolveBody = await (await viewerMcpClient.PostAsJsonAsync("/mcp", new
-            {
-                jsonrpc = "2.0",
-                id = 4,
-                method = "tools/call",
-                @params = new { name = "resolve_issue", arguments = new { issueId = issueB.Id } }
-            })).Content.ReadAsStringAsync();
-            Assert.Contains("-32003", viewerResolveBody);
+            using var viewerResolveDoc = await TestHarness.CallMcpAsync(viewerMcpClient, "tools/call",
+                new { name = "resolve_issue", arguments = new { issueId = issueB.Id } }, id: 4);
+            Assert.Equal(-32003, viewerResolveDoc.RootElement.GetProperty("error").GetProperty("code").GetInt32());
 
             // 4. Rotation immediately invalidates old token & activates new token
             using var rotateDoc = JsonDocument.Parse(await (await devHttp.PostAsJsonAsync("/api/auth/mcp-token", new { name = "Rotated" })).Content.ReadAsStringAsync());
             var devMcpToken2 = rotateDoc.RootElement.GetProperty("token").GetString()!;
             Assert.NotEqual(devMcpToken1, devMcpToken2);
 
-            Assert.Equal(HttpStatusCode.Unauthorized, (await devMcpClient.PostAsJsonAsync("/mcp", new { jsonrpc = "2.0", id = 5, method = "ping" })).StatusCode);
+            Assert.Equal(HttpStatusCode.Unauthorized, (await TestHarness.PostMcpRawAsync(devMcpClient, new { jsonrpc = "2.0", id = 5, method = "ping" })).StatusCode);
 
             devMcpClient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", devMcpToken2);
-            Assert.Equal(HttpStatusCode.OK, (await devMcpClient.PostAsJsonAsync("/mcp", new { jsonrpc = "2.0", id = 6, method = "ping" })).StatusCode);
+            Assert.Equal(HttpStatusCode.OK, (await TestHarness.PostMcpRawAsync(devMcpClient, new { jsonrpc = "2.0", id = 6, method = "ping" })).StatusCode);
 
             // 5. Disabling user immediately rejects their personal MCP token
             Assert.Equal(HttpStatusCode.OK, (await adminHttp.PatchAsJsonAsync($"/api/users/{devUser!.Id}", new { enabled = false })).StatusCode);
-            Assert.Equal(HttpStatusCode.Unauthorized, (await devMcpClient.PostAsJsonAsync("/mcp", new { jsonrpc = "2.0", id = 7, method = "ping" })).StatusCode);
+            Assert.Equal(HttpStatusCode.Unauthorized, (await TestHarness.PostMcpRawAsync(devMcpClient, new { jsonrpc = "2.0", id = 7, method = "ping" })).StatusCode);
 
             // Re-enable -> works again; self-revoke via DELETE immediately invalidates
             Assert.Equal(HttpStatusCode.OK, (await adminHttp.PatchAsJsonAsync($"/api/users/{devUser.Id}", new { enabled = true })).StatusCode);
-            Assert.Equal(HttpStatusCode.OK, (await devMcpClient.PostAsJsonAsync("/mcp", new { jsonrpc = "2.0", id = 8, method = "ping" })).StatusCode);
+            Assert.Equal(HttpStatusCode.OK, (await TestHarness.PostMcpRawAsync(devMcpClient, new { jsonrpc = "2.0", id = 8, method = "ping" })).StatusCode);
 
             Assert.Equal(HttpStatusCode.NoContent, (await devHttp.DeleteAsync("/api/auth/mcp-token")).StatusCode);
-            Assert.Equal(HttpStatusCode.Unauthorized, (await devMcpClient.PostAsJsonAsync("/mcp", new { jsonrpc = "2.0", id = 9, method = "ping" })).StatusCode);
+            Assert.Equal(HttpStatusCode.Unauthorized, (await TestHarness.PostMcpRawAsync(devMcpClient, new { jsonrpc = "2.0", id = 9, method = "ping" })).StatusCode);
         }
         finally
         {
@@ -652,37 +633,26 @@ public sealed class SecurityAndAuditRegressionTests
             var token = loginDoc.RootElement.GetProperty("token").GetString()!;
             http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
 
-            // 4. Authenticated GET /mcp returns 405 Method Not Allowed (NOT 200 HTML!), DELETE returns 204
+            // 4. Authenticated GET & DELETE /mcp return 405 Method Not Allowed in Stateless Streamable HTTP mode (NOT 200 HTML!)
             var mcpGet = await http.GetAsync("/mcp");
             Assert.Equal(HttpStatusCode.MethodNotAllowed, mcpGet.StatusCode);
-            Assert.Equal(HttpStatusCode.NoContent, (await http.DeleteAsync("/mcp")).StatusCode);
+            Assert.Equal(HttpStatusCode.MethodNotAllowed, (await http.DeleteAsync("/mcp")).StatusCode);
 
             // 5. MCP protocol 2025-03-26 negotiation, list_projects, -32601 unknown method, and isError=true domain error
-            var initBody = await (await http.PostAsJsonAsync("/mcp", new
+            using var initDoc = await TestHarness.CallMcpAsync(http, "initialize", new
             {
-                jsonrpc = "2.0",
-                id = 1,
-                method = "initialize",
-                @params = new { protocolVersion = "2025-03-26" }
-            })).Content.ReadAsStringAsync();
-            Assert.Contains("\"protocolVersion\":\"2025-03-26\"", initBody);
+                protocolVersion = "2025-03-26",
+                capabilities = new { },
+                clientInfo = new { name = "sunlog-test", version = "1.0.0" }
+            }, id: 1);
+            Assert.Equal("2025-03-26", initDoc.RootElement.GetProperty("result").GetProperty("protocolVersion").GetString());
 
-            var unknownMethodBody = await (await http.PostAsJsonAsync("/mcp", new
-            {
-                jsonrpc = "2.0",
-                id = 2,
-                method = "resources/list"
-            })).Content.ReadAsStringAsync();
-            Assert.Contains("-32601", unknownMethodBody);
+            using var unknownMethodDoc = await TestHarness.CallMcpAsync(http, "resources/list", new { }, id: 2);
+            Assert.Equal(-32601, unknownMethodDoc.RootElement.GetProperty("error").GetProperty("code").GetInt32());
 
-            var missingIssueBody = await (await http.PostAsJsonAsync("/mcp", new
-            {
-                jsonrpc = "2.0",
-                id = 3,
-                method = "tools/call",
-                @params = new { name = "get_issue_detail", arguments = new { issueId = "nonexistent-id" } }
-            })).Content.ReadAsStringAsync();
-            Assert.Contains("\"isError\":true", missingIssueBody);
+            using var missingIssueDoc = await TestHarness.CallMcpAsync(http, "tools/call",
+                new { name = "get_issue_detail", arguments = new { issueId = "nonexistent-id" } }, id: 3);
+            Assert.True(missingIssueDoc.RootElement.GetProperty("result").GetProperty("isError").GetBoolean());
 
             // 6. Chinese project name generates pure ASCII slug, MCP list_projects never leaks API key, and DELETE unknown returns 404
             var cnProj = await (await http.PostAsJsonAsync("/api/projects", new { name = "订单支付中心" }))
@@ -691,13 +661,9 @@ public sealed class SecurityAndAuditRegressionTests
             Assert.Matches("^[a-z0-9-]+$", cnProj!.Slug);
             Assert.Equal(HttpStatusCode.NotFound, (await http.DeleteAsync("/api/projects/proj-does-not-exist")).StatusCode);
 
-            var listProjBody = await (await http.PostAsJsonAsync("/mcp", new
-            {
-                jsonrpc = "2.0",
-                id = 4,
-                method = "tools/call",
-                @params = new { name = "list_projects", arguments = new { } }
-            })).Content.ReadAsStringAsync();
+            using var listProjDoc = await TestHarness.CallMcpAsync(http, "tools/call",
+                new { name = "list_projects", arguments = new { } }, id: 4);
+            var listProjBody = listProjDoc.RootElement.GetRawText();
             Assert.Contains(cnProj.Id, listProjBody);
             Assert.DoesNotContain(cnProj.ApiKey, listProjBody);
 
@@ -757,7 +723,7 @@ public sealed class SecurityAndAuditRegressionTests
                 username = "bad_proj_user",
                 password = "Password#1",
                 role = "developer",
-                projectIds = new[] { "proj-nonexistent" }
+                projectIds = NonExistentProjectIds
             });
             Assert.Equal(HttpStatusCode.BadRequest, badUser.StatusCode);
 

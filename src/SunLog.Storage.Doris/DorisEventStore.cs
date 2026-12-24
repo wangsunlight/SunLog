@@ -43,7 +43,8 @@ public sealed partial class DorisEventStore : DapperOlapStore, ISunLogMetadataSt
         string? password = null,
         HttpClient? httpClient = null) : base("doris")
     {
-        _mysqlQueryConnectionString = mysqlQueryConnectionString ?? throw new ArgumentNullException(nameof(mysqlQueryConnectionString));
+        ArgumentNullException.ThrowIfNull(mysqlQueryConnectionString);
+        _mysqlQueryConnectionString = mysqlQueryConnectionString;
         var csb = new MySqlConnectionStringBuilder(_mysqlQueryConnectionString);
         var rawHost = string.IsNullOrWhiteSpace(csb.Server) ? "localhost" : csb.Server.Trim();
         var hostForUrl = rawHost.Contains(':') && !rawHost.StartsWith('[') ? $"[{rawHost}]" : rawHost;
@@ -257,7 +258,7 @@ public sealed partial class DorisEventStore : DapperOlapStore, ISunLogMetadataSt
     {
         // Deterministic label per batch makes Doris Stream Load atomically idempotent on retry
         var canonical = string.Join('\n', keys.OrderBy(id => id, StringComparer.Ordinal));
-        var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(canonical))).ToLowerInvariant();
+        var hash = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(canonical)));
         return $"{prefix}_{hash[..32]}";
     }
 

@@ -3,7 +3,6 @@ using System.Security.Claims;
 using System.Text.RegularExpressions;
 using Microsoft.AspNetCore.Diagnostics;
 using Microsoft.AspNetCore.Http;
-using SunLog.Sdk;
 
 namespace SunLog.Sdk.AspNetCore;
 
@@ -13,17 +12,31 @@ namespace SunLog.Sdk.AspNetCore;
 /// </summary>
 public sealed partial class SunLogExceptionMiddleware
 {
+    internal const string CapturedExceptionKey = "SunLog.Captured";
+
     private readonly RequestDelegate _next;
     private readonly SunLogClient _client;
 
+    /// <summary>
+    /// Initializes a new instance of <see cref="SunLogExceptionMiddleware"/>.
+    /// </summary>
+    /// <param name="next">The next middleware delegate in the ASP.NET Core request pipeline.</param>
+    /// <param name="client">The <see cref="SunLogClient"/> used to record exceptions, 5xx errors, and slow requests.</param>
     public SunLogExceptionMiddleware(RequestDelegate next, SunLogClient client)
     {
+        ArgumentNullException.ThrowIfNull(next);
+        ArgumentNullException.ThrowIfNull(client);
         _next = next;
         _client = client;
     }
 
+    /// <summary>
+    /// Executes the middleware for the given <see cref="HttpContext"/>.
+    /// </summary>
+    /// <param name="context">The current HTTP request context.</param>
     public async Task InvokeAsync(HttpContext context)
     {
+        ArgumentNullException.ThrowIfNull(context);
         _client.BeginScopeBreadcrumbs();
         _client.AddBreadcrumb("http.request", $"{context.Request.Method} {context.Request.Path}{context.Request.QueryString.Value}");
         var fallbackTraceId = ResolveFallbackTraceId(context);
@@ -41,7 +54,7 @@ public sealed partial class SunLogExceptionMiddleware
             if (options.CaptureHttp5xx && statusCode >= 500)
             {
                 var handledEx = context.Features.Get<IExceptionHandlerFeature>()?.Error;
-                if (handledEx is not null && !handledEx.Data.Contains("SunLog.Captured"))
+                if (handledEx is not null && !handledEx.Data.Contains(CapturedExceptionKey))
                 {
                     _client.CaptureException(
                         handledEx,
@@ -50,7 +63,8 @@ public sealed partial class SunLogExceptionMiddleware
                         userEmail: context.User?.FindFirstValue(ClaimTypes.Email),
                         durationMs: elapsedMs,
                         traceId: fallbackTraceId);
-                    try { handledEx.Data["SunLog.Captured"] = true; } catch { }
+                    try { handledEx.Data[CapturedExceptionKey] = true; }
+                    catch (Exception) { }
                 }
                 else if (handledEx is null)
                 {
@@ -85,7 +99,7 @@ public sealed partial class SunLogExceptionMiddleware
         catch (Exception ex)
         {
             sw.Stop();
-            if (!ex.Data.Contains("SunLog.Captured"))
+            if (!ex.Data.Contains(CapturedExceptionKey))
             {
                 _client.CaptureException(
                     ex,
@@ -94,7 +108,8 @@ public sealed partial class SunLogExceptionMiddleware
                     userEmail: context.User?.FindFirstValue(ClaimTypes.Email),
                     durationMs: sw.Elapsed.TotalMilliseconds,
                     traceId: fallbackTraceId);
-                try { ex.Data["SunLog.Captured"] = true; } catch { }
+                try { ex.Data[CapturedExceptionKey] = true; }
+                catch (Exception) { }
             }
             throw;
         }

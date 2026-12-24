@@ -9,10 +9,34 @@ namespace SunLog.Storage.Common;
 public abstract partial class DapperRelationalStore(string providerName)
     : DapperEventStore(providerName), ISunLogMetadataStore, IDisposable
 {
+    private static readonly string[] DeleteProjectStatements =
+    [
+        "DELETE FROM sunlog_user_projects WHERE project_id = @projectId",
+        "DELETE FROM sunlog_stack_events WHERE project_id = @projectId",
+        "DELETE FROM sunlog_stack_users WHERE stack_id IN (SELECT id FROM sunlog_issue_stacks WHERE project_id = @projectId)",
+        "DELETE FROM sunlog_issue_activities WHERE project_id = @projectId",
+        "DELETE FROM sunlog_issue_stacks WHERE project_id = @projectId",
+        "DELETE FROM sunlog_saved_views WHERE project_id = @projectId",
+        "DELETE FROM sunlog_alert_deliveries WHERE project_id = @projectId",
+        "DELETE FROM sunlog_alert_rules WHERE project_id = @projectId",
+        "DELETE FROM sunlog_events WHERE project_id = @projectId",
+        "DELETE FROM sunlog_projects WHERE id = @projectId"
+    ];
+
     private readonly SemaphoreSlim? _writer = providerName == "sqlite" ? new(1, 1) : null;
     protected abstract string SchemaSql { get; }
 
-    public void Dispose() => _writer?.Dispose();
+    public void Dispose()
+    {
+        Dispose(true);
+        GC.SuppressFinalize(this);
+    }
+
+    protected virtual void Dispose(bool disposing)
+    {
+        if (disposing)
+            _writer?.Dispose();
+    }
 
     protected async Task<T> RunSerializedAsync<T>(Func<Task<T>> work, CancellationToken ct)
     {
@@ -44,7 +68,7 @@ public abstract partial class DapperRelationalStore(string providerName)
             return result;
         }, ct);
 
-    private Task ExecuteWriteAsync(string sql, object args, CancellationToken ct)
+    private Task<int> ExecuteWriteAsync(string sql, object args, CancellationToken ct)
         => WriteAsync(db => db.ExecuteAsync(Command(sql, ct, args)), ct);
 
     // Keep the existing SQLite ISO format and use native UTC timestamps elsewhere.
@@ -136,19 +160,7 @@ public abstract partial class DapperRelationalStore(string providerName)
                 $"DELETE FROM sunlog_settings WHERE {names.Key} LIKE @cdPattern ESCAPE '{esc}'",
                 ct, new { cdPattern = $"alert_cd:%:{EscapeLike(projectId)}:%" }, tx));
 
-            foreach (var statement in new[]
-            {
-                "DELETE FROM sunlog_user_projects WHERE project_id = @projectId",
-                "DELETE FROM sunlog_stack_events WHERE project_id = @projectId",
-                "DELETE FROM sunlog_stack_users WHERE stack_id IN (SELECT id FROM sunlog_issue_stacks WHERE project_id = @projectId)",
-                "DELETE FROM sunlog_issue_activities WHERE project_id = @projectId",
-                "DELETE FROM sunlog_issue_stacks WHERE project_id = @projectId",
-                "DELETE FROM sunlog_saved_views WHERE project_id = @projectId",
-                "DELETE FROM sunlog_alert_deliveries WHERE project_id = @projectId",
-                "DELETE FROM sunlog_alert_rules WHERE project_id = @projectId",
-                "DELETE FROM sunlog_events WHERE project_id = @projectId",
-                "DELETE FROM sunlog_projects WHERE id = @projectId"
-            })
+            foreach (var statement in DeleteProjectStatements)
                 await db.ExecuteAsync(Command(statement, ct, args, tx));
             return true;
         }, ct);

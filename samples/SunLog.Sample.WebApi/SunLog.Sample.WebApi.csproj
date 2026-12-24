@@ -1,7 +1,4 @@
 <Project Sdk="Microsoft.NET.Sdk.Web">
-  <PropertyGroup>
-    <RootNamespace>SunLog.Sample.WebApi</RootNamespace>
-  </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\..\sdks\dotnet\SunLog.Sdk.AspNetCore\SunLog.Sdk.AspNetCore.csproj" />
   </ItemGroup>

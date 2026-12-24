@@ -6,7 +6,9 @@ using SunLog.Core.Models;
 using SunLog.Core.Serialization;
 using SunLog.Core.Storage;
 using SunLog.Pipeline;
+using SunLog.Server.Contracts;
 using SunLog.Server.Security;
+using SunLog.Server.Services;
 
 namespace SunLog.Server.Controllers;
 
@@ -19,18 +21,14 @@ public sealed class EventsController(
 {
     [HttpGet("/api/events")]
     public async Task<IActionResult> QueryEvents(
-        [FromQuery] string? projectId, [FromQuery] string? minLevel, [FromQuery] string? level,
-        [FromQuery] string? eventType, [FromQuery] string? serviceName, [FromQuery] string? environment,
-        [FromQuery] string? userId, [FromQuery] string? release, [FromQuery] double? minDurationMs,
-        [FromQuery] string? stackHash, [FromQuery] string? traceId, [FromQuery] string? search,
-        [FromQuery] string? fromUtc, [FromQuery] string? toUtc,
-        [FromQuery] int? page, [FromQuery] int? pageSize, CancellationToken ct)
+        [FromQuery] EventFilterRequest filter,
+        [FromQuery] int? page,
+        [FromQuery] int? pageSize,
+        CancellationToken ct)
     {
         if (ValidatePagination(page, pageSize, 200) is { } pageErr) return pageErr;
 
-        var (query, empty, err) = BuildValidatedEventQuery(
-            projectId, minLevel, level, eventType, serviceName, environment, userId, release, minDurationMs,
-            stackHash, traceId, search, fromUtc, toUtc, page ?? 1, pageSize ?? 50);
+        var (query, empty, err) = BuildValidatedEventQuery(filter, page ?? 1, pageSize ?? 50);
         if (err is not null) return err;
         if (empty) return Ok(new PagedResult<LogEvent>([], 0, page ?? 1, pageSize ?? 50));
 
@@ -39,18 +37,14 @@ public sealed class EventsController(
 
     [HttpGet("/api/events/export")]
     public async Task<IActionResult> ExportEvents(
-        [FromQuery] string? format, [FromQuery] string? projectId, [FromQuery] string? minLevel,
-        [FromQuery] string? level, [FromQuery] string? eventType, [FromQuery] string? serviceName,
-        [FromQuery] string? environment, [FromQuery] string? userId, [FromQuery] string? release,
-        [FromQuery] double? minDurationMs, [FromQuery] string? stackHash, [FromQuery] string? traceId,
-        [FromQuery] string? search, [FromQuery] string? fromUtc, [FromQuery] string? toUtc, CancellationToken ct)
+        [FromQuery] string? format,
+        [FromQuery] EventFilterRequest filter,
+        CancellationToken ct)
     {
         const int exportPageSize = 200;
         const int maxExportRows = 5000;
 
-        var (baseQuery, empty, err) = BuildValidatedEventQuery(
-            projectId, minLevel, level, eventType, serviceName, environment, userId, release, minDurationMs,
-            stackHash, traceId, search, fromUtc, toUtc, 1, exportPageSize);
+        var (baseQuery, empty, err) = BuildValidatedEventQuery(filter, 1, exportPageSize);
         if (err is not null) return err;
 
         var items = new List<LogEvent>();
@@ -123,26 +117,26 @@ public sealed class EventsController(
     }
 
     private (EventQuery? Query, bool EmptyScope, IActionResult? Error) BuildValidatedEventQuery(
-        string? projectId, string? minLevel, string? level, string? eventType,
-        string? serviceName, string? environment, string? userId, string? release, double? minDurationMs,
-        string? stackHash, string? traceId, string? search, string? fromUtc, string? toUtc, int page, int pageSize)
+        EventFilterRequest filter,
+        int page,
+        int pageSize)
     {
-        if (!TryParseOptionalUtc(fromUtc, out var parsedFrom))
-            return (null, false, BadRequest(new { error = $"无效的开始时间参数 fromUtc: '{fromUtc}'" }));
-        if (!TryParseOptionalUtc(toUtc, out var parsedTo))
-            return (null, false, BadRequest(new { error = $"无效的结束时间参数 toUtc: '{toUtc}'" }));
+        if (!TryParseOptionalUtc(filter.FromUtc, out var parsedFrom))
+            return (null, false, BadRequest(new { error = $"无效的开始时间参数 fromUtc: '{filter.FromUtc}'" }));
+        if (!TryParseOptionalUtc(filter.ToUtc, out var parsedTo))
+            return (null, false, BadRequest(new { error = $"无效的结束时间参数 toUtc: '{filter.ToUtc}'" }));
         if (parsedFrom.HasValue && parsedTo.HasValue && parsedFrom.Value > parsedTo.Value)
             return (null, false, BadRequest(new { error = "开始时间 fromUtc 不能晚于结束时间 toUtc" }));
-        if (minDurationMs.HasValue && (double.IsNaN(minDurationMs.Value) || double.IsInfinity(minDurationMs.Value) || minDurationMs.Value < 0))
+        if (filter.MinDurationMs.HasValue && (!double.IsFinite(filter.MinDurationMs.Value) || filter.MinDurationMs.Value < 0))
             return (null, false, BadRequest(new { error = "最小耗时 minDurationMs 必须为大于等于 0 的数字" }));
-        if (!TryParseOptionalEnum<LogEventLevel>(minLevel, out var parsedMin))
-            return (null, false, BadRequest(new { error = $"无效的日志级别参数 minLevel: '{minLevel}'" }));
-        if (!TryParseOptionalEnum<LogEventLevel>(level, out var parsedExact))
-            return (null, false, BadRequest(new { error = $"无效的日志级别参数 level: '{level}'" }));
-        if (!TryParseOptionalEnum<LogEventType>(eventType, out var parsedType))
-            return (null, false, BadRequest(new { error = $"无效的日志来源参数 eventType: '{eventType}'" }));
+        if (!TryParseOptionalEnum<LogEventLevel>(filter.MinLevel, out var parsedMin))
+            return (null, false, BadRequest(new { error = $"无效的日志级别参数 minLevel: '{filter.MinLevel}'" }));
+        if (!TryParseOptionalEnum<LogEventLevel>(filter.Level, out var parsedExact))
+            return (null, false, BadRequest(new { error = $"无效的日志级别参数 level: '{filter.Level}'" }));
+        if (!TryParseOptionalEnum<LogEventType>(filter.EventType, out var parsedType))
+            return (null, false, BadRequest(new { error = $"无效的日志来源参数 eventType: '{filter.EventType}'" }));
 
-        var (allowed, effectivePid, allowedSet) = ResolveProjectScope(projectId);
+        var (allowed, effectivePid, allowedSet) = ResolveProjectScope(filter.ProjectId);
         if (!allowed) return (null, false, ForbiddenJson());
         if (allowedSet is { Count: 0 }) return (null, true, null);
 
@@ -153,14 +147,14 @@ public sealed class EventsController(
             MinLevel = parsedMin,
             ExactLevel = parsedExact,
             EventType = parsedType,
-            ServiceName = serviceName,
-            Environment = environment,
-            UserId = userId,
-            Release = release,
-            MinDurationMs = minDurationMs,
-            StackHash = stackHash,
-            TraceId = traceId,
-            Search = search,
+            ServiceName = filter.ServiceName,
+            Environment = filter.Environment,
+            UserId = filter.UserId,
+            Release = filter.Release,
+            MinDurationMs = filter.MinDurationMs,
+            StackHash = filter.StackHash,
+            TraceId = filter.TraceId,
+            Search = filter.Search,
             FromUtc = parsedFrom,
             ToUtc = parsedTo,
             Page = page,
@@ -236,7 +230,7 @@ public sealed class EventsController(
             await Response.WriteAsJsonAsync(new { error = "无效的过滤级别或事件类型参数" }, ct);
             return;
         }
-        if (minDurationMs.HasValue && (double.IsNaN(minDurationMs.Value) || double.IsInfinity(minDurationMs.Value) || minDurationMs.Value < 0))
+        if (minDurationMs.HasValue && (!double.IsFinite(minDurationMs.Value) || minDurationMs.Value < 0))
         {
             Response.StatusCode = StatusCodes.Status400BadRequest;
             await Response.WriteAsJsonAsync(new { error = "最小耗时 minDurationMs 必须为大于等于 0 的数字" }, ct);
@@ -353,8 +347,6 @@ public sealed class EventsController(
             hub.Unsubscribe(subId);
         }
     }
-
-    private sealed record LiveTailScope(string? EffectiveProjectId, HashSet<string>? AllowedSet);
 
     private static string EscapeCsv(string? value)
     {

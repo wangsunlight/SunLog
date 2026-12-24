@@ -38,9 +38,11 @@ app.UseRouting();
 app.UseCors();
 app.UseRateLimiter();
 app.UseMiddleware<SunLogAuthMiddleware>();
+app.UseSunLogMcpPayloadLimit();
 app.UseMiddleware<SpaFallbackMiddleware>();
 
 app.MapControllers();
+app.MapSunLogMcp();
 
 app.Run();
 

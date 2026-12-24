@@ -1,18 +1,25 @@
 using Microsoft.AspNetCore.Builder;
 using Microsoft.Extensions.DependencyInjection;
-using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
-using SunLog.Sdk;
 
 namespace SunLog.Sdk.AspNetCore;
 
+/// <summary>
+/// Dependency injection and middleware registration extensions for integrating SunLog into ASP.NET Core applications.
+/// </summary>
 public static class SunLogAspNetCoreExtensions
 {
     /// <summary>
-    /// Registers SunLogClient, ILogger sink, and graceful shutdown flush with one line of code.
+    /// Registers <see cref="SunLogClient"/>, the <see cref="ILogger"/> sink, and graceful shutdown flushing with one line of code.
     /// </summary>
+    /// <param name="builder">The web application builder.</param>
+    /// <param name="configure">Callback used to configure <see cref="SunLogClientOptions"/>.</param>
+    /// <returns>The same <see cref="WebApplicationBuilder"/> instance for chaining.</returns>
     public static WebApplicationBuilder AddSunLog(this WebApplicationBuilder builder, Action<SunLogClientOptions> configure)
     {
+        ArgumentNullException.ThrowIfNull(builder);
+        ArgumentNullException.ThrowIfNull(configure);
+
         var options = new SunLogClientOptions();
         configure(options);
 
@@ -27,12 +34,11 @@ public static class SunLogAspNetCoreExtensions
     /// <summary>
     /// Enables automatic unhandled exception capturing, HTTP context enrichment, and slow-request tracking.
     /// </summary>
+    /// <param name="app">The application builder pipeline.</param>
+    /// <returns>The same <see cref="IApplicationBuilder"/> instance for chaining.</returns>
     public static IApplicationBuilder UseSunLog(this IApplicationBuilder app)
-        => app.UseMiddleware<SunLogExceptionMiddleware>();
-
-    private sealed class SunLogFlushHostedService(SunLogClient client) : IHostedService
     {
-        public Task StartAsync(CancellationToken cancellationToken) => Task.CompletedTask;
-        public Task StopAsync(CancellationToken cancellationToken) => client.FlushAsync(cancellationToken);
+        ArgumentNullException.ThrowIfNull(app);
+        return app.UseMiddleware<SunLogExceptionMiddleware>();
     }
 }

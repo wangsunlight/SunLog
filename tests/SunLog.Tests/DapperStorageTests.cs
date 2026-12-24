@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.Json;
 using Dapper;
 using Microsoft.Data.Sqlite;
@@ -7,8 +8,9 @@ using Xunit;
 
 namespace SunLog.Tests;
 
-public sealed class DapperStorageTests : IAsyncLifetime
+public sealed class DapperStorageTests : IAsyncLifetime, IDisposable
 {
+    private static readonly string[] ScopeProjects = ["A", "B", "C"];
     private readonly string _path = Path.Combine(Path.GetTempPath(), $"sunlog-dapper-{Guid.NewGuid():N}.db");
     private string ConnectionString => $"Data Source={_path};Pooling=False";
     private SqliteSunLogStorage _store = null!;
@@ -19,9 +21,14 @@ public sealed class DapperStorageTests : IAsyncLifetime
         await _store.InitializeAsync();
     }
 
+    public void Dispose()
+    {
+        _store?.Dispose();
+    }
+
     public Task DisposeAsync()
     {
-        _store.Dispose();
+        Dispose();
         foreach (var suffix in new[] { "", "-wal", "-shm" }) File.Delete(_path + suffix);
         return Task.CompletedTask;
     }
@@ -29,7 +36,7 @@ public sealed class DapperStorageTests : IAsyncLifetime
     [Fact]
     public async Task Event_RoundTripsTypedFieldsAndNestedJson()
     {
-        var time = DateTimeOffset.Parse("2026-01-20T03:04:05.1234567+08:00");
+        var time = DateTimeOffset.Parse("2026-01-20T03:04:05.1234567+08:00", CultureInfo.InvariantCulture);
         var e = new LogEvent
         {
             Id = "id ' @ : 01", ProjectId = "p'1", Level = LogEventLevel.Fatal,
@@ -115,7 +122,7 @@ public sealed class DapperStorageTests : IAsyncLifetime
     [Fact]
     public async Task Metadata_RoundTripsDatesAndReplacesUserAssignments()
     {
-        var time = DateTimeOffset.Parse("2026-01-20T15:04:05.7654321+08:00");
+        var time = DateTimeOffset.Parse("2026-01-20T15:04:05.7654321+08:00", CultureInfo.InvariantCulture);
         var project = new ProjectInfo { Id = "a", Name = "Test", CreatedAt = time, Slug = "team-a", RetentionDays = 14 };
         await _store.UpsertProjectAsync(project);
         Assert.Equal(project, await _store.GetProjectByApiKeyAsync(project.ApiKey));
@@ -153,7 +160,7 @@ public sealed class DapperStorageTests : IAsyncLifetime
     public async Task ProjectScope_IsAppliedBeforeCountPagingAndStatistics()
     {
         var now = DateTimeOffset.UtcNow.AddMinutes(-1);
-        var rows = new[] { "A", "B", "C" }.Select(project => new LogEvent
+        var rows = ScopeProjects.Select(project => new LogEvent
         {
             Id = project, ProjectId = project, Timestamp = now,
             Message = "payment", UserId = "shared", Level = LogEventLevel.Error

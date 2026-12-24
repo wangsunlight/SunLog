@@ -154,7 +154,7 @@ public sealed class M1ProductionAndMcpV2Tests : IDisposable
         Assert.Contains("https://log.example.com/?tab=issues&projectId=proj-default&issueId=iss-prod-pay", dingReq.Body);
 
         var genericReq = captured.Single(c => c.Url.Contains("/generic"));
-        var expectedSig = AlertEngine.ComputeGenericWebhookSignature("generic_hmac_key", Encoding.UTF8.GetBytes(genericReq.Body));
+        var expectedSig = AlertPayloadFormatter.ComputeGenericWebhookSignature("generic_hmac_key", Encoding.UTF8.GetBytes(genericReq.Body));
         Assert.Equal(expectedSig, genericReq.SigHeader);
         Assert.Contains("https://log.example.com/?tab=issues&projectId=proj-default&issueId=iss-prod-pay", genericReq.Body);
 
@@ -438,7 +438,12 @@ public sealed class M1ProductionAndMcpV2Tests : IDisposable
         mcpClient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", mcpToken);
 
         // Verify initialize exposes dynamic server version and tools/list exposes all M1+ MCP 2.0 tools
-        using var initResp = await TestHarness.CallMcpAsync(mcpClient, "initialize", new { });
+        using var initResp = await TestHarness.CallMcpAsync(mcpClient, "initialize", new
+        {
+            protocolVersion = "2025-11-25",
+            capabilities = new { },
+            clientInfo = new { name = "sunlog-test", version = "1.0.0" }
+        });
         Assert.Equal(SunLog.Server.Services.SunLogVersion.Current,
             initResp.RootElement.GetProperty("result").GetProperty("serverInfo").GetProperty("version").GetString());
 

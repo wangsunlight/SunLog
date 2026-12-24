@@ -9,14 +9,6 @@ using SunLog.Storage.Common;
 
 namespace SunLog.Storage.Sqlite;
 
-internal sealed record SqliteRuntimeProfile(
-    string Name,
-    string? Vfs,
-    bool DisableSharedCache,
-    string JournalMode,
-    string SynchronousMode,
-    bool ResetWalBeforeOpen);
-
 /// <summary>
 /// Default SQLite storage provider (WAL + FTS5 full-text search)
 /// implementing both metadata/issue lifecycle and event/log analytics.

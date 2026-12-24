@@ -171,26 +171,15 @@ public sealed class UserAuthAndRbacTests
             Assert.Equal(HttpStatusCode.OK, devAlertResp.StatusCode);
 
             // MCP respects Developer project scope
-            var devMcpList = await devHttp.PostAsJsonAsync("/mcp", new
-            {
-                jsonrpc = "2.0",
-                id = 1,
-                method = "tools/call",
-                @params = new { name = "list_issues", arguments = new { limit = 20 } }
-            });
-            var devMcpBody = await devMcpList.Content.ReadAsStringAsync();
+            using var devMcpList = await TestHarness.CallMcpAsync(devHttp, "tools/call",
+                new { name = "list_issues", arguments = new { limit = 20 } }, id: 1);
+            var devMcpBody = devMcpList.RootElement.GetRawText();
             Assert.Contains(issueA.Id, devMcpBody);
             Assert.DoesNotContain(issueB.Id, devMcpBody);
 
-            var devMcpResolveB = await devHttp.PostAsJsonAsync("/mcp", new
-            {
-                jsonrpc = "2.0",
-                id = 2,
-                method = "tools/call",
-                @params = new { name = "resolve_issue", arguments = new { issueId = issueB.Id } }
-            });
-            var devMcpResolveBBody = await devMcpResolveB.Content.ReadAsStringAsync();
-            Assert.Contains("-32003", devMcpResolveBBody);
+            using var devMcpResolveB = await TestHarness.CallMcpAsync(devHttp, "tools/call",
+                new { name = "resolve_issue", arguments = new { issueId = issueB.Id } }, id: 2);
+            Assert.Equal(-32003, devMcpResolveB.RootElement.GetProperty("error").GetProperty("code").GetInt32());
 
             // ---------------- Viewer (Project B read-only) ----------------
             using var viewerHttp = factory.CreateClient();
@@ -217,15 +206,9 @@ public sealed class UserAuthAndRbacTests
             Assert.Equal(HttpStatusCode.Forbidden, (await viewerHttp.GetAsync("/api/users")).StatusCode);
 
             // MCP resolve_issue blocked for Viewer with -32003
-            var viewerMcpResolve = await viewerHttp.PostAsJsonAsync("/mcp", new
-            {
-                jsonrpc = "2.0",
-                id = 3,
-                method = "tools/call",
-                @params = new { name = "resolve_issue", arguments = new { issueId = issueB.Id } }
-            });
-            var viewerMcpBody = await viewerMcpResolve.Content.ReadAsStringAsync();
-            Assert.Contains("-32003", viewerMcpBody);
+            using var viewerMcpResolve = await TestHarness.CallMcpAsync(viewerHttp, "tools/call",
+                new { name = "resolve_issue", arguments = new { issueId = issueB.Id } }, id: 3);
+            Assert.Equal(-32003, viewerMcpResolve.RootElement.GetProperty("error").GetProperty("code").GetInt32());
         }
         finally
         {

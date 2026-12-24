@@ -72,7 +72,7 @@ public abstract partial class DapperRelationalStore
             return activity;
         }, ct);
 
-    private Task InsertIssueActivityInternalAsync(DbConnection db, DbTransaction? tx, IssueActivity activity, CancellationToken ct)
+    private Task<int> InsertIssueActivityInternalAsync(DbConnection db, DbTransaction? tx, IssueActivity activity, CancellationToken ct)
         => db.ExecuteAsync(Command("""
             INSERT INTO sunlog_issue_activities (
                 id, project_id, issue_id, activity_type, actor_user_id, actor_name, content, created_at, created_at_ms)
